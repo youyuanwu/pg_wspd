@@ -276,7 +276,7 @@ can silently skip I/O. Keep the v3 native delegation checks intact.
 
 | PG19 path | External behavior |
 | --- | --- |
-| Startup | Establish the [pinned snapshot](ipc.md#external-service-protocol-proposed) before user processes access WAL. Use `BaseInit()` only for process-local attachment. |
+| Startup | Establish the [pinned snapshot](ipc.md#external-service-protocol) before user processes access WAL. Use `BaseInit()` only for process-local attachment. |
 | `XLogPageRead()` | Dispatch **before** `WaitForWALToBecomeAvailable()` or file selection. No `readFile`, `ws_file`, archive lookup or native retry. Initialize timeline-1 history and maintain page offset, reader timeline and read accounting. |
 | `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
 | `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |

@@ -13,17 +13,22 @@ use super::*;
 
 /// A synchronous, process-local client. Never reconnect or replay on timeout.
 pub struct Client {
-    port: Port<ipc::Service, [u8], Request, [u8], Reply>,
-    service: Factory,
+    channel: Channel<Request, Reply>,
     identity: Identity,
-    server: u128,
     timeout: Duration,
+}
+
+pub(super) struct Channel<Q: Wire, R: Wire> {
+    port: Port<ipc::Service, [u8], Q, [u8], R>,
+    service: Factory<Q, R>,
+    pub server: u128,
+    watch: Option<ProcessWatch>,
     wait: fn(Duration) -> io::Result<()>,
     sequence: u64,
     fenced: bool,
 }
 
-fn owner(service: &Factory) -> io::Result<u128> {
+fn owner<Q: Wire, R: Wire>(service: &Factory<Q, R>) -> io::Result<u128> {
     let mut id = None;
     service.dynamic_config().list_servers(|details| {
         id = Some(details.server_id.value());
@@ -131,41 +136,15 @@ impl Client {
                 "invalid WAL IPC timeout",
             ));
         }
-        let service = factory(root.as_ref(), false)?;
-        let server = owner(&service)?;
-        if expected_server.is_some_and(|expected| expected != server) {
-            return Err(io::Error::new(
-                ErrorKind::NotConnected,
-                "WAL storage owner changed",
-            ));
-        }
-        let port = service
-            .client_builder()
-            .initial_max_slice_len(MAX_PAYLOAD)
-            .allocation_strategy(AllocationStrategy::Static)
-            .max_active_requests(1)
-            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
-            .create()
-            .map_err(|e| match e {
-                ClientCreateError::ExceedsMaxSupportedClients => {
-                    io::Error::new(ErrorKind::WouldBlock, "WAL IPC client limit reached")
-                }
-                other => ipc_error(other),
-            })?;
         Ok(Self {
-            port,
-            service,
+            channel: Channel::open(root.as_ref(), NAMESPACE, expected_server, wait)?,
             identity,
-            server,
             timeout,
-            wait,
-            sequence: 0,
-            fenced: false,
         })
     }
 
     pub fn server_id(&self) -> u128 {
-        self.server
+        self.channel.server
     }
 
     pub fn status(&mut self) -> io::Result<Progress> {
@@ -226,7 +205,7 @@ impl Client {
             || progress.written_end != stage.end
             || progress.durable_end != stage.end
         {
-            self.fenced = true;
+            self.channel.fenced = true;
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "staged WAL range changed during recovery",
@@ -242,12 +221,6 @@ impl Client {
         bytes: &[u8],
         out: &mut [u8],
     ) -> io::Result<(Progress, Grant)> {
-        if self.fenced {
-            return Err(io::Error::new(
-                ErrorKind::NotConnected,
-                "WAL IPC client is fenced",
-            ));
-        }
         let len = bytes.len().max(out.len());
         if len > MAX_PAYLOAD
             || (matches!(operation, WRITE | READ) && len == 0)
@@ -259,10 +232,160 @@ impl Client {
             ));
         }
 
-        // Only a fully validated completion can make this client reusable.
+        let header = self
+            .channel
+            .header(VERSION, self.identity, operation, lsn, len)?;
+        self.channel
+            .exchange(header, bytes, self.timeout, |reply, payload| {
+                if reply.request != header {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "mismatched WAL IPC reply",
+                    ));
+                }
+                let p = reply.progress;
+                if reply.error != 0 {
+                    if p != Progress::default() {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "invalid WAL IPC error",
+                        ));
+                    }
+                    return Err(remote_error(reply.error, payload));
+                }
+                if payload.len() != out.len()
+                    || p.start_lsn > p.durable_end
+                    || p.durable_end > p.written_end
+                    || (operation == WRITE && p.written_end != lsn + len as u64)
+                    || (operation == FLUSH && p.durable_end < lsn)
+                    || (operation == READ
+                        && (lsn < p.start_lsn || lsn + len as u64 > p.written_end))
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid WAL IPC completion",
+                    ));
+                }
+                out.copy_from_slice(payload);
+                Ok((p, reply.grant))
+            })
+    }
+}
+
+pub(super) fn remote_error(code: u32, payload: &[u8]) -> io::Error {
+    if payload.is_empty() || payload.len() > MAX_ERROR {
+        return io::Error::new(ErrorKind::InvalidData, "invalid WAL IPC error");
+    }
+    let Ok(message) = std::str::from_utf8(payload) else {
+        return io::Error::new(ErrorKind::InvalidData, "invalid WAL IPC error text");
+    };
+    let kind = match code {
+        INVALID => ErrorKind::InvalidInput,
+        PAST_END => ErrorKind::UnexpectedEof,
+        FULL => ErrorKind::StorageFull,
+        CORRUPT => ErrorKind::InvalidData,
+        STALE => ErrorKind::NotConnected,
+        IO => ErrorKind::Other,
+        _ => return io::Error::new(ErrorKind::InvalidData, "unknown WAL IPC error"),
+    };
+    io::Error::new(kind, message.to_owned())
+}
+
+impl<Q: Wire, R: Wire> Channel<Q, R> {
+    pub fn open(
+        root: &Path,
+        name: &str,
+        expected_server: Option<u128>,
+        wait: fn(Duration) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let service = factory(root, false, name)?;
+        let server = owner(&service)?;
+        if expected_server.is_some_and(|expected| expected != server) {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "WAL storage owner changed",
+            ));
+        }
+        let port = service
+            .client_builder()
+            .initial_max_slice_len(MAX_PAYLOAD)
+            .allocation_strategy(AllocationStrategy::Static)
+            .max_active_requests(1)
+            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
+            .create()
+            .map_err(|e| match e {
+                ClientCreateError::ExceedsMaxSupportedClients => {
+                    io::Error::new(ErrorKind::WouldBlock, "WAL IPC client limit reached")
+                }
+                other => ipc_error(other),
+            })?;
+        Ok(Self {
+            port,
+            service,
+            server,
+            watch: None,
+            wait,
+            sequence: 0,
+            fenced: false,
+        })
+    }
+
+    pub fn watch_server(&mut self, root: &Path) -> io::Result<()> {
+        let mut node = None;
+        self.service.dynamic_config().list_servers(|details| {
+            if details.server_id.value() == self.server {
+                node = Some(details.node_id);
+            }
+            CallbackProgression::Stop
+        });
+        let missing = || io::Error::new(ErrorKind::NotConnected, "external WAL server disappeared");
+        let pid = server::node_pid(&endpoint_config(root)?, node.ok_or_else(missing)?)?
+            .ok_or_else(missing)?;
+        self.watch = Some(ProcessWatch::open(pid)?);
+        Ok(())
+    }
+
+    pub fn header(
+        &mut self,
+        version: u32,
+        identity: Identity,
+        operation: u32,
+        lsn: u64,
+        len: usize,
+    ) -> io::Result<Request> {
+        if self.fenced {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "WAL IPC client is fenced",
+            ));
+        }
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("WAL request ID exhausted"))?;
+        Ok(Request {
+            version,
+            identity,
+            operation,
+            lsn,
+            len: len as u32,
+            server: self.server,
+            client: self.port.id().value(),
+            id: self.sequence,
+        })
+    }
+
+    pub fn exchange<T>(
+        &mut self,
+        header: Q,
+        bytes: &[u8],
+        timeout: Duration,
+        complete: impl FnOnce(&R, &[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
+        // A send or wait failure is ambiguous. Never reuse this port after one.
         self.fenced = true;
         let deadline = Instant::now()
-            .checked_add(self.timeout)
+            .checked_add(timeout)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "WAL deadline overflow"))?;
         if owner(&self.service)? != self.server {
             return Err(io::Error::new(
@@ -270,20 +393,6 @@ impl Client {
                 "WAL storage owner changed",
             ));
         }
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("WAL request ID exhausted"))?;
-        let header = Request {
-            version: VERSION,
-            identity: self.identity,
-            operation,
-            lsn,
-            len: len as u32,
-            server: self.server,
-            client: self.port.id().value(),
-            id: self.sequence,
-        };
         let mut loan = self.port.loan_slice(bytes.len()).map_err(ipc_error)?;
         *loan.user_header_mut() = header;
         loan.payload_mut().copy_from_slice(bytes);
@@ -301,61 +410,25 @@ impl Client {
             let connected = pending.is_connected();
             if let Some(response) = pending.receive().map_err(ipc_error)? {
                 remaining(deadline)?;
-                let reply = response.user_header();
-                if response.origin().value() != self.server || reply.request != header {
+                if response.origin().value() != self.server {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "mismatched WAL IPC reply",
                     ));
                 }
-                let payload = response.payload();
-                if reply.error != 0 {
-                    if payload.is_empty()
-                        || payload.len() > MAX_ERROR
-                        || reply.progress != Progress::default()
-                    {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidData,
-                            "invalid WAL IPC error",
-                        ));
-                    }
-                    let message = std::str::from_utf8(payload).map_err(ipc_error)?;
-                    let kind = match reply.error {
-                        INVALID => ErrorKind::InvalidInput,
-                        PAST_END => ErrorKind::UnexpectedEof,
-                        FULL => ErrorKind::StorageFull,
-                        CORRUPT => ErrorKind::InvalidData,
-                        STALE => ErrorKind::NotConnected,
-                        IO => ErrorKind::Other,
-                        _ => {
-                            return Err(io::Error::new(
-                                ErrorKind::InvalidData,
-                                "unknown WAL IPC error",
-                            ));
-                        }
-                    };
-                    self.fenced = !matches!(reply.error, INVALID | PAST_END | FULL);
-                    return Err(io::Error::new(kind, message.to_owned()));
-                }
-                let p = reply.progress;
-                if payload.len() != out.len()
-                    || p.start_lsn > p.durable_end
-                    || p.durable_end > p.written_end
-                    || (operation == WRITE && p.written_end != lsn + len as u64)
-                    || (operation == FLUSH && p.durable_end < lsn)
-                    || (operation == READ
-                        && (lsn < p.start_lsn || lsn + len as u64 > p.written_end))
-                {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidData,
-                        "invalid WAL IPC completion",
-                    ));
-                }
-                out.copy_from_slice(payload);
-                self.fenced = false;
-                return Ok((p, reply.grant));
+                let result = complete(response.user_header(), response.payload());
+                self.fenced = result.as_ref().is_err_and(|e| {
+                    !matches!(
+                        e.kind(),
+                        ErrorKind::InvalidInput
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::StorageFull
+                            | ErrorKind::NotFound
+                    )
+                });
+                return result;
             }
-            if !connected {
+            if !connected || !self.watch.as_ref().map_or(Ok(true), ProcessWatch::alive)? {
                 return Err(io::Error::new(
                     ErrorKind::NotConnected,
                     "WAL service disconnected",

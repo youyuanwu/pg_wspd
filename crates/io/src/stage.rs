@@ -47,6 +47,9 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
         ));
     }
     directory.try_lock()?;
+    if target.join("external.owner").try_exists()? {
+        return Err(invalid("external WAL target cannot be used for staging"));
+    }
     let mut owner = None;
     let mut snapshot = None;
     let mut fresh = false;
@@ -54,7 +57,14 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
     let server = Server::bind_stage(ipc)?;
     super::serve(server, |request| {
         if let Operation::Stage { start, grant } = request {
-            let next = Owner::prepare(&target, owner.as_ref(), start)?;
+            let next = Owner::prepare(
+                &target,
+                owner.as_ref(),
+                start.binding,
+                start.pid,
+                start.mode == StageMode::Create,
+                start.reset,
+            )?;
             let stage = next.binding().stage;
             if snapshot.is_none() {
                 snapshot = Some(claim(&target, capacity, stage, start.mode)?);

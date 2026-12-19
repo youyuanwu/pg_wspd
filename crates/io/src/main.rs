@@ -14,6 +14,7 @@ use pg_wspd_protocol::{Identity, Operation, Progress, Server};
 use pg_wspd_storage::{StoreConfig, WalStore};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
+mod external;
 mod ownership;
 mod stage;
 
@@ -22,6 +23,14 @@ mod stage;
 enum Command {
     /// Create a new store; never overwrite or open an existing one.
     Init(Options),
+    /// Serve a private external segment target (standalone, not PGDATA cutover).
+    External {
+        target: PathBuf,
+        #[arg(long)]
+        ipc_dir: PathBuf,
+        #[arg(long)]
+        capacity_bytes: u64,
+    },
     /// Accept a one-time snapshot of a fresh PostgreSQL cluster's bootstrap WAL.
     Stage {
         target: PathBuf,
@@ -76,6 +85,13 @@ impl Options {
 
 fn main() -> io::Result<()> {
     let (options, root, generation) = match Command::parse() {
+        Command::External {
+            target,
+            ipc_dir,
+            capacity_bytes,
+        } => {
+            return external::run(target, ipc_dir, capacity_bytes);
+        }
         Command::Init(options) => {
             return WalStore::create(&options.store, options.config()).map(drop);
         }
@@ -114,12 +130,16 @@ fn serve(
     mut server: Server,
     mut handle: impl FnMut(Operation<'_>) -> io::Result<Progress>,
 ) -> io::Result<()> {
+    serve_loop(|| server.serve_one(&mut handle))
+}
+
+fn serve_loop(mut serve_one: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
     while !stop.load(Ordering::Relaxed) {
-        if !server.serve_one(&mut handle)? {
+        if !serve_one()? {
             thread::sleep(Duration::from_micros(100));
         }
     }

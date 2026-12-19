@@ -157,7 +157,7 @@ PostgreSQL reads the current checkpoint and replays WAL from native files.
 ### External activation design (future)
 
 Use the [core-owned selector](#external-admission-guard) `wal_storage_provider=pg_wspd`
-and a dedicated [external service](ipc.md#external-service-protocol-proposed).
+and a dedicated [external service](ipc.md#external-service-protocol).
 For an unbound cluster require **both** this selector and `pg_wspd.bootstrap=on`.
 Core must reject a missing provider even on first start; an extension-only
 GUC could remain an inert placeholder without the preload. The bootstrap
@@ -260,7 +260,7 @@ next startup  new generation, latest published images; no native segment lookup
    redo's WAL-before-data checks still apply; redo cannot modify `S`.
 4. **Resume.** PostgreSQL [validates the stop](#validating-the-end-of-wal)
    and chooses `I`, not necessarily its last complete record end. Require
-   the [write grant](ipc.md#external-service-protocol-proposed) for `S`
+   the [write grant](ipc.md#external-service-protocol) for `S`
    and `I` before initializing insert, write and flush progress. This
    changes permission, not files. On a partial page retain exactly the
    verified prefix before `I`; at a missing continuation start a new page

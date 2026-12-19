@@ -12,6 +12,8 @@ use pg_wspd_protocol::{
     Binding, Client, Identity, MAX_CLIENTS, MAX_PAYLOAD, Stage, StageMode, Start, publish_record,
 };
 
+#[path = "service/external.rs"]
+mod external;
 #[path = "service/postgres.rs"]
 mod postgres;
 

@@ -22,8 +22,9 @@ until an external provider is available. Selecting it does not convert a cluster
 
 **Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
 will use the new [segment engine](architecture/wal-storage.md#external-segment-semantics)
-for live WAL and crash recovery. It is available as a storage library only;
-the current service and staging path still use the append-only API.
+for live WAL and crash recovery. The [standalone external service](architecture/ipc.md#external-service-protocol)
+now exposes that engine over IPC to test coordinators, **not PostgreSQL**.
+The v2 service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and
@@ -53,8 +54,9 @@ formats against `pg_waldump`.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
 for the difference between accepting writes and publishing a durable prefix.
-Run `just ipc-test` to exercise the service in separate processes without
-building PostgreSQL.
+Run `just ipc-test` to exercise both protocols in separate processes without
+building PostgreSQL. The [real-time deadline test](architecture/ipc.md#external-ipc-deadlines)
+runs separately.
 
 ## Rust pass-through provider
 

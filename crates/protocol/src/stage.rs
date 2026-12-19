@@ -76,12 +76,7 @@ impl Binding {
         let id = stage.identity;
         if (create && (id.store_id != 0 || id.generation != 0 || self.transition != 0))
             || (!create && (id.generation == 0 || self.transition == 0 || id.store_id == 0))
-            || id.system_id == 0
-            || id.timeline != 1
-            || !id.segment_size.is_power_of_two()
-            || !(1 << 20..=1 << 30).contains(&id.segment_size)
-            || !id.block_size.is_power_of_two()
-            || !(1024..=65536).contains(&id.block_size)
+            || !id.valid_primary()
             || stage.checkpoint < u64::from(id.segment_size)
             || stage.end <= stage.checkpoint
             || stage.end - stage.checkpoint > u64::from(id.block_size)

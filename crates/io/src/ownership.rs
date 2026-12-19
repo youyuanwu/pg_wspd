@@ -1,21 +1,18 @@
 use std::{
     fs,
     io::{self, ErrorKind},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::MetadataExt,
-    },
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 
-use pg_wspd_protocol::{Binding, StageMode, Start, load_record, publish_record};
-use serde::{Deserialize, Serialize};
+use pg_wspd_protocol::{Binding, Identity, ProcessWatch, load_record, publish_record};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 fn reject(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::NotConnected, message)
 }
 
-fn random_id() -> io::Result<u128> {
+pub(super) fn random_id() -> io::Result<u128> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
     let id = u128::from_le_bytes(bytes);
@@ -30,28 +27,6 @@ struct Process {
     pid: u32,
     boot: String,
     ticks: u64,
-}
-
-fn pidfd(pid: u32) -> io::Result<OwnedFd> {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-}
-
-fn alive(fd: &OwnedFd) -> io::Result<bool> {
-    let mut event = libc::pollfd {
-        fd: fd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    match unsafe { libc::poll(&mut event, 1, 0) } {
-        0 => Ok(true),
-        1 if event.revents & (libc::POLLIN | libc::POLLHUP) != 0 => Ok(false),
-        -1 => Err(io::Error::last_os_error()),
-        _ => Err(reject("cannot verify postmaster liveness")),
-    }
 }
 
 impl Process {
@@ -71,77 +46,112 @@ impl Process {
     }
 
     fn still_alive(&self) -> io::Result<bool> {
-        let fd = match pidfd(self.pid) {
+        let fd = match ProcessWatch::open(self.pid) {
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
             other => other?,
         };
-        Ok(alive(&fd)? && *self == Self::read(self.pid)?)
+        Ok(fd.alive()? && *self == Self::read(self.pid)?)
+    }
+}
+
+pub(super) trait LocalBinding: Copy + Eq + Serialize + DeserializeOwned {
+    const RECORD: &'static str;
+    const RETRY_RESERVATION: bool = false;
+    fn directory(&self) -> (u64, u64);
+    fn fields(&mut self) -> (&mut Identity, &mut u128);
+    fn verify(&self, data: &Path) -> io::Result<()>;
+}
+
+impl LocalBinding for Binding {
+    const RECORD: &'static str = "owner";
+
+    fn directory(&self) -> (u64, u64) {
+        (self.stage.device, self.stage.inode)
+    }
+
+    fn fields(&mut self) -> (&mut Identity, &mut u128) {
+        (&mut self.stage.identity, &mut self.transition)
+    }
+
+    fn verify(&self, data: &Path) -> io::Result<()> {
+        let pending = Binding::load(&data.join(Binding::PENDING))?;
+        let completed = Binding::load(&data.join(Binding::COMPLETED))?;
+        if pending.is_some() == completed.is_some() || pending.or(completed) != Some(*self) {
+            return Err(reject("postmaster has not published the WAL binding"));
+        }
+        Ok(())
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Record {
-    binding: Binding,
-    previous: Option<Binding>,
+struct Record<B> {
+    binding: B,
+    previous: Option<B>,
     pending: bool,
     process: Process,
     device: u64,
     inode: u64,
 }
 
-pub(super) struct Owner {
-    record: Record,
-    fd: OwnedFd,
+pub(super) struct Owner<B> {
+    record: Record<B>,
+    fd: ProcessWatch,
 }
 
-impl Owner {
-    pub fn binding(&self) -> Binding {
+impl<B: LocalBinding> Owner<B> {
+    pub fn binding(&self) -> B {
         self.record.binding
     }
 
     pub fn check(&self) -> io::Result<()> {
-        if self.record.pending || !alive(&self.fd)? {
+        if self.record.pending || !self.fd.alive()? {
             return Err(reject("WAL generation not owned by a live postmaster"));
         }
         Ok(())
     }
 
-    pub fn prepare(target: &Path, current: Option<&Self>, start: Start) -> io::Result<Self> {
+    pub fn prepare(
+        target: &Path,
+        current: Option<&Self>,
+        previous: B,
+        pid: u32,
+        create: bool,
+        reset: bool,
+    ) -> io::Result<Self> {
         let dir = fs::metadata(target)?;
-        let old: Option<Record> = load_record(&target.join("owner"))?;
+        let old: Option<Record<B>> = load_record(&target.join(B::RECORD))?;
         if let Some(current) = current
             && old.as_ref() != Some(&current.record)
         {
             return Err(reject("WAL ownership record changed"));
         }
-        let mut binding = start.binding;
-        let fd = pidfd(start.pid)?;
-        let process = Process::read(start.pid)?;
-        let cwd = format!("/proc/{}/cwd", start.pid);
+        let mut binding = previous;
+        let fd = ProcessWatch::open(pid)?;
+        let process = Process::read(pid)?;
+        let cwd = format!("/proc/{pid}/cwd");
         let data = fs::metadata(&cwd)?;
-        if binding.stage.device != data.dev()
-            || binding.stage.inode != data.ino()
+        if binding.directory() != (data.dev(), data.ino())
             || fs::read_to_string(Path::new(&cwd).join("postmaster.pid"))?
                 .lines()
                 .next()
                 .and_then(|p| p.parse().ok())
-                != Some(start.pid)
-            || !alive(&fd)?
+                != Some(pid)
+            || !fd.alive()?
         {
             return Err(reject("postmaster or physical data directory mismatch"));
         }
 
         let mut retry = None;
         match old {
-            None if start.mode == StageMode::Create && !start.reset => {
+            None if create && !reset => {
                 if fs::read_dir(target)?.next().transpose()?.is_some() {
                     return Err(reject("bootstrap target is not empty"));
                 }
-                binding.stage.identity.store_id = random_id()?;
+                binding.fields().0.store_id = random_id()?;
             }
             None => return Err(reject("missing or mismatched bootstrap claim")),
             Some(old) => {
-                if start.mode == StageMode::Create
+                if (create && !B::RETRY_RESERVATION)
                     || dir.dev() != old.device
                     || dir.ino() != old.inode
                     || (old.binding != binding && !(old.pending && old.previous == Some(binding)))
@@ -150,7 +160,7 @@ impl Owner {
                 }
                 // A reset is an explicit surrender by the same postmaster
                 // after its children exit, not permission to rebind a new server.
-                if start.reset {
+                if reset {
                     if old.pending || old.process != process {
                         return Err(reject("invalid WAL ownership surrender"));
                     }
@@ -170,18 +180,17 @@ impl Owner {
         if let Some(proposed) = retry {
             binding = proposed;
         } else {
-            binding.stage.identity.generation = binding
-                .stage
-                .identity
+            let (identity, transition) = binding.fields();
+            identity.generation = identity
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| reject("WAL generation exhausted"))?;
-            binding.transition = random_id()?;
+            *transition = random_id()?;
         }
         Ok(Self {
             record: Record {
                 binding,
-                previous: (start.mode != StageMode::Create).then_some(start.binding),
+                previous: (!create || B::RETRY_RESERVATION).then_some(previous),
                 pending: true,
                 process,
                 device: dir.dev(),
@@ -192,21 +201,19 @@ impl Owner {
     }
 
     pub fn publish(&self, target: &Path) -> io::Result<()> {
-        publish_record(&target.join("owner"), &self.record)
+        publish_record(&target.join(B::RECORD), &self.record)
     }
 
     pub fn confirm(&mut self, target: &Path, transition: u128) -> io::Result<()> {
-        if !self.record.pending || self.record.binding.transition != transition || !alive(&self.fd)?
+        if !self.record.pending
+            || *self.record.binding.fields().1 != transition
+            || !self.fd.alive()?
         {
             return Err(reject("invalid WAL generation confirmation"));
         }
         let data = format!("/proc/{}/cwd", self.record.process.pid);
-        let pending = Binding::load(&Path::new(&data).join(Binding::PENDING))?;
-        let completed = Binding::load(&Path::new(&data).join(Binding::COMPLETED))?;
-        if pending.is_some() == completed.is_some()
-            || pending.or(completed) != Some(self.record.binding)
-            || !alive(&self.fd)?
-        {
+        self.record.binding.verify(Path::new(&data))?;
+        if !self.fd.alive()? {
             return Err(reject("postmaster has not published the WAL binding"));
         }
         let committed = Record {
@@ -214,7 +221,7 @@ impl Owner {
             previous: None,
             ..self.record.clone()
         };
-        publish_record(&target.join("owner"), &committed)?;
+        publish_record(&target.join(B::RECORD), &committed)?;
         self.record = committed;
         Ok(())
     }

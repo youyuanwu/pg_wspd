@@ -98,8 +98,11 @@ staging snapshot or restoring local segments is not an intermediate step.
   rewrite that does not increase the high-water mark. Crash again while
   restoring the undo journal. Confirm `resume` alone changes no file
   bytes, snapshot ID or durable flush receipt.
-- [ ] Repeat offset I/O, coverage and crash checks through the external
-  IPC service, including a lost barrier reply and ownership change.
+- [x] Exercise offset I/O, coverage, one-use startup tickets, cross-client
+  barriers, ownership change and service loss through the standalone
+  [external IPC service](architecture/ipc.md#external-service-protocol).
+- [ ] Inject a lost barrier reply after publication through external IPC
+  and verify PostgreSQL fences all clients without replaying the request.
 - [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
   a complete switch record but inside the padding, then crash before the
   switch finishes. PG must resume at the next segment, write a committed
@@ -134,7 +137,8 @@ staging snapshot or restoring local segments is not an intermediate step.
 - [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
-- [ ] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines).
+- [x] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines)
+  in the standalone client.
   A 5-second flush and a 45-second store recovery request should succeed.
   An unanswered request must expire at its own deadline despite wakeups.
   Confirmed disconnects must fail promptly without waiting for expiry.
