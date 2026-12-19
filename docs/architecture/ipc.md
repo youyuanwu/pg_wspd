@@ -6,30 +6,30 @@ It does not start PostgreSQL, intercept server WAL or require pgrx.
 
 ## Managed service lifecycle
 
-`pg_wspd.service_mode` selects who launches `pg_wspd_io`, not where
-PostgreSQL writes WAL. `external` (default) leaves the service under
-operator control. `managed` currently requires [bootstrap staging](recovery.md#run-the-staging-prototype)
-on Linux. The [extension](../../crates/core/src/managed.rs) runs in the
+**Proposed, not implemented.** `pg_wspd.service_mode` selects who launches
+`pg_wspd_io`, not where PostgreSQL writes WAL. `external` preserves today's
+operator-launched service. In `managed` mode the extension runs in the
 postmaster and launches one direct child for the lifetime of the instance.
 It watches that child through the [postmaster hooks](postgresql-wal-api.md#postmaster-child-hooks),
-without a watchdog worker, liveness polling loop or dedicated backend type.
-Neither mode enables live external WAL.
+without a watchdog worker, polling loop or dedicated backend type. This contract
+applies even during [snapshot staging](#bootstrap-staging-service), when
+native WAL is still authoritative. Neither mode enables live external WAL.
 
 ### Startup and supervision
 
 1. During shared preload, the extension registers child-exit and shutdown
    hooks. During [postmaster initialization](wal-storage.md#process-initialization)
-   it runs `pg_wspd_io stage` from the PostgreSQL binary directory without
-   a shell. The child runs in its own process group. Linux `close_range`
-   with `CLOSE_RANGE_CLOEXEC` (Linux 5.11+) prevents inheritance of
-   postmaster descriptors beyond standard I/O.
-2. The extension records the child PID in postmaster-local state. After
-   binding IPC and installing signal handlers the child reports its server
-   port ID over a private socket on stdin. The extension waits up to two
-   seconds for that ID and pins it before issuing the first staging request.
-   It never adopts an existing endpoint. Core checks the PID before launching
-   WAL users and reaps the child on startup failure, including failures
-   before the main event loop.
+   it launches the installed executable directly with the storage directory,
+   capacity, store ID and IPC directory. No shell or detached launcher.
+   The service must not inherit listener sockets or descriptors that keep
+   the postmaster's liveness pipe open.
+2. Record the PID and `starting` state before allowing exit dispatch.
+   Keep them in postmaster-local state, not resettable shared memory.
+   Require a bounded readiness handshake tying the child to the IPC server
+   port, then check the store identity and mark it `running`. Never adopt
+   an existing endpoint. Finish bootstrap or ownership checks before
+   launching WAL users. A failed start must stop and reap the child even
+   if the postmaster has not entered its main event loop.
 3. On an unrelated backend crash, keep the healthy service running while
    PostgreSQL recreates shared memory. Revalidate the same child and port;
    never launch a second service. This does not bypass the
@@ -55,10 +55,9 @@ For smart or fast shutdown, keep the service available through the final
 checkpoint, flush and exit of all WAL users. Only then does the shutdown
 hook request a stop. The exit hook may accept a clean exit only for that
 child with `stop_requested` set. A forced stop, signal death or nonzero exit is
-not a clean shutdown. Core allows five seconds for `SIGTERM` before
-escalating to `SIGKILL`. Immediate shutdown skips the checkpoint. The child
-sets Linux `PR_SET_PDEATHSIG` to `SIGKILL` and rechecks its parent before
-exec so abrupt postmaster death cannot leave an orphaned writer.
+not a clean shutdown. Immediate shutdown skips the checkpoint. If the
+postmaster itself dies, the service must detect parent death independently,
+stop accepting requests and exit rather than become an orphaned writer.
 
 ## Run a disposable store
 

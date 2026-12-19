@@ -10,8 +10,6 @@ The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-pro
 checks attachment and reads service status without sending WAL. Alternatively,
 [first-start staging](architecture/recovery.md#run-the-staging-prototype)
 imports and verifies the initial shutdown WAL once, without activating it.
-For staging, [managed mode](architecture/ipc.md#managed-service-lifecycle)
-lets PostgreSQL launch the service and shut down if the service dies.
 
 | Question | Document |
 | --- | --- |
@@ -68,16 +66,13 @@ cross-segment record in a disposable cluster. It also runs the
 [IPC lifecycle and staging tests](../crates/io/tests/service/postgres.rs)
 with separate services and private, Unix-socket-only PostgreSQL clusters.
 These cover 1 and 16 MiB WAL segments, interrupted imports, invalid
-checkpoints, occupied targets, native crash recovery, managed child
-supervision and loss of either the service or the postmaster.
+checkpoints, occupied targets, service loss and native crash recovery.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
 Do not preload the C test provider alongside it. Registration is
 cluster-wide; installing the SQL extension exposes diagnostics only.
-Rebuild both the server and the provider for the postmaster hooks, even
-if upgrading from an earlier API v3 build. `just install` installs the
-matching `pg_wspd_io` alongside `postgres` and the pgrx extension. Use a fresh
+Version 3 requires rebuilding both the server and the provider. Use a fresh
 test cluster or recreate the SQL extension to install the new diagnostic.
 
 ```sql

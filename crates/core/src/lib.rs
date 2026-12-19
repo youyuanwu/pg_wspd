@@ -5,7 +5,6 @@ use pgrx::{PgMemoryContexts, prelude::*};
 
 mod bootstrap;
 mod ipc;
-mod managed;
 
 pgrx::pg_module_magic!(name, version);
 

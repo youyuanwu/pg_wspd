@@ -22,8 +22,6 @@ init:
     cargo pgrx init --pg19 "{{pg_config}}"
 
 install:
-    cargo build --locked -p pg_wspd_io
-    install -m 755 "${CARGO_TARGET_DIR:-target}/debug/pg_wspd_io" "$("{{pg_config}}" --bindir)/pg_wspd_io"
     cargo pgrx install --package pg_wspd --pg-config "{{pg_config}}" --cargo=--locked
 
 test: install

@@ -17,7 +17,7 @@ disposable, single-timeline cluster. It uses three
 
 Run native `initdb`, configure the preloaded provider and the
 [external profile](../design.md#external-mode-admission), and provision an
-empty target. In default `external` mode, start the service first. In
+empty target. Start the service before PostgreSQL today. In proposed
 [managed mode](ipc.md#managed-service-lifecycle), start only PostgreSQL;
 the preloaded extension launches the service in the postmaster before bootstrap.
 Use this same sequence in the [test fixture](../../crates/io/tests/service/postgres.rs).
@@ -25,20 +25,24 @@ There is no offline import command or test-only conversion path.
 
 ### Run the staging prototype
 
-After `just init`, use a fresh, disposable directory and the repository-local
-PG19 binaries. This example uses managed mode on Linux 5.11 or later:
+After `just init`, rebuild the extension and service from the same checkout.
+Use a fresh, disposable directory and the repository-local PG19 binaries:
 
 ```bash
 just install
+cargo build --locked -p pg_wspd_io
 export PATH="$PWD/.pgrx/pg19/bin:$PATH"
 work=$(mktemp -d)
 initdb -D "$work/data" --no-locale --wal-segsize=1
 mkdir -m 700 "$work/ipc" "$work/target"
+target/debug/pg_wspd_io stage "$work/target" --ipc-dir "$work/ipc" \
+    --store-id 41 --capacity-bytes 33554432
 ```
 
-Append these settings to `postgresql.conf`, substituting the absolute
-path printed by `echo "$work"`. Do **not** set `pg_wspd.generation`
-or run `pg_wspd_io init` for staging.
+Leave the service running. In a second terminal, use the same `work`
+path and PG19 binaries. Append these settings to `postgresql.conf`,
+substituting the actual absolute paths. Do **not** set `pg_wspd.generation`
+or run `pg_wspd_io init` for this mode.
 
 ```ini
 listen_addresses = ''
@@ -55,28 +59,13 @@ shared_preload_libraries = 'pg_wspd'
 pg_wspd.ipc_directory = '/absolute/path/to/work/ipc'
 pg_wspd.store_id = '41'
 pg_wspd.bootstrap = on
-pg_wspd.service_mode = 'managed'
-pg_wspd.storage_directory = '/absolute/path/to/work/target'
-pg_wspd.capacity_bytes = '33554432'
 ```
-
-Start and stop only PostgreSQL. It manages the service automatically:
 
 ```bash
 pg_ctl -D "$work/data" -l "$work/postgres.log" start
 psql -h "$work" -d postgres -c 'CREATE EXTENSION pg_wspd' \
     -c 'SELECT * FROM pg_wspd_ipc_status()'
 pg_ctl -D "$work/data" stop
-```
-
-To run the service independently, omit the last three settings and run
-the following command in a separate terminal **before** starting PostgreSQL.
-Use the same `work` path and PG19 binaries. Stop it with Ctrl-C after
-PostgreSQL stops.
-
-```bash
-pg_wspd_io stage "$work/target" --ipc-dir "$work/ipc" \
-    --store-id 41 --capacity-bytes 33554432
 ```
 
 The [extension](../../crates/core/src/bootstrap.rs) requires a clean
@@ -100,8 +89,8 @@ instead of copying current WAL. Missing or corrupt snapshots stop startup.
 
 No local segments are removed. Later PostgreSQL writes and recovery use
 native files only; the snapshot is neither a mirror nor a current backup.
-`CREATE EXTENSION` is for diagnostics only. `just test` exercises both
-managed and independently launched staging services.
+`CREATE EXTENSION` is for diagnostics only. Stop the service with Ctrl-C
+after PostgreSQL stops. `just test` runs this workflow automatically.
 
 ### External activation design (future)
 

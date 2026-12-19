@@ -50,13 +50,7 @@ fn claim(
     }
 }
 
-pub(super) fn run(
-    target: PathBuf,
-    ipc: PathBuf,
-    store_id: u64,
-    capacity: u64,
-    managed: bool,
-) -> io::Result<()> {
+pub(super) fn run(target: PathBuf, ipc: PathBuf, store_id: u64, capacity: u64) -> io::Result<()> {
     let directory = File::open(&target)?;
     if !directory.metadata()?.is_dir() || capacity == 0 {
         return Err(invalid(
@@ -66,7 +60,7 @@ pub(super) fn run(
     directory.try_lock()?;
     let mut snapshot: Option<(Stage, WalStore)> = None;
     let server = Server::bind_stage(ipc, store_id)?;
-    super::serve(server, managed, |request| {
+    super::serve(server, |request| {
         if let Operation::Stage { stage, mode } = request {
             if let Some((current, store)) = &snapshot {
                 if *current != stage
