@@ -1,0 +1,98 @@
+# pg_wspd documentation
+
+Start with the [design overview](design.md) for the architecture and scope.
+The current fork supports **native pass-through only**. Use the
+[Rust provider](#rust-pass-through-provider) to observe writes, flushes and recovery
+or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
+using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
+and [shared-memory service](architecture/ipc.md) run independently.
+The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-probe)
+checks attachment and reads service status without sending WAL. Alternatively,
+[first-start staging](architecture/recovery.md#run-the-staging-prototype)
+imports and verifies the initial shutdown WAL once, without activating it.
+
+| Question | Document |
+| --- | --- |
+| Where does the PostgreSQL fork dispatch WAL I/O? | [PostgreSQL WAL provider API](architecture/postgresql-wal-api.md) |
+| When are writes visible and commits durable? | [WAL storage and durability](architecture/wal-storage.md) |
+| How do multiple clients write, flush and read WAL? | [Standalone IPC service and client](architecture/ipc.md) |
+| How does a cluster start and recover without local segments? | [Bootstrap and recovery](architecture/recovery.md) |
+| Which PostgreSQL consumers need to use the provider? | [WAL access paths](architecture/wal-access-paths.md) |
+| What must be checked before enabling each feature? | [Deferred work and acceptance checklist](deferred.md) |
+
+## Standalone POSIX WAL store
+
+Run `just storage-test` (or `cargo test --locked -p pg_wspd_storage`) with
+the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
+is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
+not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
+directories to exercise native segment layout and integrity. Separate
+[crash tests](../crates/storage/src/crash_tests.rs) interrupt publication
+and simulate a torn partial-page append.
+
+See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
+for the difference between accepting writes and publishing a durable prefix.
+Run `just ipc-test` to exercise the service in separate processes without
+building PostgreSQL.
+
+## Rust pass-through provider
+
+From the repository root, use rustup with the [pinned toolchain](../rust-toolchain.toml),
+`just`, a C toolchain, make, bison, flex, zlib headers, Perl with `IPC::Run`
+and matching Clang and libclang versions. Use the fork, not stock PG19:
+pgrx generates the callback types from its installed headers.
+
+```sh
+git submodule update --init postgres
+cargo install cargo-pgrx --version 0.20.1 --locked --jobs 2
+just init
+just check
+```
+
+`just init` builds PG19 with assertions and WAL provider support, installs
+it under `.pgrx/pg19` and registers its `pg_config`. The default `PGRX_HOME`
+is repository-local; use a dedicated location if overriding it. Re-run
+`just init` after changing PostgreSQL sources. Builds default to two jobs.
+
+After `just init`, `just storage-pg-test` imports a real PG19 checkpoint
+segment into the store, compares the raw files byte for byte and runs
+`pg_waldump` directly against the store. No server is needed for this test.
+
+`just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
+`just provider-test` (the fork's C provider) and `just test` (Rust provider).
+The latter installs the extension and uses PostgreSQL's TAP harness to
+exercise late loading, shared counters, crash replay and an incomplete
+cross-segment record in a disposable cluster. It also runs the
+[IPC lifecycle and staging tests](../crates/io/tests/service/postgres.rs)
+with separate services and private, Unix-socket-only PostgreSQL clusters.
+These cover 1 and 16 MiB WAL segments, interrupted imports, invalid
+checkpoints, occupied targets, service loss and native crash recovery.
+
+For a disposable cluster using this build, run `just install`, set
+`shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
+Do not preload the C test provider alongside it. Registration is
+cluster-wide; installing the SQL extension exposes diagnostics only.
+Version 3 requires rebuilding both the server and the provider. Use a fresh
+test cluster or recreate the SQL extension to install the new diagnostic.
+
+```sql
+CREATE EXTENSION pg_wspd;
+SELECT * FROM pg_wspd_wal_stats();
+SELECT * FROM pg_wspd_recovery_stats();
+```
+
+`writes` counts completed batches. `logical_bytes` counts newly written
+WAL, while `physical_bytes` includes whole-page rewrites. `flushes` counts
+completed barriers, not necessarily system calls; `segment_flushes` is
+the subset ending on segment boundaries. Counters are shared across
+processes and reset when PostgreSQL recreates shared memory. Each counter
+is sampled independently, so concurrent writes can affect comparisons.
+
+`pg_wspd_recovery_stats()` reports full local startup page reads (including
+re-reads) and the subset fetched for checkpoint lookup. `record_end` is
+the end of the last complete record. `insert_lsn` is PostgreSQL's chosen
+restart position, not the current live insertion point. If a continuation
+is missing, `aborted_record` and `missing_continuation` identify the
+interrupted record and the page where writing resumes. Positions are
+text in PostgreSQL LSN notation (cast with `::pg_lsn`), or NULL when
+unavailable. These observations do not establish external durability.

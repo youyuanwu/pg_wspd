@@ -1,0 +1,136 @@
+# Deferred WAL storage work
+
+This checklist tracks the safety checks for the [first external primary](design.md#initial-scope)
+and acceptance criteria for [later WAL access paths](architecture/wal-access-paths.md#later-increments).
+All items are open. Source links identify PG19 integration points, not
+an exhaustive call-site audit.
+Recheck them when updating the PostgreSQL pin.
+
+## Managed service supervision
+
+- [ ] Verify [child-exit dispatch](architecture/postgresql-wal-api.md#postmaster-child-hooks)
+  handles a matching PID exactly once, even on immediate exit before
+  readiness. Test multiple exits per `SIGCHLD`, unrelated children and
+  no subscribers. Preserve core's own child handling and untracked fallback.
+- [ ] Verify [managed startup](architecture/ipc.md#managed-service-lifecycle)
+  launches one direct child before bootstrap. Reject launch failure,
+  readiness timeout and an unrelated endpoint without leaking a process.
+  Verify a backend crash reset preserves the same healthy child.
+- [ ] Force service exits with status 0, status 1 and `SIGKILL`, including
+  while idle, during recovery and before the shutdown checkpoint completes.
+  With `restart_after_crash=on`, verify all sessions terminate, the
+  postmaster exits nonzero and neither process restarts automatically.
+- [ ] Verify orderly shutdown keeps the service through the last flush,
+  then reaps it. An exit pending before the stop request must not count
+  as a clean stop. Test immediate shutdown, a stuck service and abrupt
+  postmaster death. Check for orphan processes and retained store locks.
+  Confirm externally launched services are not signalled by PostgreSQL.
+
+## Required before enabling the first external primary
+
+Feature support can wait; preventing silent access to stale or absent WAL
+cannot. These checks apply only to external mode.
+
+- [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
+  with native `initdb` and the same startup path as the external primary.
+  Verify the imported bytes through the shutdown end, not segment EOF,
+  and the first external checkpoint read. Reject disabled bootstrap,
+  invalid source WAL and a populated target. Leave the flag on across
+  restarts and prove there is no reimport, including after store loss.
+- [ ] Interrupt reservation, import, flush, binding publication, segment
+  retirement and activation. Verify local WAL survives until the external
+  copy is durable and verified. Only a matching pending transition can
+  continue; native builds and mutating tools must refuse pending clusters.
+- [ ] Audit backend segment opens, reads, writes, syncs and directory scans.
+  Route every path reachable in the supported configuration through the
+  provider or reject the operation before it touches local segments.
+  Test with no local segments during normal operation, checkpoint, shutdown
+  and crash recovery.
+- [ ] Trace [generic WAL reads](../postgres/src/backend/access/transam/xlogreader.c)
+  and [local page reads](../postgres/src/backend/access/transam/xlogutils.c).
+  In particular, [two-phase transactions](../postgres/src/backend/access/transam/twophase.c)
+  can read WAL during normal operation. Require `max_prepared_transactions=0`
+  until supported. Check [repack](../postgres/src/backend/commands/repack_worker.c)
+  and [pg_walinspect](../postgres/contrib/pg_walinspect/pg_walinspect.c) too.
+- [ ] Enforce the [external mode profile](design.md#external-mode-admission).
+  Exercise each rejection and verify native clusters remain unaffected.
+  Retain all external segments until safe removal is implemented; test that
+  capacity exhaustion fails explicitly without evicting required WAL.
+- [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
+  with competing starts, a copied directory, a stale generation, interrupted
+  ownership changes and postmaster crash restart. A rejected claimant must
+  not disrupt the current writer.
+- [ ] Distinguish a partial final header or continuation from a corrupt
+  durable record followed by acknowledged commits. The latter must fail
+  startup without changing the WAL bytes or active tail. Crash during
+  `resume` and verify the acknowledged prefix survives.
+- [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
+  for all WAL users, including startup and buffer eviction on first use.
+  Inject attachment failure before a critical section.
+- [ ] Reject local segments and `.partial` files at bound-cluster startup.
+  Test refusal by the fork's [pg_rewind](../postgres/src/bin/pg_rewind/parsexlog.c),
+  [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
+  [pg_upgrade](../postgres/src/bin/pg_upgrade/pg_upgrade.c) before mutation.
+  Verify refusal leaves local and service state intact.
+
+## Segment lifecycle and readers
+
+- [ ] **Retention and recycling.** Adapt `RemoveOldXlogFiles`,
+  `PreallocXlogFiles` and `XLogGetOldestSegno` in
+  [xlog.c](../postgres/src/backend/access/transam/xlog.c). Let PostgreSQL
+  determine the safe cutoff, accounting for redo, slots, WAL keep settings
+  and archiving as those features are enabled. Test concurrent readers,
+  crash during removal and restart at the oldest retained segment. Physical
+  file reuse and preallocation need not be required of every provider.
+- [ ] **Online WAL readers.** Support cross-segment reads without a kernel
+  file descriptor. Test prepared transaction commit and rollback before
+  and after checkpoint and restart, concurrent repack, and inspection at
+  the live WAL tail. Distinguish unavailable future WAL from removed WAL
+  and storage failure.
+- [ ] **Discovery and diagnostics.** Keep
+  [pg_ls_waldir()](../postgres/src/backend/utils/adt/genfile.c) local and
+  expose a separate inventory of service segments.
+  Verify reported timelines, sizes and retained ranges after cleanup.
+- [ ] **WAL summarization.** Adapt [the summarizer](../postgres/src/backend/postmaster/walsummarizer.c)
+  to find and read retained segments. Verify summaries against native WAL
+  and restart summarization across a segment boundary.
+
+## Replication, recovery and backups
+
+- [ ] **Physical streaming.** Route [sender reads](../postgres/src/backend/replication/walsender.c)
+  and [receiver writes and flushes](../postgres/src/backend/replication/walreceiver.c)
+  through the provider. The receiver bypasses `XLogWrite()`. Test streaming
+  across a switch, disconnect and standby crash; never report a flush LSN
+  beyond the standby service's durable end.
+- [ ] **Promotion and timelines.** Handle `XLogInitNewTimeline` and segment
+  prefix copying in [xlog.c](../postgres/src/backend/access/transam/xlog.c).
+  Inject a crash between service branching and local
+  [timeline history](../postgres/src/backend/access/transam/timeline.c)
+  publication. Restart and verify the parent prefix is preserved without
+  exposing the old timeline's suffix.
+- [ ] **Logical decoding and slots.** Adapt [decoding reads](../postgres/src/backend/replication/logical/logical.c)
+  and [slot retention](../postgres/src/backend/replication/slot.c). Verify
+  decoding resumes from a retained restart LSN after a crash and cleanup
+  cannot remove WAL needed by a valid slot.
+- [ ] **Archiving and point-in-time recovery.** Define how the
+  [archiver](../postgres/src/backend/postmaster/pgarch.c) obtains a complete
+  segment and how [archive restore](../postgres/src/backend/access/transam/xlogarchive.c)
+  imports it. Test failed archive retries, retention until archive success
+  and recovery to a target on a new timeline.
+- [ ] **Online backups.** Replace direct segment enumeration and file opens
+  in [basebackup.c](../postgres/src/backend/backup/basebackup.c). Specify
+  how a restored cluster acquires its own store binding. Restore a backup
+  taken during writes into an isolated store and recover without the
+  original service. Test incremental backups after summarization works.
+
+## Offline tools and later storage work
+
+- [ ] **Export and maintenance.** Verify a consistent export with
+  [pg_waldump](../postgres/src/bin/pg_waldump/pg_waldump.c) and
+  [pg_verifybackup](../postgres/src/bin/pg_verifybackup/pg_verifybackup.c).
+  Require a provider-aware migration or rebuild before lifting the
+  first-milestone restrictions on mutating tools.
+- [ ] **SPDK and pipelining.** Establish the POSIX service baseline first.
+  Run the same durability, ordering and recovery tests for each new backend
+  or submission policy. Measure commit latency and throughput at equivalent
+  durability; validate power-loss behavior separately from process crashes.

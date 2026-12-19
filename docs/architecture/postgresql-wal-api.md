@@ -1,0 +1,231 @@
+# PostgreSQL WAL provider API
+
+This is an experimental interface for the [PG19 fork](../design.md), not
+an upstream extension API. Version 3 wraps native WAL I/O. The proposed
+[external storage contract](wal-storage.md) requires a later API version.
+
+## Build modes and patch scope
+
+Follow the `USE_INJECTION_POINTS` pattern in
+[configure.ac](../../postgres/configure.ac) and
+[meson.build](../../postgres/meson.build). Both
+[build options](../design.md#fork-isolation) define `USE_WAL_STORAGE_MANAGER`
+only when enabled. Use the same generated configuration for the server,
+installed headers and extension build.
+
+| Build | Startup selection | Behavior |
+| --- | --- | --- |
+| Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
+| Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
+| Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
+| Enabled | External (future) | Require the preloaded provider and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
+
+Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
+macro in the fork's server and mutating tools. Reject an external request
+on an unsupported build or a bound cluster in native mode. A pending
+conversion blocks all startup except verified reconciliation by the
+matching provider. The guard must not depend on the provider library.
+
+Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
+and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
+integration points or in shared helpers rather than duplicating native
+functions. Preserve WAL formats, locking and group commit. Avoid changing
+existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
+out of PostgreSQL core.
+
+Gate the proposed [postmaster child hooks](#postmaster-child-hooks) under
+the same macro. Keep executable selection, launch and service-specific
+policy in the extension, not in PostgreSQL core.
+
+Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
+must read external pages and preserve the reason replay stopped, with
+[xlogreader.c](../../postgres/src/backend/access/transam/xlogreader.c)
+reporting record failures. Keep [process initialization](wal-storage.md#process-initialization)
+and primary write dispatch small. Aim for **fewer than 500 lines added
+plus deleted in existing PostgreSQL source files** for the first milestone,
+excluding new files and generated configuration. This is a review target,
+not a measured estimate or a reason to omit safety checks. Keep independent
+fork changes in separate commits to simplify rebasing onto PG19 updates.
+
+## Postmaster child hooks
+
+For [managed mode](ipc.md#managed-service-lifecycle), add two generic
+preload-only hooks separate from the WAL I/O callback table. This requires
+a small fork change; PG19 has no extension subscription to child exits.
+
+- **Child exit:** reuse the existing `SIGCHLD` latch and `waitpid()` loop in
+  [process_pm_child_exit](../../postgres/src/backend/postmaster/postmaster.c).
+  After handling PostgreSQL's own children, but before the untracked-child
+  fallback, dispatch `(pid, exitstatus, stop_requested)` to subscribers in
+  normal postmaster context, never in the signal handler. `unclaimed` passes the event to
+  the next subscriber or the original fallback. `handled` consumes an
+  expected exit. `terminate` consumes the event and requires nonzero
+  postmaster shutdown, not ordinary crash restart. Stop at the first claim.
+- **Shutdown:** on final postmaster shutdown, after WAL users exit, ask
+  each subscriber which child, if any, to stop. Do not invoke this hook
+  for a shared-memory reset. Core checks for an already exited child before
+  initiating the stop and delivers any pending exit as unexpected. Set
+  `stop_requested` only for the specific child targeted by the shutdown
+  hook, never merely because PostgreSQL is shutting down. Wait for
+  exit dispatch before completing shutdown; bound the wait and escalate
+  on timeout. Include cleanup for failures before the main loop starts.
+
+Core remains the sole reaper. The extension must not replace `SIGCHLD`,
+call `waitpid()` or wait synchronously inside a hook. During startup,
+check for early child exit before admitting WAL users; do not rely solely
+on the later server loop. Preserve a terminal action across concurrent
+shutdown or crash recovery, even with `restart_after_crash=on`. With no
+subscriber or no matching PID, preserve PostgreSQL's existing behavior.
+
+## Native pass-through API
+
+In [xlog.c](../../postgres/src/backend/access/transam/xlog.c), `XLogFlush()`,
+`XLogBackgroundFlush()` and WAL buffer eviction converge on `XLogWrite()`.
+Keep that scheduling and batching. Dispatch the actual segment I/O there,
+including segment completion **and** a flush with no new writes. Hooking
+only `pg_pwrite()` misses durability; hooking only `issue_xlog_fsync()`
+misses writes and paths where PostgreSQL assumes a synchronous file open.
+
+In `_PG_init()`, call `RegisterWalStorageProvider()` with a
+[`WalStorageProvider`](../../postgres/src/include/access/walstorage.h)
+using `WAL_STORAGE_API_VERSION`. Registration copies the table during
+`shared_preload_libraries` processing. Late or duplicate registration,
+incompatible versions and missing callbacks are errors. No registration
+means native I/O. No SQL extension installation is needed. Version 3 adds
+required process initialization; an older library is rejected before the
+server reads the new fields. Rebuild the provider against matching headers.
+
+`init_process()` runs once per [BaseInit](../../postgres/src/backend/utils/init/postinit.c)
+caller before `InitXLogInsert()`, not in the postmaster. The postmaster
+can use PG19's existing shared-memory initialization callback to publish
+the service identity. Only there, before concurrent users exist, can the
+provider read the control-file checkpoint timeline with
+`WalStorageCheckpointTimeLine()`. With matching headers and binaries,
+`WalStorageBootstrapEnd()` validates native shutdown WAL and returns its
+exclusive end for [snapshot staging](recovery.md#run-the-staging-prototype).
+This postmaster-only helper does not change the callback table, select
+external recovery or authorize removing local files.
+
+Primary writes and flushes:
+
+- `write` receives a contiguous page batch within one segment. Only
+  `[start_lsn, end_lsn)` is new, stable WAL. The physical batch can
+  include an already-written prefix and an unfinished page suffix.
+  Pass the original request to `WalStorageNativeWrite()` exactly once.
+- `flush` receives the timeline and exclusive logical write end. Call
+  `WalStorageNativeFlush()` exactly once with those arguments, even for a
+  flush without writes or a synchronous-open method. Core handles the
+  native descriptor, sync policy, retries, wait reporting and statistics.
+
+These two callbacks run in a critical section under `WALWriteLock`. Returning
+without native delegation or delegating twice triggers `PANIC` before
+core can publish progress.
+
+During clean primary startup and local crash recovery:
+
+- `read` runs at the page read in
+  [XLogPageRead](../../postgres/src/backend/access/transam/xlogrecovery.c)
+  after core selects and opens the segment. The request identifies the
+  file timeline, page LSN, minimum required bytes and checkpoint context.
+  Call `WalStorageNativeRead()` exactly once with the original request.
+  It returns the actual byte count or -1. Core preserves that result and
+  `errno` across the callback, so a provider cannot report a short read
+  as success. Missing or repeated delegation stops startup. Inspect only
+  returned bytes and never retain the pointer.
+- `finish_recovery` receives a read-only snapshot after PG19 adjusts for
+  missing continuations and before it initializes insertion state. It
+  separates the last complete record end from the proposed insertion LSN
+  and preserves the aborted-record and missing-page positions. There is
+  no native delegation for this notification.
+
+Archive and standby recovery bypass these callbacks. File selection,
+page and record validation, redo and segment lifecycle remain native.
+Version 3 does not authorize a service `resume` or replace local storage.
+
+The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
+pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
+It passes the original arguments to the native functions, then updates
+atomic counters in PG19 shared memory without inspecting WAL page data.
+See [setup and diagnostics](../README.md#rust-pass-through-provider).
+
+## Testing the native provider
+
+From the superproject root, use a separate build directory for each
+configuration. The TAP test needs Perl and `IPC::Run`.
+
+```sh
+git submodule update --init postgres
+mkdir -p ../pg-wspd-build
+src="$PWD/postgres"
+cd ../pg-wspd-build
+"$src/configure" --enable-wal-storage-manager --enable-cassert \
+  --enable-tap-tests --without-icu --without-readline
+make -j2
+make -j2 -C src/test/modules/test_wal_storage check
+```
+
+The [test module](../../postgres/src/test/modules/test_wal_storage)
+uses backend-local counters in a disposable cluster. It exercises
+registration errors, partial pages, segment completion, buffered writes,
+flush-only requests, checkpoint reads, crash recovery and missing or
+duplicate delegation. To test the
+native path, run `make -j2 check MAX_CONNECTIONS=4` with and without
+the build flag. To run the same regressions with pass-through enabled,
+use the enabled build and set `TEMP_CONFIG` to the absolute path of a
+file containing `shared_preload_libraries = 'test_wal_storage'`, and
+pass `EXTRA_INSTALL=src/test/modules/test_wal_storage` to `make check`.
+
+## Initial provider contract
+
+Only these five operations are needed for the first external milestone
+(semantics, not a final C ABI):
+
+| Operation | Contract |
+| --- | --- |
+| `start(binding_or_bootstrap, expected_generation, owner)` | Conditionally acquire [exclusive ownership](recovery.md#binding-and-ownership) once per server generation. Return the new generation, retained range and fixed recovery durable end. Never evict a live owner. |
+| `write(tli, segno, offset, bytes)` | Accept the exact next range within one segment. Success means all bytes are owned by the service, not necessarily durable. |
+| `flush(tli, end_lsn)` | Make the contiguous stream through the exclusive end durable and recoverable, including segment metadata. Covers writes by all PostgreSQL processes. |
+| `read(tli, segno, offset, length)` | Return exact stored bytes, distinguishing the known end of WAL from a hole, corruption or I/O failure. |
+| `resume(tli, expected_durable_end, end_lsn, stop_reason)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) for the current generation and recovery snapshot. Reject stale or unexplained tail changes. This is not a general truncate operation. |
+
+For [first start](recovery.md#first-start-bootstrap), `start` accepts an
+explicit bootstrap request with validated source metadata and an expectation
+of an unclaimed target, not a wildcard generation. Import and verification
+are phases of this operation, not normal WAL writes or a sixth callback.
+An existing binding always requires its recorded generation.
+
+`start` is not a client connection. The fork also invokes a
+[process initialization hook](wal-storage.md#process-initialization) for
+local IPC setup. It cannot claim ownership, advance a generation or
+change WAL. Only the startup process can issue `resume`; normal writes
+are disabled until it succeeds.
+
+Core retains segment arithmetic, switch records, checkpoint triggers, WAL
+statistics and publication of shared write/flush positions. Move file
+creation, preallocation, close, recycling and directory scans behind the
+native path where applicable. The external store creates segments on first
+write and initially retains all of them. Do not infer retention from an
+empty `pg_wal`. The service must never evict WAL autonomously to free space.
+
+## Extending the contract
+
+Add a versioned capability when implementing its
+[first consumer](wal-access-paths.md). Avoid empty callbacks in the
+initial table. Check capabilities at startup
+for configured features and at entry for runtime operations. Reject
+unsupported use before changing state. Never dispatch a missing operation
+to the native provider for an externally bound cluster.
+
+| Later capability | Semantics |
+| --- | --- |
+| Inventory | Look up a segment or enumerate a consistent range by timeline, including valid length, completion state and oldest retained segment. |
+| Read handles | Pin a segment generation and readable range, read by offset, release on close, error or client death. A handle is opaque, not an OS descriptor. |
+| Retention | Retire eligible identities, report actual removals and reclaim bytes only after pins drain. Allocation, preallocation and physical reuse are provider choices. |
+| Timeline branch | Atomically install a child timeline's inherited prefix at a fork LSN without mutating the parent. |
+| Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Do not turn ordinary primary writes into random overwrites. |
+| Export | Stream a pinned range to a consumer or materialize a temporary standard segment for a path-only interface. Build on reads rather than requiring a second storage engine. |
+
+Open, close, create, copy, rename, truncate and unlink in the native path
+are implementation mechanisms. Map each to the logical operation above:
+for example, switching segments completes one range and starts the next;
+recycling is not permission to overwrite bytes visible to a reader.
