@@ -1,7 +1,9 @@
 # pg_wspd documentation
 
-Start with the [design overview](design.md) for the proposed architecture,
-the scope of the first external primary and the delivery plan.
+Start with the [design overview](design.md) for the architecture and scope.
+The current fork supports a **native pass-through provider only**.
+[Build and test the prototype](architecture/postgresql-wal-api.md#testing-the-native-provider)
+before working on external storage.
 
 | Question | Document |
 | --- | --- |

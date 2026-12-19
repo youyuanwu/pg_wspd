@@ -1,9 +1,10 @@
 # pg_wspd: extension-managed WAL storage for PostgreSQL 19
 
-**Status: proposed, experimental.** The [PostgreSQL submodule](../postgres)
-currently pins unmodified `REL_19_STABLE` at `5fb01666854e`. Develop the
-core changes on a separate branch of the fork, leave stable untouched, and
-pin the patched commit together with the matching extension.
+**Status: experimental, native pass-through only.** The [PostgreSQL submodule](../postgres)
+uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
+[Version 1](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches
+primary writes and flushes. WAL still lives in `pg_wal`. External storage,
+cluster bindings and the Rust adapter below are design targets, not implemented.
 
 ## Decision
 
@@ -46,6 +47,16 @@ Apply the [binding and offline tool checks](architecture/recovery.md#binding-and
 before any mutation. Native clusters retain PostgreSQL's defaults.
 The [checklist](deferred.md) tracks these restrictions.
 
+### Fork isolation
+
+Gate the provider API and dispatch behind `USE_WAL_STORAGE_MANAGER`,
+disabled by default. The build options are
+`--enable-wal-storage-manager` (Autoconf) and `-Dwal_storage_manager=true`
+(Meson). Compiling support does not activate it: native WAL remains the
+default. Before introducing external clusters, **always compile the binding
+check** so an unsupported server refuses them instead of opening local WAL.
+See [build modes and patch scope](architecture/postgresql-wal-api.md#build-modes-and-patch-scope).
+
 ## Architecture
 
 ```text
@@ -73,8 +84,8 @@ stores opaque WAL bytes. It does not parse transactions or decide which
 records to replay. Logical decoding, custom resource managers and archive
 modules do not replace the physical write and durability path.
 
-- The [PostgreSQL WAL provider API](architecture/postgresql-wal-api.md)
-  starts with `start`, `write`, `flush`, `read` and `resume`.
+- The [external provider contract](architecture/postgresql-wal-api.md#initial-provider-contract)
+  requires `start`, `write`, `flush`, `read` and `resume`.
 - [WAL storage and durability](architecture/wal-storage.md) distinguishes
   accepting bytes from making them recoverable across a crash.
 - [Bootstrap and recovery](architecture/recovery.md) explains how the
@@ -106,8 +117,9 @@ turn `pg_wal` into a virtual filesystem.
 ## Delivery and acceptance
 
 1. **Fork and native provider.** Run PG19 regression and recovery tests
-   with no extension and with a preloaded pass-through provider. Verify
-   registration failures and unchanged native sync behavior.
+   with support compiled out, compiled in but inactive, and with a preloaded
+   pass-through provider. Verify unchanged native sync behavior, registration
+   failures and rejection of bound clusters without a matching provider.
 2. **Standalone service.** Test multiple clients, partial pages, segment
    switches, flush-only requests, capacity limits and stale generations.
    Crash between data sync, manifest publication and reply. Reopen and

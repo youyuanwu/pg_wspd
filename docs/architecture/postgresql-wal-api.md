@@ -1,10 +1,48 @@
 # PostgreSQL WAL provider API
 
-This is a proposed interface for the [PG19 fork](../design.md), not an
-upstream extension API. It separates PostgreSQL's WAL scheduling from the
-[storage and durability contract](wal-storage.md).
+This is an experimental interface for the [PG19 fork](../design.md), not
+an upstream extension API. Version 1 wraps native WAL I/O. The proposed
+[external storage contract](wal-storage.md) requires a later API version.
 
-## Where to change PostgreSQL
+## Build modes and patch scope
+
+Follow the `USE_INJECTION_POINTS` pattern in
+[configure.ac](../../postgres/configure.ac) and
+[meson.build](../../postgres/meson.build). Both
+[build options](../design.md#fork-isolation) define `USE_WAL_STORAGE_MANAGER`
+only when enabled. Use the same generated configuration for the server,
+installed headers and extension build.
+
+| Build | Startup selection | Behavior |
+| --- | --- | --- |
+| Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
+| Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
+| Enabled | Pass-through | Preload a version 1 provider. It must delegate to local WAL storage. |
+| Enabled | External (future) | Require the preloaded provider and matching cluster binding before accessing WAL. |
+
+Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
+macro in the fork's server and mutating tools. Reject an external request
+on an unsupported build, a bound cluster in native mode, or an incomplete
+conversion in any mode. The guard must not depend on the provider library.
+
+Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
+and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
+integration points or in shared helpers rather than duplicating native
+functions. Preserve WAL formats, locking and group commit. Avoid changing
+existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
+out of PostgreSQL core.
+
+Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
+must read external pages and preserve the reason replay stopped, with
+[xlogreader.c](../../postgres/src/backend/access/transam/xlogreader.c)
+reporting record failures. Keep [process initialization](wal-storage.md#process-initialization)
+and primary write dispatch small. Aim for **fewer than 500 lines added
+plus deleted in existing PostgreSQL source files** for the first milestone,
+excluding new files and generated configuration. This is a review target,
+not a measured estimate or a reason to omit safety checks. Keep independent
+fork changes in separate commits to simplify rebasing onto PG19 updates.
+
+## Native pass-through API
 
 In [xlog.c](../../postgres/src/backend/access/transam/xlog.c), `XLogFlush()`,
 `XLogBackgroundFlush()` and WAL buffer eviction converge on `XLogWrite()`.
@@ -13,12 +51,52 @@ including segment completion **and** a flush with no new writes. Hooking
 only `pg_pwrite()` misses durability; hooking only `issue_xlog_fsync()`
 misses writes and paths where PostgreSQL assumes a synchronous file open.
 
-Expose a PG19-specific callback table, copied at registration during
-`shared_preload_libraries` processing. Select one provider at server start.
-Reject late or duplicate registration, incompatible versions, missing
-required callbacks and an unavailable configured provider. The native
-implementation keeps its file descriptors, open flags and sync methods
-private. External providers need neither a file descriptor nor a fake one.
+In `_PG_init()`, call `RegisterWalStorageProvider()` with a
+[`WalStorageProvider`](../../postgres/src/include/access/walstorage.h)
+using `WAL_STORAGE_API_VERSION`. Registration copies the table during
+`shared_preload_libraries` processing. Late or duplicate registration,
+incompatible versions and missing callbacks are errors. No registration
+means native I/O. No SQL extension installation is needed.
+
+- `write` receives a contiguous page batch within one segment. Only
+  `[start_lsn, end_lsn)` is new, stable WAL. The physical batch can
+  include an already-written prefix and an unfinished page suffix.
+  Pass the original request to `WalStorageNativeWrite()` exactly once.
+- `flush` receives the timeline and exclusive logical write end. Call
+  `WalStorageNativeFlush()` exactly once with those arguments, even for a
+  flush without writes or a synchronous-open method. Core handles the
+  native descriptor, sync policy, retries, wait reporting and statistics.
+
+Both callbacks run in a critical section under `WALWriteLock`. Returning
+without native delegation or delegating twice triggers `PANIC` before
+core can publish progress. File lifecycle, recovery, standby writes and
+archive handling are unchanged. This API cannot replace local storage.
+
+## Testing the native provider
+
+From the superproject root, use a separate build directory for each
+configuration. The TAP test needs Perl and `IPC::Run`.
+
+```sh
+git submodule update --init postgres
+mkdir -p ../pg-wspd-build
+src="$PWD/postgres"
+cd ../pg-wspd-build
+"$src/configure" --enable-wal-storage-manager --enable-cassert \
+  --enable-tap-tests --without-icu --without-readline
+make -j2
+make -j2 -C src/test/modules/test_wal_storage check
+```
+
+The [test module](../../postgres/src/test/modules/test_wal_storage)
+uses backend-local counters in a disposable cluster. It exercises
+registration errors, partial pages, segment completion, buffered writes,
+flush-only requests, crash recovery and missing delegation. To test the
+native path, run `make -j2 check MAX_CONNECTIONS=4` with and without
+the build flag. To run the same regressions with pass-through enabled,
+use the enabled build and set `TEMP_CONFIG` to the absolute path of a
+file containing `shared_preload_libraries = 'test_wal_storage'`, and
+pass `EXTRA_INSTALL=src/test/modules/test_wal_storage` to `make check`.
 
 ## Initial provider contract
 
