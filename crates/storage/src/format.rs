@@ -1,4 +1,4 @@
-//! Version 1 uses little-endian integers and CRC32 for accidental corruption.
+//! Version 2 has a separate little-endian manifest and native WAL segments.
 
 use std::{
     fs::File,
@@ -8,16 +8,14 @@ use std::{
 
 use super::StoreConfig;
 
-const MAGIC: &[u8; 8] = b"WSPD0001";
+const MAGIC: &[u8; 8] = b"WSPD0002";
 const MANIFEST_SIZE: usize = 68;
-const HEADER_SIZE: usize = 16;
-pub(super) const MAX_PAYLOAD: usize = 64 * 1024 - HEADER_SIZE;
 
-fn corrupt(message: &'static str) -> io::Error {
+pub(super) fn corrupt(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-fn read_exact(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+pub(super) fn read_exact(file: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
     file.read_exact_at(bytes, offset).map_err(|error| {
         if error.kind() == ErrorKind::UnexpectedEof {
             corrupt("truncated WAL store file")
@@ -60,98 +58,9 @@ pub(super) fn read_manifest(file: &File, config: StoreConfig) -> io::Result<(u64
     Ok((end, prefix_crc))
 }
 
-pub(super) struct Frame {
-    pub start: u64,
-    offset: u64,
-    len: u32,
-    pub crc: u32,
-}
-
-impl Frame {
-    pub fn end(&self) -> u64 {
-        self.start + u64::from(self.len)
-    }
-
-    pub fn next_offset(&self) -> u64 {
-        // Never append into the last 4 KiB sector of an acknowledged frame.
-        (self.offset + HEADER_SIZE as u64 + u64::from(self.len)).next_multiple_of(4096)
-    }
-
-    fn checksum(&self, config: StoreConfig, data: &[u8]) -> u32 {
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&config.store_id.to_le_bytes());
-        hasher.update(&config.system_id.to_le_bytes());
-        hasher.update(&config.timeline.to_le_bytes());
-        hasher.update(&self.start.to_le_bytes());
-        hasher.update(&self.len.to_le_bytes());
-        hasher.update(data);
-        hasher.finalize()
-    }
-
-    pub fn append(
-        file: &File,
-        offset: u64,
-        start: u64,
-        config: StoreConfig,
-        bytes: &[u8],
-    ) -> io::Result<Self> {
-        let mut frame = Self {
-            start,
-            offset,
-            len: bytes.len() as u32,
-            crc: 0,
-        };
-        frame.crc = frame.checksum(config, bytes);
-        let mut header = [0; HEADER_SIZE];
-        header[..8].copy_from_slice(&start.to_le_bytes());
-        header[8..12].copy_from_slice(&frame.len.to_le_bytes());
-        header[12..].copy_from_slice(&frame.crc.to_le_bytes());
-        file.write_all_at(&header, offset)?;
-        file.write_all_at(bytes, offset + HEADER_SIZE as u64)?;
-        Ok(frame)
-    }
-
-    pub fn load(
-        file: &File,
-        offset: u64,
-        start: u64,
-        end: u64,
-        config: StoreConfig,
-        buffer: &mut [u8],
-    ) -> io::Result<Self> {
-        let mut header = [0; HEADER_SIZE];
-        read_exact(file, offset, &mut header)?;
-        let len = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        let segment = u64::from(config.segment_size);
-        if header[..8] != start.to_le_bytes()
-            || len == 0
-            || len as usize > MAX_PAYLOAD
-            || u64::from(len) > end - start
-            || u64::from(len) > segment - start % segment
-        {
-            return Err(corrupt("invalid WAL frame range"));
-        }
-        let frame = Self {
-            start,
-            offset,
-            len,
-            crc: u32::from_le_bytes(header[12..].try_into().unwrap()),
-        };
-        frame.read(file, config, buffer)?;
-        Ok(frame)
-    }
-
-    pub fn read<'a>(
-        &self,
-        file: &File,
-        config: StoreConfig,
-        buffer: &'a mut [u8],
-    ) -> io::Result<&'a [u8]> {
-        let data = &mut buffer[..self.len as usize];
-        read_exact(file, self.offset + HEADER_SIZE as u64, data)?;
-        if self.checksum(config, data) != self.crc {
-            return Err(corrupt("WAL frame checksum mismatch"));
-        }
-        Ok(data)
-    }
+/// PostgreSQL XLogFileName: the segment index restarts every 4 GiB.
+pub(super) fn segment_name(config: StoreConfig, lsn: u64) -> String {
+    let log = lsn >> 32;
+    let index = (lsn as u32) / config.segment_size;
+    format!("{:08X}{log:08X}{index:08X}", config.timeline)
 }

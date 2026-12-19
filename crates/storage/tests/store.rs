@@ -1,9 +1,14 @@
-use std::{env, os::unix::fs::FileExt, process::Command};
+use std::{
+    fs::{self, File},
+    io::ErrorKind,
+    os::unix::fs::FileExt,
+};
 
-use super::*;
+use pg_wspd_storage::{StoreConfig, WalStore};
 
 const SEGMENT: u32 = 1 << 20;
 const START: u64 = SEGMENT as u64 * 5;
+const FIRST: &str = "pg_wal/000000010000000000000005";
 const CONFIG: StoreConfig = StoreConfig {
     store_id: 42,
     system_id: 12345,
@@ -32,18 +37,52 @@ fn ordered_writes_and_group_flush_across_segments() {
     wal.write(START + 301, &first[301..]).unwrap();
     assert_eq!(wal.durable_end(), START + 301);
     assert_eq!(bytes(&mut wal, START, first.len()), first);
-    wal.flush(boundary).unwrap();
     wal.write(boundary, b"second").unwrap();
     wal.write(boundary + 6, b" segment").unwrap();
     assert_eq!(wal.flush(boundary + 6).unwrap(), boundary + 14);
     assert_eq!(wal.flush(boundary).unwrap(), boundary + 14);
     drop(wal);
 
+    assert_eq!(fs::read(path.join(FIRST)).unwrap(), first);
+    let second = fs::read(path.join("pg_wal/000000010000000000000006")).unwrap();
+    assert_eq!(second.len(), SEGMENT as usize);
+    assert_eq!(&second[..14], b"second segment");
+    assert!(second[14..].iter().all(|&byte| byte == 0));
+
     let mut wal = WalStore::open(path, CONFIG).unwrap();
     let mut expected = first[299..].to_vec();
     expected.extend_from_slice(b"second seg");
     assert_eq!(bytes(&mut wal, START + 299, expected.len()), expected);
     assert_eq!(wal.written_end(), boundary + 14);
+}
+
+#[test]
+fn native_names_and_offsets_roll_over_at_four_gib() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let start = (1u64 << 32) - 2;
+    let config = StoreConfig {
+        timeline: 0xab,
+        start_lsn: start,
+        segment_size: 16 << 20,
+        ..CONFIG
+    };
+    let mut wal = WalStore::create(&path, config).unwrap();
+    wal.write(start, b"ab").unwrap();
+    wal.flush(start + 2).unwrap();
+    wal.write(start + 2, b"cd").unwrap();
+    wal.flush(start + 4).unwrap();
+    drop(wal);
+    let first = File::open(path.join("pg_wal/000000AB00000000000000FF")).unwrap();
+    assert_eq!(first.metadata().unwrap().len(), 16 << 20);
+    let mut buf = [0; 3];
+    first.read_exact_at(&mut buf, (16 << 20) - 3).unwrap();
+    assert_eq!(&buf, b"\0ab");
+    let second = File::open(path.join("pg_wal/000000AB0000000100000000")).unwrap();
+    second.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"cd\0");
+    let mut wal = WalStore::open(path, config).unwrap();
+    assert_eq!(bytes(&mut wal, start + 1, 3), b"bcd");
 }
 
 #[test]
@@ -138,8 +177,25 @@ fn initialization_and_reopen_require_exclusive_matching_identity() {
 }
 
 #[test]
+fn legacy_store_is_rejected_before_touching_its_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    drop(WalStore::create(&path, CONFIG).unwrap());
+    let mut old = fs::read(path.join("manifest")).unwrap();
+    old[..8].copy_from_slice(b"WSPD0001");
+    let crc = crc32fast::hash(&old[..64]);
+    old[64..].copy_from_slice(&crc.to_le_bytes());
+    fs::write(path.join("manifest"), &old).unwrap();
+    fs::write(path.join("wal"), b"legacy").unwrap();
+    fs::remove_dir(path.join("pg_wal")).unwrap();
+    assert!(matches!(WalStore::open(&path, CONFIG), Err(e) if e.kind() == ErrorKind::InvalidData));
+    assert_eq!(fs::read(path.join("manifest")).unwrap(), old);
+    assert_eq!(fs::read(path.join("wal")).unwrap(), b"legacy");
+}
+
+#[test]
 fn corrupt_durable_prefix_is_not_an_end_of_wal() {
-    for (name, offset) in [("wal", 0), ("wal", 17), ("manifest", 52)] {
+    for (name, offset) in [(FIRST, 0), (FIRST, 7), ("manifest", 52)] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("store");
         let mut wal = WalStore::create(&path, CONFIG).unwrap();
@@ -147,11 +203,15 @@ fn corrupt_durable_prefix_is_not_an_end_of_wal() {
         wal.flush(START + 5).unwrap();
         wal.write(START + 5, b"later").unwrap();
         wal.flush(START + 10).unwrap();
-        let file = open_file(&path.join(name), false).unwrap();
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(path.join(name))
+            .unwrap();
         let mut byte = [0];
         file.read_exact_at(&mut byte, offset).unwrap();
         file.write_all_at(&[!byte[0]], offset).unwrap();
-        if name == "wal" && offset == 17 {
+        if name == FIRST && offset == 7 {
             assert_eq!(
                 wal.read(START, &mut [0]).unwrap_err().kind(),
                 ErrorKind::InvalidData
@@ -168,19 +228,19 @@ fn corrupt_durable_prefix_is_not_an_end_of_wal() {
 }
 
 #[test]
-fn stale_but_internally_valid_frame_cannot_replace_published_bytes() {
+fn stale_segment_cannot_replace_published_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store");
     let mut wal = WalStore::create(&path, CONFIG).unwrap();
     wal.write(START, b"old").unwrap();
     drop(wal);
-    let stale = fs::read(path.join("wal")).unwrap();
+    let stale = fs::read(path.join(FIRST)).unwrap();
 
     let mut wal = WalStore::open(&path, CONFIG).unwrap();
     wal.write(START, b"new").unwrap();
     wal.flush(START + 3).unwrap();
     drop(wal);
-    fs::write(path.join("wal"), stale).unwrap();
+    fs::write(path.join(FIRST), stale).unwrap();
     assert!(matches!(WalStore::open(path, CONFIG), Err(e) if e.kind() == ErrorKind::InvalidData));
 }
 
@@ -201,61 +261,38 @@ fn publication_failure_fences_until_recovery() {
     let mut wal = WalStore::open(&path, CONFIG).unwrap();
     assert_eq!(wal.written_end(), START + 6);
     assert_eq!(bytes(&mut wal, START, 6), b"prefix");
-    wal.data.set_len(3).unwrap();
+    File::options()
+        .write(true)
+        .open(path.join(FIRST))
+        .unwrap()
+        .set_len(3)
+        .unwrap();
     drop(wal);
     assert!(matches!(WalStore::open(path, CONFIG), Err(e) if e.kind() == ErrorKind::InvalidData));
 }
 
 #[test]
-fn crash_at_publication_boundary() {
-    const CHILD: &str = "PG_WSPD_STORAGE_CRASH_CHILD";
-    if let Some(stage) = env::var_os(CHILD) {
-        let mut wal = WalStore::open("store", CONFIG).unwrap();
-        wal.write(START + 3, b"tail").unwrap();
-        if stage == "staged" {
-            wal.data.sync_all().unwrap();
-            wal.stage_manifest().unwrap();
-        } else if stage == "published" {
-            wal.flush(START + 7).unwrap();
-        }
-        // No destructor, clean shutdown or reply to the parent.
-        std::process::exit(42);
-    }
-
-    for stage in ["written", "staged", "published"] {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("store");
-        let mut wal = WalStore::create(&path, CONFIG).unwrap();
-        wal.write(START, b"abc").unwrap();
-        wal.flush(START + 3).unwrap();
-        drop(wal);
-        let status = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "tests::crash_at_publication_boundary"])
-            .current_dir(temp.path())
-            .env(CHILD, stage)
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(42));
-        let expected = if stage == "published" {
-            &b"abctail"[..]
-        } else {
-            b"abc"
-        };
-        let mut wal = WalStore::open(&path, CONFIG).unwrap();
-        let end = START + expected.len() as u64;
-        assert_eq!(wal.durable_end(), end);
-        assert_eq!(bytes(&mut wal, START, expected.len()), expected);
-        assert_eq!(
-            wal.read(end, &mut [0]).unwrap_err().kind(),
-            ErrorKind::UnexpectedEof
-        );
-        wal.write(end, b"!").unwrap();
-        wal.flush(end + 1).unwrap();
-        drop(wal);
-        let mut wal = WalStore::open(&path, CONFIG).unwrap();
-        assert_eq!(
-            bytes(&mut wal, START, expected.len() + 1),
-            [expected, b"!"].concat()
-        );
-    }
+fn recovery_restores_only_the_protected_tail_and_removes_unpublished_segments() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut wal = WalStore::create(&path, CONFIG).unwrap();
+    let len = CONFIG.block_size as usize + 37;
+    wal.write(START, &vec![11; len]).unwrap();
+    wal.flush(START + len as u64).unwrap();
+    wal.write(START + len as u64, &vec![22; SEGMENT as usize - len])
+        .unwrap();
+    wal.write(START + u64::from(SEGMENT), b"future").unwrap();
+    drop(wal);
+    let file = File::options().write(true).open(path.join(FIRST)).unwrap();
+    file.write_all_at(&[0; 37], u64::from(CONFIG.block_size))
+        .unwrap();
+    file.write_all_at(&[0], 1).unwrap();
+    assert!(matches!(WalStore::open(&path, CONFIG), Err(e) if e.kind() == ErrorKind::InvalidData));
+    assert!(path.join("tail").exists());
+    file.write_all_at(&[11], 1).unwrap();
+    let mut wal = WalStore::open(&path, CONFIG).unwrap();
+    assert_eq!(bytes(&mut wal, START, len), vec![11; len]);
+    assert!(!path.join("pg_wal/000000010000000000000006").exists());
+    assert!(!path.join("tail").exists());
+    assert_eq!(fs::read_dir(path.join("pg_wal")).unwrap().count(), 1);
 }

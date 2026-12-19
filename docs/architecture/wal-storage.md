@@ -22,33 +22,64 @@ private and stationary; the lock coordinates cooperating owners only.
 | Operation | Observable behavior |
 | --- | --- |
 | `write(lsn, bytes)` | Accept only the next nonempty, segment-local range. Reject gaps, overlaps, overflow and capacity exhaustion before mutation. |
-| `read(lsn, out)` | Read exactly, including across frames and segments, through `written_end()`. `UnexpectedEof` means past the known tail; short stored data or a failed checksum is `InvalidData`. |
+| `read(lsn, out)` | Read exactly, including across blocks and segments, through `written_end()`. `UnexpectedEof` means past the known tail; a missing segment, short stored data or a failed checksum is `InvalidData`. |
 | `flush(through)` | Reject positions outside the written range. Already durable requests are idempotent. A new barrier publishes all accepted bytes and returns the actual exclusive durable end. |
 | Drop and reopen | Drop never commits. Rebuild the index and set both ends to the validated manifest boundary. Never infer durability from file length. |
 
-The [version 1 format](../../crates/storage/src/format.rs) packs logical
-segments into one `wal` file. Each frame starts on a 4 KiB boundary, has
-a 16-byte header (LSN, payload length, CRC32) and fits in 64 KiB. The CRC
-covers identity, range and payload. Frames never share a 4 KiB sector,
-including short writes to a partial WAL page. Capacity counts retained
-payload, not framing, alignment gaps or filesystem overhead.
+### Native segment layout
 
-1. Sync `wal` before publishing a new end. Initialization also syncs the
-   new directory entry and data-file entry.
-2. Write and sync `manifest.next`. The 68-byte little-endian manifest
-   includes format version, configuration, durable end, a checksum of
-   the ordered frame checksums and its own CRC32.
-3. Atomically rename it to `manifest`, sync the directory and only then
-   acknowledge. On ambiguous I/O failure, fence the handle until reopen.
-4. On reopen, verify every published frame and the prefix checksum before
-   discarding a staged manifest. Ignore any unpublished suffix and reuse
-   its space on subsequent appends. Never roll back to an older prefix
-   to work around corruption.
+The [version 2 format](../../crates/storage/src/format.rs) stores raw WAL
+in a private `pg_wal` directory, separate from the server's `PGDATA`.
+For example, with 16 MiB segments on timeline 1:
+
+```text
+store/
+  manifest
+  pg_wal/
+    000000010000000000000001
+    000000010000000000000002
+```
+
+Names follow PostgreSQL's [XLogFileName](../../postgres/src/include/access/xlog_internal.h):
+eight uppercase hexadecimal digits each for timeline, high 32 bits of the
+LSN, and segment index within that 4 GiB range. Each file has the configured
+segment length. WAL bytes go at `lsn % segment_size` without framing or
+embedded storage checksums. Unwritten space reads as zero and may be sparse.
+Capacity counts retained WAL payload, not filesystem allocation.
+
+The engine does not synthesize WAL headers or records. With complete
+PostgreSQL input, `pg_waldump` can read the recovered files directly.
+Do not point PostgreSQL at the store as a data directory. The store does
+not support live file readers, recycling or upgrading version 1 framed
+stores. Reopen rejects the old format without modifying it.
+
+### Append durability and recovery
+
+1. Before the first append to a published partial segment, save its
+   durable end and the preceding bytes sharing the final WAL block or
+   4 KiB sector, whichever is larger. Sync `tail.next`, rename it to
+   `tail` and sync the store directory before modifying the segment.
+   An aligned append still records the boundary for suffix cleanup.
+2. Sync completed segments before switching files. At the barrier sync
+   the active segment and `pg_wal` directory before writing `manifest.next`.
+   The 68-byte little-endian manifest contains the version, configuration,
+   durable end, CRC32 of the raw retained prefix and its own CRC32.
+3. Sync the new manifest, rename it to `manifest` and sync the store
+   directory before retiring the tail journal and acknowledging. An
+   uncertain I/O failure fences the handle until reopen.
+4. [Recovery](../../crates/storage/src/recovery.rs) ignores a journal older
+   than the published end. For a matching journal it verifies the entire
+   reconstructed prefix against the manifest **before** replacing the
+   partial segment with its valid bytes and a zero suffix. Remove only
+   unpublished segments in the store's timeline and range. Sync `pg_wal`
+   before removing the journal so recovery can itself be interrupted.
+   Never shorten the published prefix to work around corruption.
 
 The prototype retains all published WAL. Restart scans the durable bytes
-and memory use grows with the number of frames. It assumes local filesystem
-support for directory locking, atomic rename and file/directory sync.
-The [crash tests](../../crates/storage/src/tests.rs) cover process exit
+and rebuilds an in-memory CRC32 index per protected block for live reads.
+It assumes a local filesystem with directory locking, atomic rename,
+file/directory sync and no torn writes beyond the protected unit.
+The [crash tests](../../crates/storage/src/crash_tests.rs) cover process exit
 before and after publication, not power loss. PostgreSQL's validated
 [tail transition](recovery.md#validating-the-end-of-wal) and server
 generation fencing remain integration work.

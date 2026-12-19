@@ -20,8 +20,10 @@ runs independently; PostgreSQL does not write to it yet.
 Run `just storage-test` (or `cargo test --locked -p pg_wspd_storage`) with
 the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
 is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
-not a daemon. Its [tests](../crates/storage/src/tests.rs) use private temporary
-directories and subprocesses to exercise crash recovery.
+not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
+directories to exercise native segment layout and integrity. Separate
+[crash tests](../crates/storage/src/crash_tests.rs) interrupt publication
+and simulate a torn partial-page append.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
 for the difference between accepting writes and publishing a durable prefix.
@@ -45,9 +47,12 @@ it under `.pgrx/pg19` and registers its `pg_config`. The default `PGRX_HOME`
 is repository-local; use a dedicated location if overriding it. Re-run
 `just init` after changing PostgreSQL sources. Builds default to two jobs.
 
-`just check` runs formatting, Clippy, `just storage-test` and `just test`.
-The latter installs
-the extension and uses PostgreSQL's TAP harness to start an isolated
+After `just init`, `just storage-pg-test` imports a real PG19 checkpoint
+segment into the store, compares the raw files byte for byte and runs
+`pg_waldump` directly against the store. No server is needed for this test.
+
+`just check` runs formatting, Clippy, both storage tests and `just test`.
+The latter installs the extension and uses PostgreSQL's TAP harness to start an isolated
 cluster, test late-load rejection, observe callbacks across sessions and
 verify committed data after an immediate stop and crash recovery.
 

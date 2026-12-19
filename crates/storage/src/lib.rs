@@ -4,11 +4,12 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 mod format;
+mod recovery;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreConfig {
@@ -18,7 +19,7 @@ pub struct StoreConfig {
     pub segment_size: u32,
     pub block_size: u32,
     pub start_lsn: u64,
-    /// Maximum retained WAL payload, excluding physical framing and metadata.
+    /// Maximum retained WAL payload, excluding unused segment space and metadata.
     pub capacity_bytes: u64,
 }
 
@@ -54,8 +55,8 @@ pub struct WalStore {
     config: StoreConfig,
     root: PathBuf,
     directory: File,
-    data: File,
-    frames: Vec<format::Frame>,
+    active: Option<File>,
+    blocks: Vec<u32>,
     prefix: crc32fast::Hasher,
     written: u64,
     durable: u64,
@@ -67,9 +68,11 @@ impl WalStore {
     pub fn create(path: impl AsRef<Path>, config: StoreConfig) -> io::Result<Self> {
         config.validate()?;
         DirBuilder::new().mode(0o700).create(path.as_ref())?;
-        let store = Self::acquire(path.as_ref(), config, true)?;
+        let store = Self::acquire(path.as_ref(), config)?;
+        DirBuilder::new()
+            .mode(0o700)
+            .create(store.root.join("pg_wal"))?;
         File::open(store.root.parent().expect("new directory has a parent"))?.sync_all()?;
-        store.data.sync_all()?;
         store.directory.sync_all()?;
         store.publish()?;
         Ok(store)
@@ -79,50 +82,29 @@ impl WalStore {
     /// neither the length of the data file nor a staged manifest is authoritative.
     pub fn open(path: impl AsRef<Path>, config: StoreConfig) -> io::Result<Self> {
         config.validate()?;
-        let mut store = Self::acquire(path.as_ref(), config, false)?;
+        let mut store = Self::acquire(path.as_ref(), config)?;
         let manifest = open_file(&store.root.join("manifest"), false)?;
         let (end, expected_crc) = format::read_manifest(&manifest, config)?;
-        let mut buffer = vec![0; format::MAX_PAYLOAD];
-        while store.written < end {
-            let frame = format::Frame::load(
-                &store.data,
-                store.next_offset(),
-                store.written,
-                end,
-                config,
-                &mut buffer,
-            )?;
-            store.written = frame.end();
-            store.index_frame(frame);
-        }
-        if store.prefix.clone().finalize() != expected_crc {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "WAL prefix does not match manifest",
-            ));
-        }
-        // A crash before rename may leave the next manifest behind.
-        match fs::remove_file(store.root.join("manifest.next")) {
-            Ok(()) => (),
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-        }
+        store.recover(end, expected_crc)?;
+        remove_if_present(&store.root.join("manifest.next"))?;
+        remove_if_present(&store.root.join("tail.next"))?;
+        remove_if_present(&store.root.join("tail"))?;
         store.directory.sync_all()?;
+        store.written = end;
         store.durable = end;
         Ok(store)
     }
 
-    fn acquire(path: &Path, config: StoreConfig, create: bool) -> io::Result<Self> {
+    fn acquire(path: &Path, config: StoreConfig) -> io::Result<Self> {
         let root = path.canonicalize()?;
         let directory = File::open(&root)?;
         directory.try_lock()?;
-        let data = open_file(&root.join("wal"), create)?;
         Ok(Self {
             config,
             root,
             directory,
-            data,
-            frames: Vec::new(),
+            active: None,
+            blocks: Vec::new(),
             prefix: crc32fast::Hasher::new(),
             written: config.start_lsn,
             durable: config.start_lsn,
@@ -138,13 +120,48 @@ impl WalStore {
         self.durable
     }
 
-    fn next_offset(&self) -> u64 {
-        self.frames.last().map_or(0, format::Frame::next_offset)
+    fn segment_path(&self, lsn: u64) -> PathBuf {
+        self.root
+            .join("pg_wal")
+            .join(format::segment_name(self.config, lsn))
     }
 
-    fn index_frame(&mut self, frame: format::Frame) {
-        self.prefix.update(&frame.crc.to_le_bytes());
-        self.frames.push(frame);
+    fn segment(&self, lsn: u64) -> io::Result<File> {
+        let file = match open_file(&self.segment_path(lsn), false) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Err(format::corrupt("missing required WAL segment"));
+            }
+            result => result?,
+        };
+        if file.metadata()?.len() != u64::from(self.config.segment_size) {
+            return Err(format::corrupt("wrong WAL segment size"));
+        }
+        Ok(file)
+    }
+
+    fn offset(&self, lsn: u64) -> u64 {
+        lsn % u64::from(self.config.segment_size)
+    }
+
+    fn unit(&self) -> u64 {
+        u64::from(self.config.block_size.max(4096))
+    }
+
+    fn index(&mut self, mut lsn: u64, mut bytes: &[u8]) {
+        self.prefix.update(bytes);
+        while !bytes.is_empty() {
+            let offset = lsn % self.unit();
+            let len = bytes.len().min((self.unit() - offset) as usize);
+            if offset == 0 || lsn == self.config.start_lsn {
+                self.blocks.push(0);
+            }
+            let crc = self.blocks.last_mut().unwrap();
+            let mut hasher = crc32fast::Hasher::new_with_initial(*crc);
+            hasher.update(&bytes[..len]);
+            *crc = hasher.finalize();
+            lsn += len as u64;
+            bytes = &bytes[len..];
+        }
     }
 
     fn check_live(&self) -> io::Result<()> {
@@ -173,14 +190,24 @@ impl WalStore {
         }
 
         self.fenced = true;
-        let mut next = lsn;
-        for chunk in bytes.chunks(format::MAX_PAYLOAD) {
-            let frame =
-                format::Frame::append(&self.data, self.next_offset(), next, self.config, chunk)?;
-            next = frame.end();
-            self.index_frame(frame);
+        let offset = self.offset(lsn);
+        if offset == 0 || lsn == self.config.start_lsn {
+            if let Some(previous) = self.active.take() {
+                previous.sync_all()?;
+            }
+            let file = open_file(&self.segment_path(lsn), true)?;
+            file.set_len(segment)?;
+            self.active = Some(file);
+        } else if self.active.is_none() {
+            self.active = Some(self.segment(lsn)?);
         }
-        self.written = next;
+        let file = self.active.as_ref().unwrap();
+        if lsn == self.durable && lsn > self.config.start_lsn && offset != 0 {
+            self.protect_tail(file)?;
+        }
+        file.write_all_at(bytes, offset)?;
+        self.index(lsn, bytes);
+        self.written += bytes.len() as u64;
         self.fenced = false;
         Ok(())
     }
@@ -197,12 +224,22 @@ impl WalStore {
         }
         if through > self.durable {
             self.fenced = true;
-            self.data.sync_all()?;
+            self.sync_segments()?;
             self.publish()?;
+            // The manifest is already durable. A crash before the unlink
+            // persists leaves an older journal, never a rollback request.
+            remove_if_present(&self.root.join("tail"))?;
             self.durable = self.written;
             self.fenced = false;
         }
         Ok(self.durable)
+    }
+
+    fn sync_segments(&self) -> io::Result<()> {
+        if let Some(active) = &self.active {
+            active.sync_all()?;
+        }
+        self.wal_directory()?.sync_all()
     }
 
     fn stage_manifest(&self) -> io::Result<PathBuf> {
@@ -245,22 +282,40 @@ impl WalStore {
             return Ok(());
         }
 
-        let first = self.frames.partition_point(|frame| frame.end() <= lsn);
-        let mut buffer = vec![0; format::MAX_PAYLOAD];
+        let unit = self.unit();
+        let base = self.config.start_lsn;
+        let mut buffer = vec![0; unit as usize];
+        let mut pos = (lsn - lsn % unit).max(base);
         self.fenced = true;
-        for frame in &self.frames[first..] {
-            if frame.start >= end {
-                break;
+        while pos < end {
+            let file = self.segment(pos)?;
+            loop {
+                let len = (unit - pos % unit).min(self.written - pos);
+                let block = &mut buffer[..len as usize];
+                format::read_exact(&file, self.offset(pos), block)?;
+                let index = (pos / unit - base / unit) as usize;
+                if crc32fast::hash(block) != self.blocks[index] {
+                    return Err(format::corrupt("WAL block checksum mismatch"));
+                }
+                let from = pos.max(lsn);
+                let to = (pos + len).min(end);
+                out[(from - lsn) as usize..(to - lsn) as usize]
+                    .copy_from_slice(&block[(from - pos) as usize..(to - pos) as usize]);
+                pos += len;
+                if pos >= end || self.offset(pos) == 0 {
+                    break;
+                }
             }
-            let bytes = frame.read(&self.data, self.config, &mut buffer)?;
-            let from = frame.start.max(lsn);
-            let to = frame.end().min(end);
-            out[(from - lsn) as usize..(to - lsn) as usize].copy_from_slice(
-                &bytes[(from - frame.start) as usize..(to - frame.start) as usize],
-            );
         }
         self.fenced = false;
         Ok(())
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -282,4 +337,4 @@ fn open_file(path: &Path, create: bool) -> io::Result<File> {
 }
 
 #[cfg(test)]
-mod tests;
+mod crash_tests;

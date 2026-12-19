@@ -34,8 +34,12 @@ test: install
 storage-test:
     cargo test --locked -p pg_wspd_storage
 
+storage-pg-test:
+    PATH="$PGRX_HOME/pg19/bin:$PATH" cargo test --locked -p pg_wspd_storage --test pg_waldump -- --ignored
+
 check:
     cargo fmt --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
     just storage-test
+    just storage-pg-test
     just test
