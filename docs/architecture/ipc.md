@@ -189,6 +189,23 @@ crash may reuse the **same** service only after all old children have
 exited and a new generation has completed recovery. Immediate detection
 of an idle service exit is a separate [supervision proposal](#managed-service-lifecycle).
 
+### External IPC deadlines
+
+Use two initial deadlines for the proposed external mode:
+
+| Request | Deadline per exchange |
+| --- | --- |
+| Ordinary IPC, including backend attachment, reads, writes, flushes and removals | 30 seconds |
+| Startup and store recovery, including ownership negotiation, journal reconciliation, snapshot verification, recovery reads and `resume` | 5 minutes |
+
+Use a monotonic deadline for each request, not a time limit on the entire
+bootstrap or redo pass. Polling and latch wakeups do not reset it. Fail
+immediately on a confirmed disconnect, service replacement or postmaster
+death. A timeout does not prove owner death or cancel outstanding I/O.
+Follow the [fencing rules](wal-storage.md#critical-sections-and-failures)
+without retrying an ambiguous mutation. These deadlines do not change the
+current v2 probe or staging prototype.
+
 ## PostgreSQL lifecycle probe
 
 This is an opt-in, read-only connectivity check, **not external WAL**.

@@ -311,7 +311,8 @@ at preload and establishes service readiness before either path connects.
 In future external mode, on initial
 startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
-the bounded `start` handshake before launching WAL users. On an authorized
+the `start` handshake under [startup IPC deadlines](ipc.md#external-ipc-deadlines)
+before launching WAL users. On an authorized
 [first start](recovery.md#first-start-bootstrap) this includes import and
 activation; a shared-memory reset is not permission to import again. The checkpointer
 can start before the startup process. Publish the generation and recovery
@@ -335,7 +336,8 @@ generate WAL; never defer connection setup to a write callback.
 Assert client readiness at entry; missing state is a critical failure.
 Callbacks must not use SQL, consult catalogs, generate WAL, unwind Rust
 through C, or wait for another PostgreSQL process that might need the lock.
-Use bounded waits that respect interrupt holdoff and detect postmaster death.
+Use the [ordinary IPC deadline](ipc.md#external-ipc-deadlines) for live WAL
+writes and flushes. Respect interrupt holdoff and detect postmaster death.
 Preallocate shared-memory loans and wait resources at attachment. Do not
 reuse the probe's interruptible wait unchanged inside a critical section.
 Check the shared fence before submission and before publishing a result.

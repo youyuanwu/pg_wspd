@@ -130,6 +130,10 @@ staging snapshot or restoring local segments is not an intermediate step.
 - [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
+- [ ] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines).
+  A 5-second flush and a 45-second store recovery request should succeed.
+  An unanswered request must expire at its own deadline despite wakeups.
+  Confirmed disconnects must fail promptly without waiting for expiry.
 - [ ] Reject local segments and `.partial` files at bound-cluster startup.
   Test refusal by the fork's [pg_rewind](../postgres/src/bin/pg_rewind/parsexlog.c),
   [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
