@@ -2,11 +2,14 @@
 
 use std::{
     cell::Cell,
-    ffi::{CString, OsStr},
+    ffi::{CString, OsStr, c_char, c_int},
     io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    sync::atomic::{
+        AtomicBool,
+        Ordering::{Relaxed, SeqCst},
+    },
     time::Duration,
 };
 
@@ -26,6 +29,7 @@ static GENERATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::
 pub(super) struct Probe {
     identity: Identity,
     server: u128,
+    pub(super) fresh: Option<bootstrap::FreshCheckpoint>,
     fenced: AtomicBool,
 }
 
@@ -130,7 +134,7 @@ pub(super) fn init_probe() -> Option<Probe> {
         segment_size: unsafe { pg_sys::wal_segment_size } as u32,
         block_size: pg_sys::XLOG_BLCKSZ,
     };
-    let client = if staging {
+    let (client, fresh) = if staging {
         bootstrap::stage(identity, BOOTSTRAP.get(), |binding, mode, path| {
             let start = Start {
                 binding,
@@ -144,8 +148,9 @@ pub(super) fn init_probe() -> Option<Probe> {
         })
         .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd bootstrap failed: {e}"))
     } else {
-        Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
-            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"))
+        let client = Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
+            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"));
+        (client, None)
     };
     let server = client.server_id();
     let identity = client.identity();
@@ -154,6 +159,7 @@ pub(super) fn init_probe() -> Option<Probe> {
     Some(Probe {
         identity,
         server,
+        fresh,
         fenced: AtomicBool::new(false),
     })
 }
@@ -181,6 +187,23 @@ fn wait(remaining: Duration) -> io::Result<()> {
 }
 
 impl Probe {
+    fn execute<T>(&self, operation: impl FnOnce(&mut Client) -> io::Result<T>) -> T {
+        self.check();
+        let Some(mut client) = CLIENT.take() else {
+            error!("pg_wspd IPC client unavailable; start a new session");
+        };
+        let result = match operation(&mut client) {
+            Ok(result) => result,
+            Err(e) => {
+                drop(client);
+                self.fail(e)
+            }
+        };
+        CLIENT.set(Some(client));
+        self.check();
+        result
+    }
+
     fn check(&self) {
         if self.fenced.load(SeqCst) {
             pg_sys::FATAL!("pg_wspd IPC probe is fenced");
@@ -210,6 +233,39 @@ pub(super) unsafe extern "C-unwind" fn init_process() {
     .unwrap_or_else(|e| probe.fail(e));
     CLIENT.set(Some(client));
     probe.check();
+    if unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_STARTUP
+        && let Some(fresh) = &probe.fresh
+    {
+        unsafe {
+            pg_sys::WalStorageUseBootstrapReader(
+                fresh.stage.checkpoint,
+                fresh.stage.end,
+                Some(read_bootstrap),
+            );
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn read_bootstrap(
+    page: pg_sys::XLogRecPtr,
+    len: c_int,
+    buffer: *mut c_char,
+) -> c_int {
+    let state = shared();
+    let probe = state.probe.as_ref().expect("missing bootstrap client");
+    let fresh = probe.fresh.as_ref().expect("missing fresh WAL checkpoint");
+    // Core supplies an initialized page and asks for exactly the valid prefix.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len as usize) };
+    probe.execute(|client| fresh.read(client, page, bytes));
+    state.recovery_pages.fetch_add(1, Relaxed);
+    if state.checkpoint_pages.fetch_add(1, Relaxed) == 0 {
+        log!(
+            "pg_wspd startup reading fresh checkpoint {} over IPC",
+            format_lsn(fresh.stage.checkpoint)
+        );
+    }
+    len
 }
 
 #[pg_guard]
@@ -230,19 +286,7 @@ fn pg_wspd_ipc_status() -> TableIterator<
     let Some(probe) = &shared().probe else {
         error!("pg_wspd IPC probe is disabled");
     };
-    probe.check();
-    let Some(mut client) = CLIENT.take() else {
-        error!("pg_wspd IPC client unavailable; start a new session");
-    };
-    let progress = match client.status() {
-        Ok(progress) => progress,
-        Err(e) => {
-            drop(client);
-            probe.fail(e)
-        }
-    };
-    CLIENT.set(Some(client));
-    probe.check();
+    let progress = probe.execute(Client::status);
     TableIterator::once((
         probe.server.to_string(),
         format_lsn(progress.start_lsn),

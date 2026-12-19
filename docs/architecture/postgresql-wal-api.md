@@ -18,6 +18,7 @@ installed headers and extension build.
 | Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
+| Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
 | Enabled | External (future) | Require the preloaded provider and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
@@ -138,15 +139,33 @@ During clean primary startup and local crash recovery:
   and preserves the aborted-record and missing-page positions. There is
   no native delegation for this notification.
 
-Archive and standby recovery bypass these callbacks. File selection,
-page and record validation, redo and segment lifecycle remain native.
+Archive and standby recovery bypass these callbacks. Except for the
+fresh checkpoint below, file selection remains native. PostgreSQL still
+owns page and record validation, redo and segment lifecycle.
 Version 3 does not authorize a service `resume` or replace local storage.
 
 The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
 pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
-It passes the original arguments to the native functions, then updates
-atomic counters in PG19 shared memory without inspecting WAL page data.
+For pass-through requests it forwards the original arguments to the
+native functions, then updates atomic counters in PG19 shared memory.
 See [setup and diagnostics](../README.md#rust-pass-through-provider).
+
+## Bootstrap reader
+
+`WalStorageUseBootstrapReader(checkpoint, end, reader)` is an additive
+helper, not a change to the v3 provider table. Only the startup process
+can register it, once, before recovery initializes its reader. The Rust
+provider opts in for [fresh checkpoint startup](recovery.md#fresh-checkpoint-startup)
+only. An older provider that does not opt in retains native delegation.
+
+PG19 checks for a clean timeline-1 shutdown matching the control file and
+rejects archive recovery and backup labels. `XLogPageRead` dispatches
+before segment lookup, without opening a descriptor. The callback receives
+the page LSN, exact valid length and a zeroed page. It must fill and return
+that length, never call `WalStorageNativeRead` or supply invented bytes.
+The reader checks the decoded shutdown record, payload and aligned end
+on initial lookup and the final read in `FinishWalRecovery`. This path
+does not permit replay from the staged snapshot or change native writes.
 
 ## Testing the native provider
 

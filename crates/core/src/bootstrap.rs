@@ -174,11 +174,63 @@ fn chunks(
     Ok(hasher.finalize())
 }
 
+/// Published for this shared-memory instance only, never loaded from a binding.
+pub(super) struct FreshCheckpoint {
+    pub stage: Stage,
+    last_page_crc: u32,
+    // The shutdown record may continue into the next segment.
+    native: [Option<(u64, u64)>; 2],
+}
+
+impl FreshCheckpoint {
+    pub fn check_native_segments(&self) -> io::Result<()> {
+        let size = self.stage.identity.segment_size;
+        let first = self.stage.start() / u64::from(size);
+        for (i, &expected) in self.native.iter().enumerate() {
+            let Some(expected) = expected else { continue };
+            let mut path = [0; pg_sys::MAXPGPATH as usize];
+            unsafe {
+                pg_sys::XLogFilePath(
+                    path.as_mut_ptr(),
+                    self.stage.identity.timeline,
+                    first + i as u64,
+                    size as i32,
+                );
+            }
+            let path = unsafe { CStr::from_ptr(path.as_ptr()) };
+            let meta = fs::symlink_metadata(path.to_str().expect("ASCII WAL path"))?;
+            if !meta.is_file()
+                || meta.len() != u64::from(size)
+                || (meta.dev(), meta.ino()) != expected
+            {
+                return Err(invalid(
+                    "verified native WAL segment was replaced or resized",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, client: &mut Client, page: u64, bytes: &mut [u8]) -> io::Result<()> {
+        client.read_staged(&self.stage, page, bytes)?;
+        // Startup seeds the first native write with this page's prefix, which
+        // can contain bytes preceding the checkpoint's own record CRC.
+        if self.stage.end - page == bytes.len() as u64
+            && crc32fast::hash(bytes) != self.last_page_crc
+        {
+            return Err(invalid(
+                "bootstrap insertion page differs from verified WAL",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn stage(
     mut identity: Identity,
     allow_create: bool,
     connect: impl FnOnce(Binding, StageMode, &Path) -> io::Result<(Client, Progress, Binding)>,
-) -> io::Result<Client> {
+) -> io::Result<(Client, Option<FreshCheckpoint>)> {
     check_profile()?;
     let data = fs::metadata(".")?;
     let data_dir = Path::new(".");
@@ -217,7 +269,7 @@ pub(super) fn stage(
             return Err(invalid("staged WAL checksum mismatch"));
         }
         super::reader::validate(&mut client, current.stage)?;
-        return Ok(client);
+        return Ok((client, None));
     }
     if Path::new("postmaster.opts").try_exists()? {
         return Err(invalid("bootstrap requires a fresh initdb cluster"));
@@ -275,15 +327,36 @@ pub(super) fn stage(
     if client.flush(end)? != end {
         return Err(invalid("wrong bootstrap WAL flush position"));
     }
+    let last_page = (end - 1) & !(u64::from(pg_sys::XLOG_BLCKSZ) - 1);
+    let mut last_page_crc = crc32fast::Hasher::new();
     let checksum = chunks(plan.start(), end, |pos, bytes| {
         source.read(pos, bytes)?;
+        let skip = last_page.saturating_sub(pos) as usize;
+        if skip < bytes.len() {
+            last_page_crc.update(&bytes[skip..]);
+        }
         compare(&mut client, pos, bytes)
     })?;
     if checksum != plan.checksum {
         return Err(invalid("bootstrap WAL changed during verification"));
     }
     super::reader::validate(&mut client, current.stage)?;
+    let mut native = [None; 2];
+    for (slot, (_, file)) in native
+        .iter_mut()
+        .zip(source.segments.range(plan.start()..end))
+    {
+        let meta = file.metadata()?;
+        *slot = Some((meta.dev(), meta.ino()));
+    }
     fs::rename(pending, completed)?;
     File::open(".")?.sync_all()?;
-    Ok(client)
+    Ok((
+        client,
+        Some(FreshCheckpoint {
+            stage: current.stage,
+            last_page_crc: last_page_crc.finalize(),
+            native,
+        }),
+    ))
 }

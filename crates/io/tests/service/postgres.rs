@@ -331,6 +331,18 @@ fn stages_initdb_once_and_keeps_native_wal() {
     );
     let log = path.join("postgres.log");
     assert!(fs::read_to_string(&log).unwrap().contains(&decoded));
+    let startup_read = format!(
+        "pg_wspd startup reading fresh checkpoint 0/{:08X} over IPC",
+        plan.checkpoint
+    );
+    assert!(fs::read_to_string(&log).unwrap().contains(&startup_read));
+    assert_eq!(
+        run(pg.psql().args([
+            "-c",
+            "SELECT checkpoint_pages > 0 FROM pg_wspd_recovery_stats()"
+        ])),
+        "t"
+    );
     // Let PostgreSQL recycle the original segment. The bound reader must
     // still decode that checkpoint, not the newer native recovery checkpoint.
     run(pg.psql().args(["-c", "SELECT pg_switch_wal(); CHECKPOINT"]));
@@ -344,6 +356,9 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let offset = fs::metadata(&log).unwrap().len() as usize;
     pg.start_with("pg_wspd.bootstrap=off", None);
     assert!(fs::read_to_string(&log).unwrap()[offset..].contains(&decoded));
+    assert!(
+        !fs::read_to_string(&log).unwrap()[offset..].contains("startup reading fresh checkpoint")
+    );
     assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
     let second = Binding::load(&marker).unwrap().unwrap();
     assert_eq!(second.stage.identity.store_id, plan.identity.store_id);
@@ -355,12 +370,110 @@ fn stages_initdb_once_and_keeps_native_wal() {
     publish_record(&marker, &first).unwrap();
     pg.start_with(bootstrap, Some("stale or mismatched WAL binding"));
     publish_record(&marker, &second).unwrap();
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    pg.start_with(bootstrap, None);
+    let restarted = fs::read_to_string(&log).unwrap();
+    assert!(restarted[offset..].contains(&decoded));
+    assert!(!restarted[offset..].contains("startup reading fresh checkpoint"));
+    assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
+    run(pg.ctl().args(["-m", "fast", "stop"]));
     drop(service);
     fs::rename(path.join("target"), path.join("saved")).unwrap();
     fs::create_dir(path.join("target")).unwrap();
     let _empty = staging_service(path);
     pg.start_with(bootstrap, Some("missing or mismatched bootstrap claim"));
     assert!(fs::read_dir(path.join("target")).unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn startup_reads_without_a_descriptor_but_requires_native_wal_before_writing() {
+    withheld_bootstrap(false, "pg_wspd cannot resume native WAL after bootstrap");
+    withheld_bootstrap(true, "bootstrap insertion page differs from verified WAL");
+}
+
+fn withheld_bootstrap(corrupt: bool, expected: &str) {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let control = run(Command::new("pg_controldata").env("LC_ALL", "C").arg(&data));
+    let name = control
+        .lines()
+        .find_map(|line| line.strip_prefix("Latest checkpoint's REDO WAL file:"))
+        .unwrap()
+        .trim();
+    let native = data.join("pg_wal").join(name);
+    let hidden = path.join("withheld");
+    let pg = Postgres(path);
+    let mut server = Server::bind_stage(path.join("ipc")).unwrap();
+    let mut wal = Vec::new();
+    let mut progress = Progress::default();
+    let mut read_last_page = false;
+    std::thread::scope(|scope| {
+        let startup = scope.spawn(|| pg.start_with("pg_wspd.bootstrap=on", Some(expected)));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !startup.is_finished() {
+            assert!(Instant::now() < deadline);
+            if !server
+                .serve_one(|request| {
+                    match request {
+                        Operation::Stage { start, grant } => {
+                            assert_eq!(start.mode, StageMode::Create);
+                            *grant = Grant {
+                                store_id: 41,
+                                generation: 1,
+                                transition: 100,
+                            };
+                            let start_lsn = start.binding.stage.start();
+                            progress = Progress {
+                                start_lsn,
+                                written_end: start_lsn,
+                                durable_end: start_lsn,
+                            };
+                        }
+                        Operation::Confirm { .. } => (),
+                        Operation::Write { lsn, bytes } => {
+                            assert_eq!(lsn, progress.written_end);
+                            wal.extend_from_slice(bytes);
+                            progress.written_end += bytes.len() as u64;
+                        }
+                        Operation::Flush { through } => {
+                            assert_eq!(through, progress.written_end);
+                            progress.durable_end = through;
+                        }
+                        Operation::Attach => {
+                            // The postmaster has finished import and independent validation.
+                            // Withhold only this disposable cluster's source before startup.
+                            if !hidden.exists() {
+                                assert!(data.join("pg_wspd.binding").exists());
+                                fs::rename(&native, &hidden).unwrap();
+                            }
+                        }
+                        Operation::Read { lsn, out } => {
+                            let offset = (lsn - progress.start_lsn) as usize;
+                            out.copy_from_slice(&wal[offset..offset + out.len()]);
+                            if hidden.exists() && offset + out.len() == wal.len() {
+                                assert!(!native.exists());
+                                if corrupt {
+                                    out[0] ^= 1;
+                                }
+                                read_last_page = true;
+                            }
+                        }
+                        _ => panic!("unexpected bootstrap operation"),
+                    }
+                    Ok(progress)
+                })
+                .unwrap()
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        startup.join().unwrap();
+    });
+    assert!(read_last_page && !native.exists());
+    fs::rename(hidden, native).unwrap();
 }
 
 #[test]

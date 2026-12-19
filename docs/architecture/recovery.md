@@ -1,8 +1,8 @@
 # Bootstrap and recovery
 
 **Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
-delegates startup page reads to PostgreSQL and reports its recovery
-positions. It can stage a snapshot of the shutdown WAL on first startup.
+can supply the fresh bootstrap checkpoint to PostgreSQL's startup process.
+Subsequent startup reads and crash redo still use local files.
 **Local WAL remains authoritative.** The external recovery protocol
 below is not yet enabled: it requires independent evidence of the durable
 end and the reason for a failed record read.
@@ -119,6 +119,30 @@ WAL has advanced. They are not a recovery decision or authorization to
 resume writes. The [integration tests](../../crates/io/tests/service/postgres.rs)
 exercise recycling of the original native segment and inject a bad record
 CRC, a service read failure and a changed durable end.
+
+### Fresh checkpoint startup
+
+Only the postmaster that just imported and verified the native shutdown
+WAL publishes a fresh checkpoint in shared memory. The startup process
+attaches its own pinned IPC client and registers the
+[bootstrap reader](postgresql-wal-api.md#bootstrap-reader) before checkpoint
+lookup. The log reports `pg_wspd startup reading fresh checkpoint` when
+the first page arrives. This is a real startup read, separate from the
+postmaster's independent record validation above.
+
+The reader supplies only the segment header and pages required by that
+one clean shutdown record, including a continuation if needed. A short
+read, service failure, changed range, wrong timeline or mismatch against
+`pg_control` stops startup without trying local WAL. The extension checks
+the final page prefix against a CRC computed from the verified source:
+PostgreSQL reuses those bytes when it initializes its native write buffer.
+Before insertion, it also checks that the required native segment paths
+still name the same files of the expected size. **Do not remove local WAL.**
+
+An existing completed binding never restores the fresh flag, even with
+`pg_wspd.bootstrap=on`. On a clean restart, crash restart or shared-memory
+reset the postmaster still validates the fixed snapshot via IPC, but
+PostgreSQL reads the current checkpoint and replays WAL from native files.
 
 ### External activation design (future)
 

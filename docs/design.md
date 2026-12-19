@@ -1,12 +1,12 @@
 # pg_wspd: extension-managed WAL storage for PostgreSQL 19
 
-**Status: experimental, native pass-through only.** The [PostgreSQL submodule](../postgres)
+**Status: experimental, native WAL remains authoritative.** The [PostgreSQL submodule](../postgres)
 uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 [Version 3](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches primary
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
-PostgreSQL still uses `pg_wal`. The [standalone IPC service](architecture/ipc.md)
-owns a separate POSIX store. Optional [first-start staging](architecture/recovery.md#run-the-staging-prototype)
-binds a store to one postmaster at a time. It does not activate external WAL.
+The [IPC service](architecture/ipc.md) owns a separate POSIX store.
+[First-start staging](architecture/recovery.md#run-the-staging-prototype) supplies the
+[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. Later restarts and crash redo use native WAL.
 
 ## Decision
 
