@@ -14,7 +14,7 @@ impl WalStore {
             .open(self.root.join("pg_wal"))
     }
 
-    fn tail_len(&self, end: u64) -> usize {
+    pub(super) fn tail_len(&self, end: u64) -> usize {
         (end % self.unit()).min(end - self.config.start_lsn) as usize
     }
 
@@ -30,12 +30,16 @@ impl WalStore {
                 return Err(format::corrupt("invalid durable WAL tail"));
             }
         }
+        self.save_tail(self.durable, &bytes)
+    }
+
+    pub(super) fn save_tail(&self, end: u64, bytes: &[u8]) -> io::Result<()> {
         let next = self.root.join("tail.next");
         let mut file = open_file(&next, true)?;
-        let end = self.durable.to_le_bytes();
+        let end = end.to_le_bytes();
         file.write_all(&end)?;
         file.write_all(&crc32fast::hash(&end).to_le_bytes())?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(next, self.root.join("tail"))?;
         self.directory.sync_all()
@@ -54,7 +58,7 @@ impl WalStore {
         }
         let saved_end = u64::from_le_bytes(header[..8].try_into().unwrap());
         if saved_end < end {
-            // The manifest publication succeeded after this append.
+            // A completed append or a resume not yet published.
             return Ok(None);
         }
         if saved_end != end

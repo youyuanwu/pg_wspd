@@ -177,6 +177,7 @@ fn chunks(
 /// Published for this shared-memory instance only, never loaded from a binding.
 pub(super) struct FreshCheckpoint {
     pub stage: Stage,
+    pub ticket: u128,
     last_page_crc: u32,
     // The shutdown record may continue into the next segment.
     native: [Option<(u64, u64)>; 2],
@@ -349,12 +350,18 @@ pub(super) fn stage(
         let meta = file.metadata()?;
         *slot = Some((meta.dev(), meta.ino()));
     }
+    let mut ticket = 0u128;
+    if !unsafe { pg_sys::pg_strong_random((&raw mut ticket).cast(), size_of::<u128>()) } {
+        return Err(io::Error::other("cannot generate WAL startup ticket"));
+    }
+    client.prepare_resume(&current.stage, ticket)?;
     fs::rename(pending, completed)?;
     File::open(".")?.sync_all()?;
     Ok((
         client,
         Some(FreshCheckpoint {
             stage: current.stage,
+            ticket,
             last_page_crc: last_page_crc.finalize(),
             native,
         }),

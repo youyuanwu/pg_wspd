@@ -6,7 +6,7 @@ use std::{
 
 use super::ownership::Owner;
 use pg_wspd_protocol::{Operation, Server, Stage, StageMode};
-use pg_wspd_storage::{StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -49,6 +49,8 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
     directory.try_lock()?;
     let mut owner = None;
     let mut snapshot = None;
+    let mut fresh = false;
+    let mut startup_ticket = None;
     let server = Server::bind_stage(ipc)?;
     super::serve(server, |request| {
         if let Operation::Stage { start, grant } = request {
@@ -68,6 +70,8 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
             // Fence the old owner even if publication has an ambiguous outcome.
             let next = owner.insert(next);
             next.publish(&target)?;
+            fresh = start.mode != StageMode::Verify;
+            startup_ticket = None;
             *grant = next.binding().grant();
             return super::dispatch(store, stage.start(), Operation::Status);
         }
@@ -82,6 +86,38 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
         }
         owner.check()?;
         match request {
+            Operation::PrepareResume { end, ticket } => {
+                if !fresh
+                    || end != stage.end
+                    || store.durable_end() != end
+                    || store.written_end() != end
+                {
+                    return Err(invalid("expected a freshly completed WAL snapshot"));
+                }
+                let progress = super::dispatch(store, stage.start(), Operation::Status)?;
+                fresh = false;
+                startup_ticket = Some(ticket);
+                return Ok(progress);
+            }
+            Operation::Resume { end, ticket } => {
+                if startup_ticket != Some(ticket) || end != stage.end {
+                    return Err(invalid("invalid WAL startup ticket or recovery end"));
+                }
+                startup_ticket = None;
+                store.resume(Recovery {
+                    timeline: stage.identity.timeline,
+                    expected_durable_end: end,
+                    record_end: end,
+                    insert_lsn: end,
+                    aborted_record: 0,
+                    missing_continuation: 0,
+                    stop: Stop::Complete,
+                })?;
+                return super::dispatch(store, stage.start(), Operation::Status);
+            }
+            Operation::Write { .. } | Operation::Flush { .. } if !fresh => {
+                return Err(invalid("bootstrap WAL snapshot is sealed"));
+            }
             Operation::Write { lsn, bytes } if lsn + bytes.len() as u64 > stage.end => {
                 return Err(invalid("write beyond bootstrap WAL"));
             }

@@ -100,11 +100,8 @@ unsafe extern "C-unwind" fn read_wal(request: *const pg_sys::WalStorageRead) {
 unsafe extern "C-unwind" fn finish_recovery(result: *const pg_sys::WalStorageRecovery) {
     let result = unsafe { &*result };
     let stats = shared();
-    // Native writes can create a missing segment. Do not resume into a hole.
-    if let Some(fresh) = stats.probe.as_ref().and_then(|probe| probe.fresh.as_ref())
-        && let Err(error) = fresh.check_native_segments()
-    {
-        pg_sys::FATAL!("pg_wspd cannot resume native WAL after bootstrap: {error}");
+    if let Some(probe) = &stats.probe {
+        probe.finish_recovery(result);
     }
     stats.record_end.store(result.record_end, Relaxed);
     stats.insert_lsn.store(result.insert_lsn, Relaxed);

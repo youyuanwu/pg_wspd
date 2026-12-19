@@ -187,6 +187,29 @@ fn wait(remaining: Duration) -> io::Result<()> {
 }
 
 impl Probe {
+    pub(super) fn finish_recovery(&self, result: &pg_sys::WalStorageRecovery) {
+        let Some(fresh) = &self.fresh else { return };
+        let stage = &fresh.stage;
+        if unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_STARTUP
+            || result.tli != stage.identity.timeline
+            || result.record_end != stage.end
+            || result.insert_lsn != stage.end
+            || result.aborted_record != 0
+            || result.missing_continuation != 0
+        {
+            pg_sys::FATAL!("pg_wspd recovery did not end at the fresh shutdown checkpoint");
+        }
+        self.execute(|client| client.resume_checkpoint(stage, fresh.ticket));
+        // Native writes can create a missing segment. Do not resume into a hole.
+        if let Err(error) = fresh.check_native_segments() {
+            pg_sys::FATAL!("pg_wspd cannot resume native WAL after bootstrap: {error}");
+        }
+        log!(
+            "pg_wspd confirmed fresh WAL recovery end {} over IPC",
+            format_lsn(stage.end)
+        );
+    }
+
     fn execute<T>(&self, operation: impl FnOnce(&mut Client) -> io::Result<T>) -> T {
         self.check();
         let Some(mut client) = CLIENT.take() else {

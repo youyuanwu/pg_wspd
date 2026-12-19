@@ -9,6 +9,8 @@ use super::*;
 pub enum Operation<'a> {
     Stage { start: Start, grant: &'a mut Grant },
     Confirm { transition: u128 },
+    PrepareResume { end: u64, ticket: u128 },
+    Resume { end: u64, ticket: u128 },
     Attach,
     Status,
     Write { lsn: u64, bytes: &'a [u8] },
@@ -118,8 +120,17 @@ impl Server {
                     Operation::Confirm { .. } => {
                         self.pending && self.uploader == Some(request.client)
                     }
-                    Operation::Write { .. } | Operation::Flush { .. } if self.staging.is_some() => {
+                    Operation::Write { .. }
+                    | Operation::Flush { .. }
+                    | Operation::PrepareResume { .. }
+                        if self.staging.is_some() =>
+                    {
                         !self.pending && self.uploader == Some(request.client)
+                    }
+                    Operation::Resume { .. } => {
+                        self.staging.is_some()
+                            && !self.pending
+                            && self.uploader != Some(request.client)
                     }
                     _ => !self.pending,
                 };
@@ -233,6 +244,14 @@ impl Request {
             (CONFIRM, 16, 16) if lsn == 0 => Ok(Operation::Confirm {
                 transition: u128::from_le_bytes(bytes.try_into().unwrap()),
             }),
+            (PREPARE_RESUME | RESUME, 16, 16) if lsn != 0 && bytes != [0; 16] => {
+                let ticket = u128::from_le_bytes(bytes.try_into().unwrap());
+                if self.operation == PREPARE_RESUME {
+                    Ok(Operation::PrepareResume { end: lsn, ticket })
+                } else {
+                    Ok(Operation::Resume { end: lsn, ticket })
+                }
+            }
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (STATUS, 0, 0) if lsn == 0 => Ok(Operation::Status),
             (FLUSH, 0, 0) => Ok(Operation::Flush { through: lsn }),

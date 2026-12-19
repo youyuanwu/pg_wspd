@@ -10,7 +10,7 @@ The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-pro
 checks attachment and reads service status without sending WAL. Alternatively,
 [first-start staging](architecture/recovery.md#run-the-staging-prototype)
 imports and verifies the initial shutdown WAL once. Only that fresh,
-clean startup [reads its checkpoint over IPC](architecture/recovery.md#fresh-checkpoint-startup).
+clean startup [reads its checkpoint and confirms its recovery end over IPC](architecture/recovery.md#fresh-checkpoint-startup).
 PG19 also [decodes the staged records over IPC](architecture/recovery.md#ipc-record-validation)
 at bootstrap and on restart, independently of native recovery.
 The service assigns the staging store ID and fences stale postmaster
@@ -32,7 +32,8 @@ the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
 is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
 not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
 directories to exercise native segment layout and integrity. Separate
-[crash tests](../crates/storage/src/crash_tests.rs) interrupt publication
+[crash tests](../crates/storage/src/crash_tests.rs) interrupt append and
+[resume publication](architecture/wal-storage.md#recovery-tail-publication)
 and simulate a torn partial-page append.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)

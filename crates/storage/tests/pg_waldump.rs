@@ -1,6 +1,6 @@
 use std::{fs, process::Command};
 
-use pg_wspd_storage::{StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
 
 fn run(command: &mut Command) -> String {
     let result = command.env("LC_ALL", "C").output().unwrap();
@@ -60,4 +60,44 @@ fn postgres_reads_the_raw_checkpoint_segment() {
         .arg(&root)
         .args(["-s", checkpoint, "-n", "1", filename]));
     assert!(dump.contains("CHECKPOINT_SHUTDOWN"), "{dump}");
+
+    // Keep the real shutdown record, then simulate a partial next record.
+    let offset = (lsn - start) as usize;
+    let len = u32::from_ne_bytes(original[offset..offset + 4].try_into().unwrap());
+    let block = u64::from(config.block_size);
+    let mut end = lsn + u64::from(len).next_multiple_of(8);
+    if end > lsn.next_multiple_of(block) {
+        end += 24;
+    }
+    let retained = (end - start) as usize;
+    let root = work.path().join("interrupted");
+    let mut store = WalStore::create(&root, config).unwrap();
+    store.write(start, &original[..retained]).unwrap();
+    let mut partial = original[offset..offset + 24].to_vec();
+    partial[8..16].copy_from_slice(&lsn.to_ne_bytes());
+    let durable = end + partial.len() as u64;
+    store.write(end, &partial).unwrap();
+    store.flush(durable).unwrap();
+    store
+        .resume(Recovery {
+            timeline: config.timeline,
+            expected_durable_end: durable,
+            record_end: end,
+            insert_lsn: end,
+            aborted_record: 0,
+            missing_continuation: 0,
+            stop: Stop::Incomplete {
+                previous_record: lsn,
+                record_start: end,
+                total_len: Some(len),
+                first_unavailable: durable,
+            },
+        })
+        .unwrap();
+    drop(store);
+    let resumed = run(Command::new("pg_waldump")
+        .arg("-p")
+        .arg(&root)
+        .args(["-s", checkpoint, "-n", "1", filename]));
+    assert_eq!(resumed, dump);
 }

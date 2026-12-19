@@ -336,6 +336,11 @@ fn stages_initdb_once_and_keeps_native_wal() {
         plan.checkpoint
     );
     assert!(fs::read_to_string(&log).unwrap().contains(&startup_read));
+    let resumed = format!(
+        "pg_wspd confirmed fresh WAL recovery end 0/{:08X} over IPC",
+        plan.end
+    );
+    assert!(fs::read_to_string(&log).unwrap().contains(&resumed));
     assert_eq!(
         run(pg.psql().args([
             "-c",
@@ -375,6 +380,7 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let restarted = fs::read_to_string(&log).unwrap();
     assert!(restarted[offset..].contains(&decoded));
     assert!(!restarted[offset..].contains("startup reading fresh checkpoint"));
+    assert_eq!(restarted.matches(&resumed).count(), 1);
     assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
     run(pg.ctl().args(["-m", "fast", "stop"]));
     drop(service);
@@ -388,11 +394,20 @@ fn stages_initdb_once_and_keeps_native_wal() {
 #[test]
 #[ignore = "requires the installed PG19 extension; run just test"]
 fn startup_reads_without_a_descriptor_but_requires_native_wal_before_writing() {
-    withheld_bootstrap(false, "pg_wspd cannot resume native WAL after bootstrap");
-    withheld_bootstrap(true, "bootstrap insertion page differs from verified WAL");
+    withheld_bootstrap(
+        false,
+        false,
+        "pg_wspd cannot resume native WAL after bootstrap",
+    );
+    withheld_bootstrap(
+        true,
+        false,
+        "bootstrap insertion page differs from verified WAL",
+    );
+    withheld_bootstrap(false, true, "staged WAL range changed during recovery");
 }
 
-fn withheld_bootstrap(corrupt: bool, expected: &str) {
+fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
     let root = Fixture::new();
     let path = root.path();
     init_bootstrap(path, 1);
@@ -410,6 +425,8 @@ fn withheld_bootstrap(corrupt: bool, expected: &str) {
     let mut wal = Vec::new();
     let mut progress = Progress::default();
     let mut read_last_page = false;
+    let mut prepared = None;
+    let mut resumed = false;
     std::thread::scope(|scope| {
         let startup = scope.spawn(|| pg.start_with("pg_wspd.bootstrap=on", Some(expected)));
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -442,6 +459,22 @@ fn withheld_bootstrap(corrupt: bool, expected: &str) {
                             assert_eq!(through, progress.written_end);
                             progress.durable_end = through;
                         }
+                        Operation::PrepareResume { end, ticket } => {
+                            assert_eq!(end, progress.durable_end);
+                            prepared = Some(ticket);
+                        }
+                        Operation::Resume { end, ticket } => {
+                            assert!(read_last_page);
+                            assert_eq!(prepared.take(), Some(ticket));
+                            assert_eq!(end, progress.durable_end);
+                            resumed = true;
+                            if change_end {
+                                return Ok(Progress {
+                                    durable_end: end - 1,
+                                    ..progress
+                                });
+                            }
+                        }
                         Operation::Attach => {
                             // The postmaster has finished import and independent validation.
                             // Withhold only this disposable cluster's source before startup.
@@ -473,6 +506,7 @@ fn withheld_bootstrap(corrupt: bool, expected: &str) {
         startup.join().unwrap();
     });
     assert!(read_last_page && !native.exists());
+    assert_eq!(resumed, !corrupt);
     fs::rename(hidden, native).unwrap();
 }
 
@@ -501,7 +535,10 @@ fn staged_reader_rejects_invalid_ipc_pages() {
     for (fault, expected) in [
         (Fault::Checksum, "incorrect resource manager data checksum"),
         (Fault::Read, "injected staged page failure"),
-        (Fault::DurableEnd, "staged WAL range changed during read"),
+        (
+            Fault::DurableEnd,
+            "staged WAL range changed during recovery",
+        ),
     ] {
         let binding = Binding::load(&marker).unwrap().unwrap();
         let stage = binding.stage;

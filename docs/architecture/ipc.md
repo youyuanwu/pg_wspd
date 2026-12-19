@@ -111,6 +111,18 @@ page reply against the snapshot's exact start, written and durable ends.
 Unlike an ordinary live read, it rejects a changed range even when the
 requested bytes are still available.
 
+After independent validation, only the fresh uploader may send
+`PrepareResume(end, ticket)`. This seals the upload and registers a random
+128-bit ticket for the current generation. The postmaster passes it to
+startup in shared memory, never in the binding. A different port must send
+`Resume(end, ticket)` with the same identity and end. Both replies must
+match the snapshot's exact range. The service consumes the ticket once,
+checks the durable snapshot again and leaves the bytes unchanged. A new
+ownership grant discards the ticket; `Verify` cannot prepare one.
+This is a cooperative startup handoff, not authentication against the
+database user. There is no IPC request for shortening staged or standalone
+WAL. Rebuild client and service together for these additional v2 operations.
+
 ## PostgreSQL lifecycle probe
 
 This is an opt-in, read-only connectivity check, **not external WAL**.

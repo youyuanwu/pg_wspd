@@ -9,7 +9,7 @@ segments. A successful `write` transfers bytes to the service; a successful
 
 The [storage library](../../crates/storage/src/lib.rs) implements the byte
 store independently of PostgreSQL. A [separate IPC service](ipc.md)
-owns one instance of the library. Neither parses records. The service
+owns one instance of the library. PostgreSQL decodes complete records. The service
 manages [staging ownership](recovery.md#binding-and-ownership) separately
 from the storage engine. PostgreSQL still delegates to native files.
 
@@ -25,6 +25,7 @@ private and stationary; the lock coordinates cooperating owners only.
 | `write(lsn, bytes)` | Accept only the next nonempty, segment-local range. Reject gaps, overlaps, overflow and capacity exhaustion before mutation. |
 | `read(lsn, out)` | Read exactly, including across blocks and segments, through `written_end()`. `UnexpectedEof` means past the known tail; a missing segment, short stored data or a failed checksum is `InvalidData`. |
 | `flush(through)` | Reject positions outside the written range. Already durable requests are idempotent. A new barrier publishes all accepted bytes and returns the actual exclusive durable end. |
+| `resume(recovery)` | Recheck a fixed durable snapshot. Only a trusted recovery coordinator with evidence of an incomplete final record can shorten it. |
 | Drop and reopen | Drop never commits. Rebuild the index and set both ends to the validated manifest boundary. Never infer durability from file length. |
 
 ### Native segment layout
@@ -83,9 +84,38 @@ and rebuilds an in-memory CRC32 index per protected block for live reads.
 It assumes a local filesystem with directory locking, atomic rename,
 file/directory sync and no torn writes beyond the protected unit.
 The [crash tests](../../crates/storage/src/crash_tests.rs) cover process exit
-before and after publication, not power loss. PostgreSQL's validated
-[tail transition](recovery.md#validating-the-end-of-wal) and applying
-generation fencing to live external WAL remain integration work.
+before and after publication, not power loss.
+
+### Recovery tail publication
+
+[`WalStore::resume`](../../crates/storage/src/resume.rs) rejects a changed
+timeline, stale durable end, outstanding writes or inconsistent insertion
+positions. It checks every protected block and the published manifest.
+For a complete prefix the insertion point must equal the durable end.
+This is the only case used by [fresh startup](recovery.md#fresh-checkpoint-startup).
+
+The library also accepts explicit [incomplete-record evidence](recovery.md#validating-the-end-of-wal)
+from a trusted caller. The caller must already have validated the checkpoint
+and preceding records. The store cross-checks the partial header, available
+record bytes and any additional page headers using PG19's native layout
+with 8-byte alignment. A record that fits cannot be treated as incomplete.
+For an interrupted continuation the insertion point must be the missing
+page, not the last complete record end. Only PostgreSQL can emit the
+subsequent `OVERWRITE_CONTRECORD`.
+
+1. Save the superseded bytes (at most one WAL page) as
+   `superseded.<insert>.<old-end>.<index>` outside `pg_wal`. Sync the file
+   and directory without replacing previous copies.
+2. For a partial segment, persist a tail journal at the new insertion point.
+   The old manifest ignores this earlier journal. No active bytes change yet.
+3. Publish the shorter manifest by atomic rename and directory sync. Run
+   normal recovery under the same lock to reconstruct the retained segment,
+   zero unused space and remove unpublished segments. A crash before or
+   after publication selects the old or new prefix by manifest alone.
+
+Archives are not reclaimed or charged to the active WAL byte budget.
+Physical I/O failures fence the handle. The incomplete-record path is
+library-only until external recovery supplies trustworthy stop evidence.
 
 ## Write and commit path
 

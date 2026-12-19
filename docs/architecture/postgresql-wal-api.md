@@ -142,7 +142,7 @@ During clean primary startup and local crash recovery:
 Archive and standby recovery bypass these callbacks. Except for the
 fresh checkpoint below, file selection remains native. PostgreSQL still
 owns page and record validation, redo and segment lifecycle.
-Version 3 does not authorize a service `resume` or replace local storage.
+Version 3 does not authorize changing the service tail or replacing local storage.
 
 The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
 pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
@@ -164,7 +164,9 @@ before segment lookup, without opening a descriptor. The callback receives
 the page LSN, exact valid length and a zeroed page. It must fill and return
 that length, never call `WalStorageNativeRead` or supply invented bytes.
 The reader checks the decoded shutdown record, payload and aligned end
-on initial lookup and the final read in `FinishWalRecovery`. This path
+on initial lookup and the final read in `FinishWalRecovery`. The Rust
+provider uses `finish_recovery` to [confirm the exact end](recovery.md#fresh-checkpoint-startup)
+with the service before native insertion. This path
 does not permit replay from the staged snapshot or change native writes.
 
 ## Testing the native provider

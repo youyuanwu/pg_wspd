@@ -129,7 +129,10 @@ fn serve(
 fn dispatch(store: &mut WalStore, start_lsn: u64, request: Operation<'_>) -> io::Result<Progress> {
     store.check_live()?;
     let result = match request {
-        Operation::Stage { .. } | Operation::Confirm { .. } => Err(io::Error::new(
+        Operation::Stage { .. }
+        | Operation::Confirm { .. }
+        | Operation::PrepareResume { .. }
+        | Operation::Resume { .. } => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a staging target",
         )),

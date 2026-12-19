@@ -1,11 +1,13 @@
 # Bootstrap and recovery
 
 **Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
-can supply the fresh bootstrap checkpoint to PostgreSQL's startup process.
+supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
 Subsequent startup reads and crash redo still use local files.
 **Local WAL remains authoritative.** The external recovery protocol
 below is not yet enabled: it requires independent evidence of the durable
-end and the reason for a failed record read.
+end and the reason for a failed record read. The storage library can
+[publish a shorter tail](wal-storage.md#recovery-tail-publication) given
+such evidence, but neither IPC mode exposes that operation.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
 disposable, single-timeline cluster. It uses three
@@ -136,7 +138,14 @@ read, service failure, changed range, wrong timeline or mismatch against
 `pg_control` stops startup without trying local WAL. The extension checks
 the final page prefix against a CRC computed from the verified source:
 PostgreSQL reuses those bytes when it initializes its native write buffer.
-Before insertion, it also checks that the required native segment paths
+
+Before insertion, `finish_recovery` requires the original timeline, matching
+record and insertion ends, and no aborted record or missing continuation.
+The startup process redeems a [one-use ticket](ipc.md#bootstrap-staging-service)
+to confirm that exact end with the service. A changed range, integrity
+failure or lost reply stops startup. This `resume` is **non-mutating**:
+it neither activates the store nor authorizes live writes. The extension
+also checks that the required native segment paths
 still name the same files of the expected size. **Do not remove local WAL.**
 
 An existing completed binding never restores the fresh flag, even with
@@ -287,6 +296,13 @@ alone cannot protect a store shared by two different directories.
   out-of-date binding or roll the counter back.
 
 ## Validating the end of WAL
+
+The clean bootstrap implements the complete-prefix case only. The
+[storage boundary checks](../../crates/storage/src/resume.rs) also cover
+incomplete final records in isolation. External crash redo still needs
+the PG19 reader to report a definite missing byte separately from decoder,
+transport and integrity errors. Never use native redo results against a
+previously staged snapshot.
 
 Let `D` be the exclusive durable end returned by `start`. It is a byte
 boundary, not necessarily a record boundary. Verify the service's range

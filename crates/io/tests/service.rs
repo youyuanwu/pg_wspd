@@ -48,8 +48,8 @@ fn competing_owners_and_lost_confirmation() {
                 device: data.dev(),
                 inode: data.ino(),
                 token: 123,
-                checkpoint: START - 10,
-                end: START,
+                checkpoint: u64::from(ID.segment_size) + 40,
+                end: u64::from(ID.segment_size) + 160,
                 checksum: 42,
             },
             transition: 0,
@@ -104,6 +104,23 @@ fn competing_owners_and_lost_confirmation() {
                 assert_eq!(Binding::load(marker).unwrap(), Some(next));
                 client.write(next.stage.start(), b"prefix").unwrap();
                 assert_eq!(client.status().unwrap().written_end, next.stage.start() + 6);
+                let stage = next.stage;
+                let attach = || Client::connect(&ipc, stage.identity, TIMEOUT).unwrap();
+                assert!(attach().prepare_resume(&stage, 123).is_err());
+                client.write(stage.start() + 6, &[0; 154]).unwrap();
+                client.flush(stage.end).unwrap();
+                client.prepare_resume(&stage, 123).unwrap();
+                assert!(attach().resume_checkpoint(&stage, 124).is_err());
+                let wrong = Stage {
+                    end: stage.end - 8,
+                    ..stage
+                };
+                assert!(attach().resume_checkpoint(&wrong, 123).is_err());
+                assert!(client.resume_checkpoint(&stage, 123).is_err());
+                let mut startup = attach();
+                startup.resume_checkpoint(&stage, 123).unwrap();
+                assert!(startup.resume_checkpoint(&stage, 123).is_err());
+                assert_eq!(attach().status().unwrap().durable_end, stage.end);
             }
             _ => panic!("unexpected claimant"),
         }

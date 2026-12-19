@@ -184,6 +184,27 @@ impl Client {
         self.exchange(READ, lsn, &[], out).map(|_| ())
     }
 
+    /// The uploader hands off a one-use ticket to the startup process.
+    pub fn prepare_resume(&mut self, stage: &Stage, ticket: u128) -> io::Result<()> {
+        self.checkpoint_exchange(PREPARE_RESUME, stage, ticket)
+    }
+
+    /// Staging supports only a complete checkpoint at the exact snapshot end.
+    pub fn resume_checkpoint(&mut self, stage: &Stage, ticket: u128) -> io::Result<()> {
+        self.checkpoint_exchange(RESUME, stage, ticket)
+    }
+
+    fn checkpoint_exchange(&mut self, op: u32, stage: &Stage, ticket: u128) -> io::Result<()> {
+        if self.identity != stage.identity || stage.identity.segment_size == 0 || ticket == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid checkpoint handoff",
+            ));
+        }
+        let (progress, _) = self.exchange(op, stage.end, &ticket.to_le_bytes(), &mut [])?;
+        self.check_snapshot(stage, progress)
+    }
+
     /// Unlike live reads, a completed staging snapshot must not move.
     pub fn read_staged(&mut self, stage: &Stage, lsn: u64, out: &mut [u8]) -> io::Result<()> {
         if self.identity != stage.identity
@@ -197,6 +218,10 @@ impl Client {
             ));
         }
         let (progress, _) = self.exchange(READ, lsn, &[], out)?;
+        self.check_snapshot(stage, progress)
+    }
+
+    fn check_snapshot(&mut self, stage: &Stage, progress: Progress) -> io::Result<()> {
         if progress.start_lsn != stage.start()
             || progress.written_end != stage.end
             || progress.durable_end != stage.end
@@ -204,7 +229,7 @@ impl Client {
             self.fenced = true;
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "staged WAL range changed during read",
+                "staged WAL range changed during recovery",
             ));
         }
         Ok(())

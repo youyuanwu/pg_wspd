@@ -60,6 +60,8 @@ const FLUSH: u32 = 4;
 const READ: u32 = 5;
 const STAGE: u32 = 6;
 const CONFIRM: u32 = 7;
+const PREPARE_RESUME: u32 = 8;
+const RESUME: u32 = 9;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
 #[repr(C)]
