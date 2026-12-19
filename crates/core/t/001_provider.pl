@@ -32,6 +32,10 @@ CREATE TABLE committed (id int);
 CHECKPOINT;
 SELECT pg_switch_wal();
 });
+my ($probe_status, undef, $probe_error) =
+  $node->psql('postgres', 'SELECT * FROM pg_wspd_ipc_status()');
+isnt($probe_status, 0, 'IPC probe requires explicit configuration');
+like($probe_error, qr/pg_wspd IPC probe is disabled/, 'disabled probe reports no service progress');
 is(sql(q{
 SELECT checkpoint_pages > 0 AND pages >= checkpoint_pages
    AND record_end::pg_lsn = insert_lsn::pg_lsn

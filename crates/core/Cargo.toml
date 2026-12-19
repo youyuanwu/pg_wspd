@@ -16,4 +16,5 @@ pg19 = ["pgrx/pg19"]
 pg_test = []
 
 [dependencies]
+pg_wspd_protocol.workspace = true
 pgrx.workspace = true

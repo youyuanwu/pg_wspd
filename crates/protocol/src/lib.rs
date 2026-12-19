@@ -23,7 +23,8 @@ pub use client::Client;
 pub use server::{Operation, Server};
 
 pub const MAX_PAYLOAD: usize = 64 * 1024;
-pub const MAX_CLIENTS: usize = 8;
+// Allow the default PG19 backend and auxiliary process slots on one service.
+pub const MAX_CLIENTS: usize = 192;
 const MAX_ERROR: usize = 1024;
 const VERSION: u32 = 1;
 

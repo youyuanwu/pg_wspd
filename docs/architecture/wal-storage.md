@@ -135,21 +135,24 @@ ignore uncommitted suffixes and reject missing or corrupt durable ranges.
 
 ## Process initialization
 
-On initial startup and after a shared-memory reset, the
+Version 3 uses PG19's shared-memory initialization and a per-process
+hook for the [optional IPC probe](ipc.md#postgresql-lifecycle-probe).
+This validates connections only. In future external mode, on initial
+startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
 the bounded `start` handshake before launching WAL users. The checkpointer
 can start before the startup process. Publish the generation and recovery
 snapshot in shared memory, not an open IPC client. Close all temporary
 transport resources before forking.
 
-Add a provider initialization hook in
+The fork invokes the provider initialization hook in
 [BaseInit](../../postgres/src/backend/utils/init/postinit.c) alongside
 `InitXLogInsert()`, after `MyProc` exists and before any WAL use. This
 covers regular backends, autovacuum and background workers as well as
 [auxiliary processes](../../postgres/src/backend/postmaster/auxprocess.c)
-such as startup, checkpointer and WAL writer. Each WAL user attaches to
-the published generation, reserves bounded request buffers and wait
-resources, and registers process-exit cleanup. Keep them across transaction
+such as startup, checkpointer and WAL writer. In external mode each WAL user must attach to
+the published generation, reserve bounded request buffers and wait
+resources, and register process-exit cleanup. Keep them across transaction
 boundaries. Initialization failure is `FATAL` before the process can
 generate WAL; never defer connection setup to a write callback.
 

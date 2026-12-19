@@ -1,7 +1,7 @@
 # PostgreSQL WAL provider API
 
 This is an experimental interface for the [PG19 fork](../design.md), not
-an upstream extension API. Version 2 wraps native WAL I/O. The proposed
+an upstream extension API. Version 3 wraps native WAL I/O. The proposed
 [external storage contract](wal-storage.md) requires a later API version.
 
 ## Build modes and patch scope
@@ -17,7 +17,7 @@ installed headers and extension build.
 | --- | --- | --- |
 | Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
-| Enabled | Pass-through | Preload a version 2 provider. It must delegate to local WAL storage. |
+| Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | External (future) | Require the preloaded provider and matching cluster binding before accessing WAL. |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
@@ -56,9 +56,18 @@ In `_PG_init()`, call `RegisterWalStorageProvider()` with a
 using `WAL_STORAGE_API_VERSION`. Registration copies the table during
 `shared_preload_libraries` processing. Late or duplicate registration,
 incompatible versions and missing callbacks are errors. No registration
-means native I/O. No SQL extension installation is needed. Version 2 adds
-two required startup callbacks; a version 1 library is rejected before the
+means native I/O. No SQL extension installation is needed. Version 3 adds
+required process initialization; an older library is rejected before the
 server reads the new fields. Rebuild the provider against matching headers.
+
+`init_process()` runs once per [BaseInit](../../postgres/src/backend/utils/init/postinit.c)
+caller before `InitXLogInsert()`, not in the postmaster. The postmaster
+can use PG19's existing shared-memory initialization callback to publish
+the service identity. Only there, before concurrent users exist, can the
+provider read the control-file checkpoint timeline with
+`WalStorageCheckpointTimeLine()`.
+
+Primary writes and flushes:
 
 - `write` receives a contiguous page batch within one segment. Only
   `[start_lsn, end_lsn)` is new, stable WAL. The physical batch can
@@ -92,7 +101,7 @@ During clean primary startup and local crash recovery:
 
 Archive and standby recovery bypass these callbacks. File selection,
 page and record validation, redo and segment lifecycle remain native.
-Version 2 does not authorize a service `resume` or replace local storage.
+Version 3 does not authorize a service `resume` or replace local storage.
 
 The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
 pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).

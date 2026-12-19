@@ -30,6 +30,7 @@ test: install
     TESTDATADIR="$PGRX_HOME/tmp_check" \
     TESTLOGDIR="$PGRX_HOME/tmp_check/log" \
     prove -I postgres/src/test/perl crates/core/t/*.pl
+    PATH="$PGRX_HOME/pg19/bin:$PATH" cargo test --locked -p pg_wspd_io --test service postgres:: -- --ignored
 
 provider-test:
     make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/modules/test_wal_storage" check

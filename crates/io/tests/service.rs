@@ -10,6 +10,9 @@ use std::{
 
 use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS, MAX_PAYLOAD};
 
+#[path = "service/postgres.rs"]
+mod postgres;
+
 const ID: Identity = Identity {
     store_id: 41,
     system_id: 57,
@@ -25,7 +28,12 @@ struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        let root = Self(tempfile::tempdir().unwrap());
+        DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join("ipc"))
+            .unwrap();
+        root
     }
 
     fn path(&self) -> &Path {
@@ -50,15 +58,16 @@ impl Drop for Fixture {
 struct Service {
     child: Child,
     ipc: PathBuf,
+    identity: Identity,
 }
 
-fn command(root: &Path, action: &str) -> Command {
+fn command(root: &Path, action: &str, system_id: u64) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"));
     cmd.arg(action).arg(root.join("store")).args([
         "--store-id",
         "41",
         "--system-id",
-        "57",
+        &system_id.to_string(),
         "--start-lsn",
         &START.to_string(),
         "--segment-size",
@@ -71,25 +80,33 @@ fn command(root: &Path, action: &str) -> Command {
 
 impl Service {
     fn start(root: &Path, init: bool) -> Self {
+        Self::start_for(root, init, ID.system_id)
+    }
+
+    fn start_for(root: &Path, init: bool, system_id: u64) -> Self {
         let ipc = root.join("ipc");
+        let identity = Identity { system_id, ..ID };
         if init {
-            DirBuilder::new().mode(0o700).create(&ipc).unwrap();
-            assert!(command(root, "init").status().unwrap().success());
+            assert!(command(root, "init", system_id).status().unwrap().success());
         }
-        let child = command(root, "serve")
+        let child = command(root, "serve", system_id)
             .arg("--ipc-dir")
             .arg(&ipc)
             .args(["--generation", "12"])
             .spawn()
             .unwrap();
-        let mut service = Self { child, ipc };
+        let mut service = Self {
+            child,
+            ipc,
+            identity,
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(
                 service.child.try_wait().unwrap().is_none(),
                 "service exited at startup"
             );
-            match Client::connect(&service.ipc, ID, TIMEOUT) {
+            match Client::connect(&service.ipc, identity, TIMEOUT) {
                 Ok(_) => return service,
                 Err(error)
                     if matches!(
@@ -105,7 +122,7 @@ impl Service {
     }
 
     fn client(&self) -> Client {
-        Client::connect(&self.ipc, ID, TIMEOUT).unwrap()
+        Client::connect(&self.ipc, self.identity, TIMEOUT).unwrap()
     }
 
     fn crash(mut self) {

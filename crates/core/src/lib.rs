@@ -3,12 +3,15 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use pgrx::{PgMemoryContexts, prelude::*};
 
+mod ipc;
+
 pgrx::pg_module_magic!(name, version);
 
-const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 2);
+const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 3);
 
 #[derive(Default)]
-struct Counters {
+struct SharedState {
+    probe: Option<ipc::Probe>,
     writes: AtomicI64,
     logical_bytes: AtomicI64,
     physical_bytes: AtomicI64,
@@ -23,29 +26,37 @@ struct Counters {
 }
 
 // PostgreSQL sets this process-local pointer before initializing or attaching.
-static mut COUNTERS: *mut Counters = std::ptr::null_mut();
+static mut STATE: *mut SharedState = std::ptr::null_mut();
 
 #[pg_guard]
 unsafe extern "C-unwind" fn request_shared(_arg: *mut c_void) {
     let options = pg_sys::ShmemStructOpts {
-        name: c"pg_wspd WAL counters".as_ptr(),
-        size: size_of::<Counters>()
+        name: c"pg_wspd WAL state".as_ptr(),
+        size: size_of::<SharedState>()
             .try_into()
-            .expect("counter size overflow"),
-        alignment: align_of::<Counters>(),
-        ptr: (&raw mut COUNTERS).cast(),
+            .expect("shared state size overflow"),
+        alignment: align_of::<SharedState>(),
+        ptr: (&raw mut STATE).cast(),
     };
     unsafe { pg_sys::ShmemRequestStructWithOpts(&options) };
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
-    unsafe { COUNTERS.write(Counters::default()) };
+    let state = SharedState {
+        probe: ipc::init_probe(),
+        ..Default::default()
+    };
+    unsafe { STATE.write(state) };
 }
 
-fn counters() -> &'static Counters {
-    // Shared memory lives for this process's lifetime; all fields are atomic.
-    unsafe { COUNTERS.as_ref() }.expect("pg_wspd shared counters are not initialized")
+fn shared() -> &'static SharedState {
+    // Shared memory lives for this process's lifetime; mutable fields are atomic.
+    unsafe { STATE.as_ref() }.expect("pg_wspd shared state is not initialized")
+}
+
+fn format_lsn(pos: u64) -> String {
+    format!("{:X}/{:08X}", pos >> 32, pos as u32)
 }
 
 #[pg_guard]
@@ -53,7 +64,7 @@ unsafe extern "C-unwind" fn write_wal(request: *const pg_sys::WalStorageWrite) {
     unsafe { pg_sys::WalStorageNativeWrite(request) };
     // Only the LSN range is new WAL. Do not read or retain the page buffer.
     let batch = unsafe { &*request };
-    let stats = counters();
+    let stats = shared();
     stats.writes.fetch_add(1, Relaxed);
     stats
         .logical_bytes
@@ -64,7 +75,7 @@ unsafe extern "C-unwind" fn write_wal(request: *const pg_sys::WalStorageWrite) {
 #[pg_guard]
 unsafe extern "C-unwind" fn flush_wal(tli: pg_sys::TimeLineID, end_lsn: pg_sys::XLogRecPtr) {
     unsafe { pg_sys::WalStorageNativeFlush(tli, end_lsn) };
-    let stats = counters();
+    let stats = shared();
     stats.flushes.fetch_add(1, Relaxed);
     if end_lsn.is_multiple_of(unsafe { pg_sys::wal_segment_size } as u64) {
         stats.segment_flushes.fetch_add(1, Relaxed);
@@ -75,7 +86,7 @@ unsafe extern "C-unwind" fn flush_wal(tli: pg_sys::TimeLineID, end_lsn: pg_sys::
 unsafe extern "C-unwind" fn read_wal(request: *const pg_sys::WalStorageRead) {
     let nread = unsafe { pg_sys::WalStorageNativeRead(request) };
     if nread == pg_sys::XLOG_BLCKSZ as i32 {
-        let stats = counters();
+        let stats = shared();
         stats.recovery_pages.fetch_add(1, Relaxed);
         if unsafe { (*request).fetching_checkpoint } {
             stats.checkpoint_pages.fetch_add(1, Relaxed);
@@ -86,7 +97,7 @@ unsafe extern "C-unwind" fn read_wal(request: *const pg_sys::WalStorageRead) {
 #[pg_guard]
 unsafe extern "C-unwind" fn finish_recovery(result: *const pg_sys::WalStorageRecovery) {
     let result = unsafe { &*result };
-    let stats = counters();
+    let stats = shared();
     stats.record_end.store(result.record_end, Relaxed);
     stats.insert_lsn.store(result.insert_lsn, Relaxed);
     stats.aborted_record.store(result.aborted_record, Relaxed);
@@ -101,8 +112,10 @@ pub extern "C-unwind" fn _PG_init() {
         error!("pg_wspd must be loaded via shared_preload_libraries");
     }
 
+    ipc::register_settings();
     let provider = pg_sys::WalStorageProvider {
         api_version: pg_sys::WAL_STORAGE_API_VERSION,
+        init_process: Some(ipc::init_process),
         write: Some(write_wal),
         flush: Some(flush_wal),
         read: Some(read_wal),
@@ -133,7 +146,7 @@ fn pg_wspd_wal_stats() -> TableIterator<
         name!(segment_flushes, i64),
     ),
 > {
-    let stats = counters();
+    let stats = shared();
     TableIterator::once((
         stats.writes.load(Relaxed),
         stats.logical_bytes.load(Relaxed),
@@ -159,11 +172,10 @@ fn pg_wspd_recovery_stats() -> TableIterator<
         name!(missing_continuation, Option<String>),
     ),
 > {
-    let stats = counters();
+    let stats = shared();
     let lsn = |value: &AtomicU64| {
         let pos = value.load(Relaxed);
-        (pos != u64::from(pg_sys::InvalidXLogRecPtr))
-            .then(|| format!("{:X}/{:08X}", pos >> 32, pos as u32))
+        (pos != u64::from(pg_sys::InvalidXLogRecPtr)).then(|| format_lsn(pos))
     };
     TableIterator::once((
         stats.recovery_pages.load(Relaxed),

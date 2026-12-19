@@ -5,8 +5,9 @@ The current fork supports **native pass-through only**. Use the
 [Rust provider](#rust-pass-through-provider) to observe writes, flushes and recovery
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
-and [shared-memory service](architecture/ipc.md) run independently;
-PostgreSQL does not write to them yet.
+and [shared-memory service](architecture/ipc.md) run independently.
+The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-probe)
+checks attachment and reads service status without sending WAL.
 
 | Question | Document |
 | --- | --- |
@@ -59,13 +60,15 @@ segment into the store, compares the raw files byte for byte and runs
 `just provider-test` (the fork's C provider) and `just test` (Rust provider).
 The latter installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete
-cross-segment record in a disposable cluster.
+cross-segment record in a disposable cluster. It also runs the
+[IPC lifecycle test](../crates/io/tests/service/postgres.rs) with a
+separate service and a private, Unix-socket-only PostgreSQL cluster.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
 Do not preload the C test provider alongside it. Registration is
 cluster-wide; installing the SQL extension exposes diagnostics only.
-Version 2 requires rebuilding both the server and the provider. Use a fresh
+Version 3 requires rebuilding both the server and the provider. Use a fresh
 test cluster or recreate the SQL extension to install the new diagnostic.
 
 ```sql

@@ -1,6 +1,6 @@
 # Bootstrap and recovery
 
-**Current implementation:** the [version 2 provider](postgresql-wal-api.md#native-pass-through-api)
+**Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
 delegates startup page reads to PostgreSQL and reports its recovery
 positions. Local WAL remains authoritative. The external recovery protocol
 below is not yet enabled: it requires independent evidence of the durable

@@ -33,6 +33,51 @@ iceoryx2's domain-specific node cleanup; its small global management
 segment can outlive the ports. Do not remove IPC resources while clients
 or a service are running.
 
+## PostgreSQL lifecycle probe
+
+This is an opt-in, read-only connectivity check, **not external WAL**.
+Native `pg_wal` remains authoritative. The [Rust provider](../README.md#rust-pass-through-provider)
+sends only `Attach` and `Status`; no IPC runs under `WALWriteLock`.
+Use a disposable primary and a dedicated service. Instead of the example
+system ID `57`, use the cluster's `Database system identifier` from
+`pg_controldata`. Match the checkpoint timeline, segment size and WAL
+block size too. The store can be empty; the probe does not validate its
+contents against the cluster.
+
+Start the service first. With the provider installed, set all three
+probe settings in `postgresql.conf` or omit all three to disable it:
+
+```ini
+shared_preload_libraries = 'pg_wspd'
+pg_wspd.ipc_directory = '/absolute/private/path/to/ipc'
+pg_wspd.store_id = '41'
+pg_wspd.generation = '1'
+```
+
+Restart PostgreSQL, install `CREATE EXTENSION pg_wspd` if needed, then
+run `SELECT * FROM pg_wspd_ipc_status();`. The result contains the
+service port ID as decimal text and the store's start, written end
+and durable end in LSN notation. These are **not** PostgreSQL's WAL
+positions. The function errors if the probe is disabled.
+
+Postmaster shared-memory initialization checks capacity (`MaxBackends`
+plus all auxiliary slots), attaches, pins the server port ID and drops
+the temporary client before forking. A crash reset rechecks the same
+pin. [Each process](wal-storage.md#process-initialization) attaches
+independently and releases its client on normal exit. Children poll
+with PostgreSQL latch waits, interrupt checks and postmaster-death
+detection. The postmaster sleeps between polls. Each exchange has a
+two-second deadline, excluding discovery and resource setup.
+
+Missing or mismatched services prevent startup. An attachment or status
+I/O failure terminates the affected process and fences other probes and
+new connections in that shared-memory instance. Existing sessions still
+use native WAL. Restart the postmaster to accept a replacement service,
+even with the same generation. This pin is not persistent ownership.
+
+`just test` exercises startup rejection, multiple sessions, shared-memory
+recreation after a backend crash, service replacement and a stalled reply.
+
 ## Client example
 
 Use the same IPC directory and identity in each process. For the empty
@@ -66,7 +111,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   request/response, fixed-layout integer headers and raw byte slices.
   This is a same-host interface for matching builds. No process-local
   pointers or Rust-owned containers cross the shared-memory boundary.
-- One server accepts up to eight clients, each with one outstanding
+- One server accepts up to 192 clients, each with one outstanding
   request. Requests and replies are bounded, with no lossy overwrite.
   Split data into nonempty chunks of at most 64 KiB. A write must stay
   within one segment. Reads may cross segment boundaries.
@@ -91,8 +136,8 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   fence the store, including status and new attachments, until reopen.
 - The nonzero generation is a caller-provided check, not a persistent
   ownership protocol. Even with the same generation a replacement server
-  has a different port ID. [Postmaster ownership](recovery.md#binding-and-ownership),
-  process initialization and PostgreSQL-aware waits are future work.
+  has a different port ID. [Persistent postmaster ownership](recovery.md#binding-and-ownership)
+  and critical-section WAL transport are future work.
 
 Run `just ipc-test` for the [service lifecycle tests](../../crates/io/tests/service.rs),
 [deadline test](../../crates/protocol/tests/deadline.rs) and request validation.

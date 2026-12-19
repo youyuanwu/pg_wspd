@@ -18,6 +18,7 @@ pub struct Client {
     identity: Identity,
     server: u128,
     timeout: Duration,
+    wait: fn(Duration) -> io::Result<()>,
     sequence: u64,
     fenced: bool,
 }
@@ -44,6 +45,21 @@ impl Client {
         identity: Identity,
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::connect_with_wait(root, identity, timeout, None, |remaining| {
+            thread::sleep(remaining.min(Duration::from_micros(100)));
+            Ok(())
+        })
+    }
+
+    /// Pin an optional server incarnation before sending even the attach.
+    /// The wait function must return periodically to poll for a response.
+    pub fn connect_with_wait(
+        root: impl AsRef<Path>,
+        identity: Identity,
+        timeout: Duration,
+        expected_server: Option<u128>,
+        wait: fn(Duration) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -52,6 +68,12 @@ impl Client {
         }
         let service = factory(root.as_ref(), false)?;
         let server = owner(&service)?;
+        if expected_server.is_some_and(|expected| expected != server) {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "WAL storage owner changed",
+            ));
+        }
         let port = service
             .client_builder()
             .initial_max_slice_len(MAX_PAYLOAD)
@@ -71,11 +93,16 @@ impl Client {
             identity,
             server,
             timeout,
+            wait,
             sequence: 0,
             fenced: false,
         };
         client.exchange(ATTACH, 0, &[], &mut [])?;
         Ok(client)
+    }
+
+    pub fn server_id(&self) -> u128 {
+        self.server
     }
 
     pub fn status(&mut self) -> io::Result<Progress> {
@@ -220,7 +247,7 @@ impl Client {
                     "WAL service disconnected",
                 ));
             }
-            thread::sleep(wait.min(Duration::from_micros(100)));
+            (self.wait)(wait)?;
         }
     }
 }
