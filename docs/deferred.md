@@ -124,9 +124,9 @@ staging snapshot or restoring local segments is not an intermediate step.
   redo. Verify bounded failure, no fallback or blind retry, and successful
   recovery from the published images. No rejected generation may write.
 - [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
-  the service. Restart cleanly, then crash during startup's first new WAL
-  write. Verify the next start does not skip required replay. Assert no
-  native segments were created at any point, including preallocation.
+  the service and restart cleanly without creating native segments.
+  If a clean-shutdown marker conflicts with later WAL, verify startup
+  refuses to grant write access or discard those bytes.
 - [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
@@ -139,6 +139,16 @@ staging snapshot or restoring local segments is not an intermediate step.
   [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
   [pg_upgrade](../postgres/src/bin/pg_upgrade/pg_upgrade.c) before mutation.
   Verify refusal leaves local and service state intact.
+
+## End-of-recovery crash window
+
+- [ ] Investigate whether [PG19 startup](../postgres/src/backend/access/transam/xlog.c)
+  can make new WAL durable after the end-of-recovery checkpoint sets
+  `DB_SHUTDOWNED` but before `DB_IN_PRODUCTION` reaches disk. Compare
+  native and external restart behavior under `wal_level=minimal` and
+  revisit before enabling `replica`. If reachable, inject a crash in that
+  interval and verify automatic recovery preserves every required record
+  before considering a change to PostgreSQL's control-file ordering.
 
 ## Segment lifecycle and readers
 

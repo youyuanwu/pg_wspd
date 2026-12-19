@@ -265,12 +265,14 @@ next startup  new generation, latest published images; no native segment lookup
    changes permission, not files. On a partial page retain exactly the
    verified prefix before `I`; at a missing continuation start a new page
    and let PG19 emit and flush `OVERWRITE_CONTRECORD` first.
-5. **Open for writes.** Ensure `pg_control` durably indicates a non-clean
-   startup before any new WAL can become durable, including startup's own
-   records. This closes the crash window before `DB_IN_PRODUCTION`.
-   Preserve PG19's startup-only insertion phase and recovery completion
-   ordering. All subsequent WAL, including recovery actions, checkpoints
+5. **Open for writes.** Preserve PG19's startup-only insertion phase and
+   control-file update ordering. All subsequent WAL, including recovery actions, checkpoints
    and shutdown, uses the [external write path](wal-storage.md#write-and-commit-path).
+
+If `pg_control` says `DB_SHUTDOWNED` but the snapshot contains later WAL,
+stop before `resume` without modifying the snapshot. Automatic recovery
+from this [possible startup crash window](../deferred.md#end-of-recovery-crash-window)
+is deferred; do not add a control-file transition to the initial patch.
 
 If `resume` or its reply is interrupted, abort startup. A new owner must
 pin the published images and replay again. Until the first post-recovery
