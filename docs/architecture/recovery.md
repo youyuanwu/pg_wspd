@@ -19,7 +19,7 @@ Run native `initdb`, configure the preloaded provider and the
 [external profile](../design.md#external-mode-admission), and provision an
 empty target. Start the service before PostgreSQL today. In proposed
 [managed mode](ipc.md#managed-service-lifecycle), start only PostgreSQL;
-the postmaster launches the service before bootstrap.
+the preloaded extension launches the service in the postmaster before bootstrap.
 Use this same sequence in the [test fixture](../../crates/io/tests/service/postgres.rs).
 There is no offline import command or test-only conversion path.
 

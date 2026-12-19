@@ -8,25 +8,28 @@ It does not start PostgreSQL, intercept server WAL or require pgrx.
 
 **Proposed, not implemented.** `pg_wspd.service_mode` selects who launches
 `pg_wspd_io`, not where PostgreSQL writes WAL. `external` preserves today's
-operator-launched service. In `managed` mode the postmaster starts and
-supervises one direct child for the lifetime of the instance. This contract
+operator-launched service. In `managed` mode the extension runs in the
+postmaster and launches one direct child for the lifetime of the instance.
+It watches that child through the [postmaster hooks](postgresql-wal-api.md#postmaster-child-hooks),
+without a watchdog worker, polling loop or dedicated backend type. This contract
 applies even during [snapshot staging](#bootstrap-staging-service), when
 native WAL is still authoritative. Neither mode enables live external WAL.
 
 ### Startup and supervision
 
-1. The preloaded extension requests a managed service during
-   [postmaster initialization](wal-storage.md#process-initialization).
-   It supplies the storage directory, capacity, store ID and IPC directory.
-   The fork launches the installed executable directly, without a shell
-   or detached launcher. The service must not inherit PostgreSQL listener
-   sockets or descriptors that keep the postmaster's liveness pipe open.
-2. Track the child in postmaster-local state, not resettable shared memory.
-   Register it before processing child exits. Require a bounded readiness
-   handshake tying the child's identity to the IPC server port, then check
-   the store identity. Never adopt an existing endpoint. Finish bootstrap
-   or ownership checks before launching WAL users. On failure, abort startup
-   and stop and reap any child that was launched.
+1. During shared preload, the extension registers child-exit and shutdown
+   hooks. During [postmaster initialization](wal-storage.md#process-initialization)
+   it launches the installed executable directly with the storage directory,
+   capacity, store ID and IPC directory. No shell or detached launcher.
+   The service must not inherit listener sockets or descriptors that keep
+   the postmaster's liveness pipe open.
+2. Record the PID and `starting` state before allowing exit dispatch.
+   Keep them in postmaster-local state, not resettable shared memory.
+   Require a bounded readiness handshake tying the child to the IPC server
+   port, then check the store identity and mark it `running`. Never adopt
+   an existing endpoint. Finish bootstrap or ownership checks before
+   launching WAL users. A failed start must stop and reap the child even
+   if the postmaster has not entered its main event loop.
 3. On an unrelated backend crash, keep the healthy service running while
    PostgreSQL recreates shared memory. Revalidate the same child and port;
    never launch a second service. This does not bypass the
@@ -34,24 +37,25 @@ native WAL is still authoritative. Neither mode enables live external WAL.
 
 ### Exit and shutdown
 
-**Any exit before the postmaster explicitly requests service shutdown is
+**Any exit before the shutdown hook explicitly requests service shutdown is
 fatal**, including exit codes 0 and 1, signals and crashes. This includes
 exits during startup, an idle cluster, backend crash recovery or a requested
 PostgreSQL shutdown while WAL users still need the service.
 
-The [postmaster reaper](../../postgres/src/backend/postmaster/postmaster.c)
-must recognize the child directly, not rely on an IPC request to discover
-its death. Log the exit status and enter a terminal shutdown state: stop
+The extension's exit hook matches only its recorded PID, clears it on
+delivery and returns a terminal action for unexpected death. The postmaster
+does not need to know about WAL service configuration or wait for another
+IPC request. It logs the exit status and enters terminal shutdown: stop
 accepting connections, fence service I/O, terminate and reap PostgreSQL
 children without a shutdown checkpoint, then exit nonzero. Do not restart
 the service, reinitialize PostgreSQL even with `restart_after_crash=on`,
 or fall back to another WAL source. Recovery requires a new postmaster.
 
 For smart or fast shutdown, keep the service available through the final
-checkpoint, flush and exit of all WAL users. Only then mark the stop as
-requested, signal the service and reap it before reporting success. Bound
-the wait and escalate on timeout; a forced stop or failed service shutdown
-is not a clean shutdown. Immediate shutdown skips the checkpoint. If the
+checkpoint, flush and exit of all WAL users. Only then does the shutdown
+hook request a stop. The exit hook may accept a clean exit only for that
+child with `stop_requested` set. A forced stop, signal death or nonzero exit is
+not a clean shutdown. Immediate shutdown skips the checkpoint. If the
 postmaster itself dies, the service must detect parent death independently,
 stop accepting requests and exit rather than become an orphaned writer.
 

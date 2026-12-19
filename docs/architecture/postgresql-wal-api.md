@@ -33,13 +33,9 @@ functions. Preserve WAL formats, locking and group commit. Avoid changing
 existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
 out of PostgreSQL core.
 
-For [managed service supervision](ipc.md#managed-service-lifecycle), gate
-the launch, child-exit dispatch and shutdown ordering in
-[postmaster.c](../../postgres/src/backend/postmaster/postmaster.c) under
-the same macro. The extension supplies service configuration; core owns
-the child and is the sole reaper. Ordinary background workers start too
-late for bootstrap. Untracked-child handling and normal backend crash
-recovery do not guarantee a terminal postmaster exit on service loss.
+Gate the proposed [postmaster child hooks](#postmaster-child-hooks) under
+the same macro. Keep executable selection, launch and service-specific
+policy in the extension, not in PostgreSQL core.
 
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
 must read external pages and preserve the reason replay stopped, with
@@ -50,6 +46,36 @@ plus deleted in existing PostgreSQL source files** for the first milestone,
 excluding new files and generated configuration. This is a review target,
 not a measured estimate or a reason to omit safety checks. Keep independent
 fork changes in separate commits to simplify rebasing onto PG19 updates.
+
+## Postmaster child hooks
+
+For [managed mode](ipc.md#managed-service-lifecycle), add two generic
+preload-only hooks separate from the WAL I/O callback table. This requires
+a small fork change; PG19 has no extension subscription to child exits.
+
+- **Child exit:** reuse the existing `SIGCHLD` latch and `waitpid()` loop in
+  [process_pm_child_exit](../../postgres/src/backend/postmaster/postmaster.c).
+  After handling PostgreSQL's own children, but before the untracked-child
+  fallback, dispatch `(pid, exitstatus, stop_requested)` to subscribers in
+  normal postmaster context, never in the signal handler. `unclaimed` passes the event to
+  the next subscriber or the original fallback. `handled` consumes an
+  expected exit. `terminate` consumes the event and requires nonzero
+  postmaster shutdown, not ordinary crash restart. Stop at the first claim.
+- **Shutdown:** on final postmaster shutdown, after WAL users exit, ask
+  each subscriber which child, if any, to stop. Do not invoke this hook
+  for a shared-memory reset. Core checks for an already exited child before
+  initiating the stop and delivers any pending exit as unexpected. Set
+  `stop_requested` only for the specific child targeted by the shutdown
+  hook, never merely because PostgreSQL is shutting down. Wait for
+  exit dispatch before completing shutdown; bound the wait and escalate
+  on timeout. Include cleanup for failures before the main loop starts.
+
+Core remains the sole reaper. The extension must not replace `SIGCHLD`,
+call `waitpid()` or wait synchronously inside a hook. During startup,
+check for early child exit before admitting WAL users; do not rely solely
+on the later server loop. Preserve a terminal action across concurrent
+shutdown or crash recovery, even with `restart_after_crash=on`. With no
+subscriber or no matching PID, preserve PostgreSQL's existing behavior.
 
 ## Native pass-through API
 

@@ -18,10 +18,10 @@ default provider continues to use ordinary local WAL without a service.
 
 Follow [pg_spd](https://github.com/youyuanwu/pg_spd)'s split: a versioned
 fork API, a Rust/pgrx adapter and a separate Rust service. In proposed
-[managed mode](architecture/ipc.md#managed-service-lifecycle), the postmaster
-supervises the service directly. **Unexpected service exit stops the entire
-PostgreSQL instance, without automatic restart.** WAL has one active ordered
-stream per cluster, not per relation, database or session. Relation storage stays unchanged.
+[managed mode](architecture/ipc.md#managed-service-lifecycle), the extension
+launches the service and watches it through a postmaster child-exit hook.
+**Unexpected service exit stops PostgreSQL without automatic restart.**
+WAL has one ordered stream per cluster. Relation storage stays unchanged.
 
 ## Initial scope
 
