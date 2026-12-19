@@ -6,6 +6,21 @@ All items are open. Source links identify PG19 integration points, not
 an exhaustive call-site audit.
 Recheck them when updating the PostgreSQL pin.
 
+## Managed service supervision
+
+- [ ] Verify [managed startup](architecture/ipc.md#managed-service-lifecycle)
+  launches one direct child before bootstrap. Reject launch failure,
+  readiness timeout and an unrelated endpoint without leaking a process.
+  Verify a backend crash reset preserves the same healthy child.
+- [ ] Force service exits with status 0, status 1 and `SIGKILL`, including
+  while idle, during recovery and before the shutdown checkpoint completes.
+  With `restart_after_crash=on`, verify all sessions terminate, the
+  postmaster exits nonzero and neither process restarts automatically.
+- [ ] Verify orderly shutdown keeps the service through the last flush,
+  then reaps it. Test immediate shutdown, a stuck service and abrupt
+  postmaster death. Check for orphan processes and retained store locks.
+  Confirm externally launched services are not signalled by PostgreSQL.
+
 ## Required before enabling the first external primary
 
 Feature support can wait; preventing silent access to stale or absent WAL

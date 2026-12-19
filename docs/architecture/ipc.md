@@ -4,6 +4,57 @@ The [service](../../crates/io/src/main.rs) owns one [POSIX store](wal-storage.md
 and serializes requests from multiple [Rust clients](../../crates/protocol/src/client.rs).
 It does not start PostgreSQL, intercept server WAL or require pgrx.
 
+## Managed service lifecycle
+
+**Proposed, not implemented.** `pg_wspd.service_mode` selects who launches
+`pg_wspd_io`, not where PostgreSQL writes WAL. `external` preserves today's
+operator-launched service. In `managed` mode the postmaster starts and
+supervises one direct child for the lifetime of the instance. This contract
+applies even during [snapshot staging](#bootstrap-staging-service), when
+native WAL is still authoritative. Neither mode enables live external WAL.
+
+### Startup and supervision
+
+1. The preloaded extension requests a managed service during
+   [postmaster initialization](wal-storage.md#process-initialization).
+   It supplies the storage directory, capacity, store ID and IPC directory.
+   The fork launches the installed executable directly, without a shell
+   or detached launcher. The service must not inherit PostgreSQL listener
+   sockets or descriptors that keep the postmaster's liveness pipe open.
+2. Track the child in postmaster-local state, not resettable shared memory.
+   Register it before processing child exits. Require a bounded readiness
+   handshake tying the child's identity to the IPC server port, then check
+   the store identity. Never adopt an existing endpoint. Finish bootstrap
+   or ownership checks before launching WAL users. On failure, abort startup
+   and stop and reap any child that was launched.
+3. On an unrelated backend crash, keep the healthy service running while
+   PostgreSQL recreates shared memory. Revalidate the same child and port;
+   never launch a second service. This does not bypass the
+   [generation and ownership checks](recovery.md#binding-and-ownership).
+
+### Exit and shutdown
+
+**Any exit before the postmaster explicitly requests service shutdown is
+fatal**, including exit codes 0 and 1, signals and crashes. This includes
+exits during startup, an idle cluster, backend crash recovery or a requested
+PostgreSQL shutdown while WAL users still need the service.
+
+The [postmaster reaper](../../postgres/src/backend/postmaster/postmaster.c)
+must recognize the child directly, not rely on an IPC request to discover
+its death. Log the exit status and enter a terminal shutdown state: stop
+accepting connections, fence service I/O, terminate and reap PostgreSQL
+children without a shutdown checkpoint, then exit nonzero. Do not restart
+the service, reinitialize PostgreSQL even with `restart_after_crash=on`,
+or fall back to another WAL source. Recovery requires a new postmaster.
+
+For smart or fast shutdown, keep the service available through the final
+checkpoint, flush and exit of all WAL users. Only then mark the stop as
+requested, signal the service and reap it before reporting success. Bound
+the wait and escalate on timeout; a forced stop or failed service shutdown
+is not a clean shutdown. Immediate shutdown skips the checkpoint. If the
+postmaster itself dies, the service must detect parent death independently,
+stop accepting requests and exit rather than become an orphaned writer.
+
 ## Run a disposable store
 
 From the repository root on Linux, use the pinned Rust toolchain and

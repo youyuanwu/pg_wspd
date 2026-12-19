@@ -138,7 +138,10 @@ ignore uncommitted suffixes and reject missing or corrupt durable ranges.
 Version 3 uses PG19's shared-memory initialization and a per-process
 hook for the [optional IPC probe](ipc.md#postgresql-lifecycle-probe) or
 [first-start staging](recovery.md#run-the-staging-prototype). The latter
-imports and verifies a fixed snapshot, not live WAL. In future external mode, on initial
+imports and verifies a fixed snapshot, not live WAL. Today both require
+an independently launched service. With [managed supervision](ipc.md#managed-service-lifecycle),
+the postmaster must establish readiness before either path connects.
+In future external mode, on initial
 startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
 the bounded `start` handshake before launching WAL users. On an authorized

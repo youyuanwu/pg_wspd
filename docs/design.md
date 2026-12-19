@@ -16,12 +16,12 @@ the only authoritative copy of WAL in external mode.** It does not mirror
 `pg_wal` or write files there on PostgreSQL's behalf. A cluster using the
 default provider continues to use ordinary local WAL without a service.
 
-Follow [pg_spd](https://github.com/youyuanwu/pg_spd)'s division of work:
-a small, versioned callback interface in the fork, a Rust/pgrx adapter in
-PostgreSQL, and a separate Rust storage service. Unlike relation pages, WAL
-has one active ordered stream for the entire cluster, with history on
-earlier timelines. There is no per-tablespace, per-database, or per-session
-routing. Relation storage stays unchanged.
+Follow [pg_spd](https://github.com/youyuanwu/pg_spd)'s split: a versioned
+fork API, a Rust/pgrx adapter and a separate Rust service. In proposed
+[managed mode](architecture/ipc.md#managed-service-lifecycle), the postmaster
+supervises the service directly. **Unexpected service exit stops the entire
+PostgreSQL instance, without automatic restart.** WAL has one active ordered
+stream per cluster, not per relation, database or session. Relation storage stays unchanged.
 
 ## Initial scope
 
@@ -30,8 +30,8 @@ a WAL storage manager, not a hook on the primary's write system call.
 The first external primary is fresh, disposable and single-timeline. It
 retains all WAL and supports writes, checkpoints, restart and crash recovery.
 Tests use the same [first-start bootstrap](architecture/recovery.md#first-start-bootstrap):
-run native `initdb`, start the service with an empty target, then start
-PostgreSQL with `pg_wspd.bootstrap=on`. Disable replication, archiving,
+run native `initdb`, provision an empty target and start PostgreSQL with
+`pg_wspd.bootstrap=on`. Disable replication, archiving,
 online backup and optional online WAL readers.
 
 ### External mode admission

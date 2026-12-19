@@ -33,6 +33,14 @@ functions. Preserve WAL formats, locking and group commit. Avoid changing
 existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
 out of PostgreSQL core.
 
+For [managed service supervision](ipc.md#managed-service-lifecycle), gate
+the launch, child-exit dispatch and shutdown ordering in
+[postmaster.c](../../postgres/src/backend/postmaster/postmaster.c) under
+the same macro. The extension supplies service configuration; core owns
+the child and is the sole reaper. Ordinary background workers start too
+late for bootstrap. Untracked-child handling and normal backend crash
+recovery do not guarantee a terminal postmaster exit on service loss.
+
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
 must read external pages and preserve the reason replay stopped, with
 [xlogreader.c](../../postgres/src/backend/access/transam/xlogreader.c)
