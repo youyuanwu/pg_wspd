@@ -34,6 +34,7 @@ test: install
 
 provider-test:
     make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/modules/test_wal_storage" check
+    make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/recovery" check PROVE_TESTS=t/062_wal_storage.pl
 
 storage-test:
     cargo test --locked -p pg_wspd_storage

@@ -37,11 +37,13 @@ dispatch. Test each behind the gate. Enable first-start cutover only once
 the combined path passes below. A dual-write mode, importing an existing
 staging snapshot or restoring local segments is not an intermediate step.
 
-- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future):
-  existing native and staging tests still pass. Reject a staged target,
-  standalone service, wrong provider version and any attempt to disable
-  external mode on a bound cluster. Test feature-disabled binaries, a
-  missing preload and a damaged guard independently of the service.
+- [x] Test the [admission guard](architecture/recovery.md#external-admission-guard)
+  independently of the service: feature-disabled binaries, missing preload,
+  native-only provider, damaged or unpaired metadata and offline mutators.
+- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future)
+  with the external provider: keep native and staging tests passing. Reject
+  a staged target, standalone service, wrong provider version and any
+  attempt to disable external mode on a bound cluster.
 - [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
   with native `initdb` and the same startup path as the external primary.
   Verify the imported bytes through the shutdown end, not segment EOF,

@@ -156,7 +156,7 @@ PostgreSQL reads the current checkpoint and replays WAL from native files.
 
 ### External activation design (future)
 
-Use a core-owned postmaster-only selector (proposed `wal_storage_provider=pg_wspd`)
+Use the [core-owned selector](#external-admission-guard) `wal_storage_provider=pg_wspd`
 and a dedicated [external service](ipc.md#external-service-protocol-proposed).
 For an unbound cluster require **both** this selector and `pg_wspd.bootstrap=on`.
 Core must reject a missing provider even on first start; an extension-only
@@ -322,27 +322,47 @@ sides use CRC-protected records and sync the file, rename and directory.
    other mismatch blocks startup. A service restart requires a new
    postmaster; existing clients cannot switch server ports.
 
+### External admission guard
+
+The fork checks for `global/pg_wal.guard` and `global/pg_wal.binding`
+independently of provider support. Neither is a staging receipt. The
+[server](../../postgres/src/backend/access/transam/waladmission.c)
+checks after locking the data directory and reading `pg_control`, including
+on shared-memory reset. Bootstrap mode checks before initializing storage.
+The default `wal_storage_provider=native` refuses **either** file, even
+if empty or damaged. The fork's `pg_resetwal`, `pg_rewind` and `pg_upgrade`
+also refuse either file before mutation, including in rewind sources and
+both upgrade directories. Stock binaries do not have these checks.
+
+`wal_storage_provider=pg_wspd` requires a provider-enabled build and
+postmaster startup. The fork checks for paired metadata, validates the
+guard if present and enforces the [startup profile](../design.md#external-mode-admission).
+After preload, it rejects both missing registration and native-only API v3
+before staging can claim a target. **No production path creates these
+files or admits external startup yet.** Detailed binding validation,
+service reconciliation, reload enforcement and cutover remain future work.
+
+The 72-byte guard uses native byte order like `pg_control`: eight bytes
+`PGWALG01`, five 64-bit words (system ID, two conversion ID words, two
+store ID words), then six 32-bit words (provider ID 1 for `pg_wspd`, phase
+1 through 4 in [conversion order](#import-and-activation), WAL segment
+size, WAL block size, timeline and CRC32C of the preceding 68 bytes).
+Only the pending phase may omit the store ID. Test fixtures exercise
+this format; never construct metadata by hand to authorize a conversion.
+
 ### Additional requirements before external activation
 
-Use a versioned, CRC-protected external guard under `global/`, separate
-from the staging receipts. Record provider ID, cluster ID, conversion ID,
-phase and the bound store ID once assigned. Keep the detailed generation
-and transition record separately. Check for **either** record before native
-WAL access or mutation; a missing counterpart, bad checksum, unknown version
-or missing required provider is not an unbound cluster. Do not require a
-change to the native `pg_control` layout. The guard remains after activation.
+Keep the detailed generation and transition record in `global/pg_wal.binding`.
+Verify it against the guard and the service before admitting a cluster.
+Do not change the native `pg_control` layout. The guard remains after activation.
 Deleting both records or rolling back a store outside this protocol is
 unsupported; the guard is not protection against administrative tampering.
 
-The fork must check pending and active external bindings even without the extension.
 Only the matching provider may reconcile a pending bootstrap. Reject missing or
 mismatched provider, store, system identifier or WAL geometry. An active
 cluster must not contain `standby.signal`, `recovery.signal`, `backup_label`
 or local WAL segment files, including `.partial` files. Fail before
 recovery; never import unexpected files or delete them automatically.
-The fork's `pg_resetwal`, `pg_rewind` and `pg_upgrade` must refuse to
-mutate a pending or active cluster even when the server is stopped.
-Unmodified tools cannot enforce this rule.
 
 For the same-host prototype, register the physical data directory
 (filesystem and directory identity) with the store at import. A copied

@@ -21,11 +21,11 @@ installed headers and extension build.
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
 | Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
-Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
-macro in the fork's server and mutating tools. Reject an external request
-on an unsupported build or a bound cluster in native mode. A pending
-conversion blocks all startup except verified reconciliation by the
-matching provider. The guard must not depend on the provider library.
+Both builds include the [admission guard](recovery.md#external-admission-guard)
+and the postmaster-only `wal_storage_provider` selector. The default `native`
+also covers pass-through and staging. `pg_wspd` requests external storage;
+neither a missing provider nor API v3 can satisfy it. Today all external
+requests and pending or active external clusters are refused.
 
 Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
 and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
@@ -212,7 +212,12 @@ cd ../pg-wspd-build
   --enable-tap-tests --without-icu --without-readline
 make -j2
 make -j2 -C src/test/modules/test_wal_storage check
+make -j2 -C src/test/recovery check PROVE_TESTS=t/062_wal_storage.pl
 ```
+
+Run the [admission test](../../postgres/src/test/recovery/t/062_wal_storage.pl)
+in the disabled build as well. It exercises startup, single-user and
+bootstrap refusal, and both local and remote offline-tool inputs.
 
 The [test module](../../postgres/src/test/modules/test_wal_storage)
 uses backend-local counters in a disposable cluster. It exercises

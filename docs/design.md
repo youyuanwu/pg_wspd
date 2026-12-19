@@ -62,8 +62,8 @@ Gate the provider API and dispatch behind `USE_WAL_STORAGE_MANAGER`,
 disabled by default. The build options are
 `--enable-wal-storage-manager` (Autoconf) and `-Dwal_storage_manager=true`
 (Meson). Compiling support does not activate it: native WAL remains the
-default. Before introducing external clusters, **always compile the binding
-check** so an unsupported server refuses them instead of opening local WAL.
+default. The fork [always checks for external metadata](architecture/recovery.md#external-admission-guard)
+so an unsupported server refuses it instead of opening local WAL.
 See [build modes and patch scope](architecture/postgresql-wal-api.md#build-modes-and-patch-scope).
 
 ## Architecture

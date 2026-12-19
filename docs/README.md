@@ -16,6 +16,10 @@ at bootstrap and on restart, independently of native recovery.
 The service assigns the staging store ID and fences stale postmaster
 generations. No manual store ID or generation is needed for staging.
 
+Leave `wal_storage_provider=native` (the default), including for staging.
+The fork recognizes `pg_wspd` as a selector but [refuses external startup](architecture/recovery.md#external-admission-guard)
+until an external provider is available. Selecting it does not convert a cluster.
+
 **Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
 uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
 for live WAL and crash recovery, not the prototype's append-only API.
@@ -74,7 +78,8 @@ segment into the store, compares the raw files byte for byte and runs
 `pg_waldump` directly against the store. No server is needed for this test.
 
 `just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
-`just provider-test` (the fork's C provider) and `just test` (Rust provider).
+`just provider-test` (the fork's C provider, admission and offline guards)
+and `just test` (Rust provider).
 The latter installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete
 cross-segment record in a disposable cluster. It also runs the

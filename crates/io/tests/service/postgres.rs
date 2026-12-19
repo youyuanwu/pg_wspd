@@ -302,6 +302,12 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let pg = Postgres(path);
     let bootstrap = "pg_wspd.bootstrap=on";
     let marker = data.join("pg_wspd.binding");
+    let external = "wal_storage_provider=pg_wspd -c pg_wspd.bootstrap=on";
+    let incompatible = Some("native WAL storage provider cannot supply external WAL");
+    pg.start_with(external, incompatible);
+    assert!(!data.join("pg_wspd.binding.pending").exists());
+    assert!(!path.join("target/owner").exists());
+    assert_eq!(fs::read(&native).unwrap(), original);
     pg.start_with("pg_wspd.bootstrap=off", Some("pg_wspd.store_id"));
     assert!(!marker.exists() && !path.join("target/owner").exists());
     pg.start_with(bootstrap, None);
@@ -358,6 +364,8 @@ fn stages_initdb_once_and_keeps_native_wal() {
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     drop(service);
     let service = staging_service(path);
+    pg.start_with(external, incompatible);
+    assert_eq!(Binding::load(&marker).unwrap(), Some(first));
     let offset = fs::metadata(&log).unwrap().len() as usize;
     pg.start_with("pg_wspd.bootstrap=off", None);
     assert!(fs::read_to_string(&log).unwrap()[offset..].contains(&decoded));
