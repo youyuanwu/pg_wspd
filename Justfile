@@ -37,9 +37,13 @@ storage-test:
 storage-pg-test:
     PATH="$PGRX_HOME/pg19/bin:$PATH" cargo test --locked -p pg_wspd_storage --test pg_waldump -- --ignored
 
+ipc-test:
+    cargo test --locked -p pg_wspd_protocol -p pg_wspd_io
+
 check:
     cargo fmt --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
     just storage-test
     just storage-pg-test
+    just ipc-test
     just test

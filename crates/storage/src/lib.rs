@@ -164,7 +164,8 @@ impl WalStore {
         }
     }
 
-    fn check_live(&self) -> io::Result<()> {
+    /// Admission and status checks must fail after an uncertain I/O result.
+    pub fn check_live(&self) -> io::Result<()> {
         if self.fenced {
             return Err(io::Error::other("WAL store fenced; reopen to recover"));
         }

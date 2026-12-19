@@ -1,0 +1,15 @@
+[package]
+name = "pg_wspd_protocol"
+description = "Bounded shared-memory WAL requests and synchronous client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+iceoryx2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

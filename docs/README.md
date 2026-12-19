@@ -5,12 +5,14 @@ The current fork supports **native pass-through only**. Use the
 [Rust provider](#rust-pass-through-provider) to observe writes and flushes
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
-runs independently; PostgreSQL does not write to it yet.
+and [shared-memory service](architecture/ipc.md) run independently;
+PostgreSQL does not write to them yet.
 
 | Question | Document |
 | --- | --- |
 | Where does the PostgreSQL fork dispatch WAL I/O? | [PostgreSQL WAL provider API](architecture/postgresql-wal-api.md) |
 | When are writes visible and commits durable? | [WAL storage and durability](architecture/wal-storage.md) |
+| How do multiple clients write, flush and read WAL? | [Standalone IPC service and client](architecture/ipc.md) |
 | How does a cluster start and recover without local segments? | [Bootstrap and recovery](architecture/recovery.md) |
 | Which PostgreSQL consumers need to use the provider? | [WAL access paths](architecture/wal-access-paths.md) |
 | What must be checked before enabling each feature? | [Deferred work and acceptance checklist](deferred.md) |
@@ -27,6 +29,8 @@ and simulate a torn partial-page append.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
 for the difference between accepting writes and publishing a durable prefix.
+Run `just ipc-test` to exercise the service in separate processes without
+building PostgreSQL.
 
 ## Rust pass-through provider
 
@@ -51,7 +55,7 @@ After `just init`, `just storage-pg-test` imports a real PG19 checkpoint
 segment into the store, compares the raw files byte for byte and runs
 `pg_waldump` directly against the store. No server is needed for this test.
 
-`just check` runs formatting, Clippy, both storage tests and `just test`.
+`just check` runs formatting, Clippy, both storage suites, `just ipc-test` and `just test`.
 The latter installs the extension and uses PostgreSQL's TAP harness to start an isolated
 cluster, test late-load rejection, observe callbacks across sessions and
 verify committed data after an immediate stop and crash recovery.

@@ -1,0 +1,101 @@
+# Standalone WAL service and client
+
+The [service](../../crates/io/src/main.rs) owns one [POSIX store](wal-storage.md#standalone-posix-store)
+and serializes requests from multiple [Rust clients](../../crates/protocol/src/client.rs).
+It does not start PostgreSQL, intercept server WAL or require pgrx.
+
+## Run a disposable store
+
+From the repository root on Linux, use the pinned Rust toolchain and
+`just`. The values below are decimal byte positions and example IDs, not
+a PostgreSQL cluster binding.
+
+```bash
+cargo build --locked -p pg_wspd_io
+work=$(mktemp -d)
+mkdir -m 700 "$work/ipc"
+store=("$work/store" --store-id 41 --system-id 57 \
+       --start-lsn 16777216 --capacity-bytes 67108864)
+target/debug/pg_wspd_io init "${store[@]}"
+target/debug/pg_wspd_io serve "${store[@]}" --ipc-dir "$work/ipc" --generation 1
+```
+
+`init` requires a new store. `serve` opens and verifies an existing one;
+use the same configuration on restart. Defaults are timeline 1, 16 MiB
+segments and 8192-byte WAL blocks. Use `--timeline`, `--segment-size`
+and `--block-size` to override them. The IPC directory must be an absolute
+path to a private directory owned by the current user. Keep it separate
+from the store and use one directory per service.
+
+Stop with Ctrl-C or SIGTERM. Shutdown does **not** implicitly commit
+unflushed WAL. Reuse the same directories on restart. The service uses
+iceoryx2's domain-specific node cleanup; its small global management
+segment can outlive the ports. Do not remove IPC resources while clients
+or a service are running.
+
+## Client example
+
+Use the same IPC directory and identity in each process. For the empty
+example store, the following writes illustrative bytes, not WAL records:
+
+```rust
+use pg_wspd_protocol::{Client, Identity};
+use std::{io, path::Path, time::Duration};
+
+fn round_trip(ipc: &Path) -> io::Result<()> {
+    let id = Identity {
+        store_id: 41, system_id: 57, generation: 1, timeline: 1,
+        segment_size: 16 * 1024 * 1024, block_size: 8192,
+    };
+    let timeout = Duration::from_secs(2);
+    let mut writer = Client::connect(ipc, id, timeout)?;
+    let mut other = Client::connect(ipc, id, timeout)?;
+    let start = writer.status()?.written_end;
+    writer.write(start, b"abc")?;
+    other.flush(start + 3)?;
+    let mut bytes = [0; 3];
+    other.read(start, &mut bytes)?;
+    assert_eq!(&bytes, b"abc");
+    Ok(())
+}
+```
+
+## Protocol and failure boundaries
+
+- [Version 1](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
+  request/response, fixed-layout integer headers and raw byte slices.
+  This is a same-host interface for matching builds. No process-local
+  pointers or Rust-owned containers cross the shared-memory boundary.
+- One server accepts up to eight clients, each with one outstanding
+  request. Requests and replies are bounded, with no lossy overwrite.
+  Split data into nonempty chunks of at most 64 KiB. A write must stay
+  within one segment. Reads may cross segment boundaries.
+- `connect` attaches to an existing owner. Every request targets the
+  original server port and includes the store and system IDs, timeline,
+  geometry, operator-supplied generation, client port and request number.
+  The [server](../../crates/protocol/src/server.rs) checks the target and
+  request shape before dispatch. The client verifies reply origin, echoed
+  request, progress and length before copying any returned WAL.
+- Status reports the retained start and exclusive written and durable
+  ends. Writes become readable on success; only a successful flush through
+  a position guarantees its durability. A barrier covers earlier writes
+  by **all clients**, and may publish beyond the requested end.
+  Concurrent writers must coordinate LSN order; the service never queues
+  out-of-order appends to fill a gap later.
+- The standalone client polls with a monotonic deadline per exchange.
+  Discovery, cleanup and filesystem calls are not cancellable waits.
+  A timeout, transport failure, malformed reply or owner change permanently
+  disables that client. A timed-out operation may already have executed.
+  Do not retry it blindly. After controlled recovery, explicitly attach
+  a new client and inspect the recovered positions. Storage I/O failures
+  fence the store, including status and new attachments, until reopen.
+- The nonzero generation is a caller-provided check, not a persistent
+  ownership protocol. Even with the same generation a replacement server
+  has a different port ID. [Postmaster ownership](recovery.md#binding-and-ownership),
+  process initialization and PostgreSQL-aware waits are future work.
+
+Run `just ipc-test` for the [service lifecycle tests](../../crates/io/tests/service.rs),
+[deadline test](../../crates/protocol/tests/deadline.rs) and request validation.
+The crash test kills the writer service after a cross-client flush and a
+further unflushed append. It checks both recovered reads and native segment
+bytes. This tests process loss, not power-loss durability.

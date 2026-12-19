@@ -8,9 +8,10 @@ segments. A successful `write` transfers bytes to the service; a successful
 ## Standalone POSIX store
 
 The [storage library](../../crates/storage/src/lib.rs) implements the byte
-store independently of PostgreSQL. It does not parse records, own a
-postmaster binding or implement IPC. The current PostgreSQL extension
-still delegates to native files.
+store independently of PostgreSQL. A [separate IPC service](ipc.md)
+owns one instance of the library. Neither parses records or owns a
+postmaster binding. The current PostgreSQL extension still delegates
+to native files.
 
 `WalStore::create` requires a new directory on a local filesystem. The
 caller supplies a unique store ID, system identifier, timeline, PG19 WAL

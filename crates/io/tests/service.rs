@@ -1,0 +1,272 @@
+use std::{
+    fs::{self, DirBuilder},
+    io::ErrorKind,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS, MAX_PAYLOAD};
+
+const ID: Identity = Identity {
+    store_id: 41,
+    system_id: 57,
+    generation: 12,
+    timeline: 1,
+    block_size: 8192,
+    segment_size: 1 << 20,
+};
+const START: u64 = (2 << 20) - 3;
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+struct Fixture(tempfile::TempDir);
+
+impl Fixture {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let config = pg_wspd_protocol::endpoint_config(&self.path().join("ipc")).unwrap();
+        // The fixture owns the namespace. All clients, threads and the child
+        // service are gone before the temporary directory is released.
+        unsafe {
+            iceoryx2::testing::remove_global_mgmt_segment::<iceoryx2::prelude::ipc::Service>(
+                &config,
+            )
+        }
+        .unwrap();
+    }
+}
+
+struct Service {
+    child: Child,
+    ipc: PathBuf,
+}
+
+fn command(root: &Path, action: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"));
+    cmd.arg(action).arg(root.join("store")).args([
+        "--store-id",
+        "41",
+        "--system-id",
+        "57",
+        "--start-lsn",
+        &START.to_string(),
+        "--segment-size",
+        &ID.segment_size.to_string(),
+        "--capacity-bytes",
+        "65544",
+    ]);
+    cmd
+}
+
+impl Service {
+    fn start(root: &Path, init: bool) -> Self {
+        let ipc = root.join("ipc");
+        if init {
+            DirBuilder::new().mode(0o700).create(&ipc).unwrap();
+            assert!(command(root, "init").status().unwrap().success());
+        }
+        let child = command(root, "serve")
+            .arg("--ipc-dir")
+            .arg(&ipc)
+            .args(["--generation", "12"])
+            .spawn()
+            .unwrap();
+        let mut service = Self { child, ipc };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                service.child.try_wait().unwrap().is_none(),
+                "service exited at startup"
+            );
+            match Client::connect(&service.ipc, ID, TIMEOUT) {
+                Ok(_) => return service,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::NotConnected
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("service did not become ready: {error}"),
+            }
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.ipc, ID, TIMEOUT).unwrap()
+    }
+
+    fn crash(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if self.child.try_wait().unwrap().is_none() {
+            // Only signal the child owned by this fixture.
+            if unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) } != 0 {
+                eprintln!("SIGTERM failed: {}", std::io::Error::last_os_error());
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while self.child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if self.child.try_wait().unwrap().is_none() {
+                self.child.kill().unwrap();
+            }
+            let status = self.child.wait().unwrap();
+            if !thread::panicking() {
+                assert!(status.success(), "unclean service shutdown: {status}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_client_flush_survives_service_loss_without_rebinding_old_clients() {
+    let root = Fixture::new();
+    let service = Service::start(root.path(), true);
+    let mut writer = service.client();
+    let mut other = service.client();
+    let payload: Vec<_> = (0..MAX_PAYLOAD).map(|n| (n % 251) as u8).collect();
+    writer.write(START, b"abc").unwrap();
+    writer.write(START + 3, &payload).unwrap();
+    let end = START + 3 + MAX_PAYLOAD as u64;
+    let status = other.status().unwrap();
+    assert_eq!((status.written_end, status.durable_end), (end, START));
+    let mut cross = [0; 5];
+    other.read(START + 1, &mut cross).unwrap();
+    assert_eq!(cross, [b'b', b'c', 0, 1, 2]);
+    assert_eq!(other.flush(end).unwrap(), end);
+    writer.write(end, b"tail").unwrap();
+    service.crash();
+    let started = Instant::now();
+    assert!(other.status().is_err());
+    assert!(started.elapsed() < TIMEOUT + Duration::from_secs(1));
+    assert_eq!(other.status().unwrap_err().kind(), ErrorKind::NotConnected);
+
+    // Same namespace, identity and generation, but a different server port.
+    let service = Service::start(root.path(), false);
+    assert_eq!(
+        writer.write(end, b"bad").unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(writer.status().unwrap_err().kind(), ErrorKind::NotConnected);
+    let mut reader = service.client();
+    let recovered = reader.status().unwrap();
+    assert_eq!((recovered.written_end, recovered.durable_end), (end, end));
+    let mut actual = vec![0; MAX_PAYLOAD];
+    reader.read(START + 3, &mut actual).unwrap();
+    assert_eq!(actual, payload);
+    assert_eq!(
+        reader.read(end, &mut [0]).unwrap_err().kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(reader.flush(end).unwrap(), end);
+    let raw = fs::read(root.path().join("store/pg_wal/000000010000000000000002")).unwrap();
+    assert_eq!(&raw[..MAX_PAYLOAD], payload);
+    assert!(raw[MAX_PAYLOAD..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn identity_bounds_and_concurrent_appends() {
+    let root = Fixture::new();
+    let service = Service::start(root.path(), true);
+    for wrong in [
+        Identity {
+            generation: 11,
+            ..ID
+        },
+        Identity { store_id: 17, ..ID },
+        Identity {
+            block_size: 4096,
+            ..ID
+        },
+    ] {
+        assert!(
+            matches!(Client::connect(&service.ipc, wrong, TIMEOUT), Err(e) if e.kind() == ErrorKind::NotConnected)
+        );
+    }
+    let mut observer = service.client();
+    assert_eq!(
+        observer.write(START, b"cross").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        observer
+            .write(START, &vec![0; MAX_PAYLOAD + 1])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    let ipc = &service.ipc;
+    let ready = &std::sync::Barrier::new(2);
+    let winners = thread::scope(|scope| {
+        let handles = (*b"ab").map(|value| {
+            scope.spawn(move || {
+                let client = Client::connect(ipc, ID, TIMEOUT);
+                ready.wait();
+                let mut client = client.unwrap();
+                match client.write(START, &[value; 3]) {
+                    Ok(()) => Some(value),
+                    Err(error) if error.kind() == ErrorKind::InvalidInput => None,
+                    Err(error) => panic!("unexpected append error: {error}"),
+                }
+            })
+        });
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    let mut data = [0; 3];
+    observer.read(START, &mut data).unwrap();
+    assert_eq!(data, [winners[0]; 3]);
+    observer.write(START + 3, &vec![42; MAX_PAYLOAD]).unwrap();
+    let end = START + 3 + MAX_PAYLOAD as u64;
+    assert_eq!(
+        observer.write(end, b"beyond").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(observer.flush(end).unwrap(), end);
+}
+
+#[test]
+fn client_admission_is_bounded_and_releases_dropped_ports() {
+    let root = Fixture::new();
+    let service = Service::start(root.path(), true);
+    let mut clients: Vec<_> = (0..MAX_CLIENTS).map(|_| service.client()).collect();
+    assert!(
+        matches!(Client::connect(&service.ipc, ID, TIMEOUT), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    );
+    clients.pop();
+    assert_eq!(service.client().status().unwrap().written_end, START);
+}
+
+#[test]
+fn failed_barrier_fences_all_clients() {
+    let root = Fixture::new();
+    let service = Service::start(root.path(), true);
+    let mut a = service.client();
+    let mut b = service.client();
+    a.write(START, b"abc").unwrap();
+    fs::write(root.path().join("store/manifest.next"), b"blocked").unwrap();
+    assert!(b.flush(START + 3).is_err());
+    assert!(a.status().is_err());
+    assert!(Client::connect(&service.ipc, ID, TIMEOUT).is_err());
+}
