@@ -22,13 +22,13 @@ mod server;
 mod stage;
 pub use client::Client;
 pub use server::{Operation, Server};
-pub use stage::{Stage, StageMode};
+pub use stage::{Binding, Grant, Stage, StageMode, Start, load_record, publish_record};
 
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 // Allow the default PG19 backend and auxiliary process slots on one service.
 pub const MAX_CLIENTS: usize = 192;
 const MAX_ERROR: usize = 1024;
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 // Only plain integer fields cross the shared-memory boundary. In particular,
 // untrusted operation and result tags are not Rust enum discriminants.
@@ -37,7 +37,7 @@ const VERSION: u32 = 1;
 )]
 #[repr(C)]
 pub struct Identity {
-    pub store_id: u64,
+    pub store_id: u128,
     pub system_id: u64,
     pub generation: u64,
     pub timeline: u32,
@@ -59,6 +59,9 @@ const WRITE: u32 = 3;
 const FLUSH: u32 = 4;
 const READ: u32 = 5;
 const STAGE: u32 = 6;
+const CONFIRM: u32 = 7;
+const PREPARE_RESUME: u32 = 8;
+const RESUME: u32 = 9;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
 #[repr(C)]
@@ -78,6 +81,7 @@ struct Request {
 struct Reply {
     request: Request,
     progress: Progress,
+    grant: Grant,
     error: u32,
 }
 
@@ -126,7 +130,7 @@ fn factory(root: &Path, create: bool) -> io::Result<Factory> {
         .signal_handling_mode(SignalHandlingMode::Disabled)
         .create::<ipc::Service>()
         .map_err(ipc_error)?;
-    let name: ServiceName = "pg_wspd/wal/v1".try_into().map_err(ipc_error)?;
+    let name: ServiceName = "pg_wspd/wal/v2".try_into().map_err(ipc_error)?;
     let builder = node
         .service_builder(&name)
         .request_response::<[u8], [u8]>()

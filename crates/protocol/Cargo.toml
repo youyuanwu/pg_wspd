@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+crc32fast.workspace = true
 iceoryx2.workspace = true
 libc.workspace = true
 serde.workspace = true

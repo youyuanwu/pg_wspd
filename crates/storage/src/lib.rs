@@ -10,10 +10,13 @@ use std::{
 
 mod format;
 mod recovery;
+mod resume;
+
+pub use resume::{Recovery, Stop};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreConfig {
-    pub store_id: u64,
+    pub store_id: u128,
     pub system_id: u64,
     pub timeline: u32,
     pub segment_size: u32,
@@ -83,16 +86,24 @@ impl WalStore {
     pub fn open(path: impl AsRef<Path>, config: StoreConfig) -> io::Result<Self> {
         config.validate()?;
         let mut store = Self::acquire(path.as_ref(), config)?;
-        let manifest = open_file(&store.root.join("manifest"), false)?;
-        let (end, expected_crc) = format::read_manifest(&manifest, config)?;
-        store.recover(end, expected_crc)?;
-        remove_if_present(&store.root.join("manifest.next"))?;
-        remove_if_present(&store.root.join("tail.next"))?;
-        remove_if_present(&store.root.join("tail"))?;
-        store.directory.sync_all()?;
-        store.written = end;
-        store.durable = end;
+        store.reload()?;
         Ok(store)
+    }
+
+    fn reload(&mut self) -> io::Result<()> {
+        let manifest = open_file(&self.root.join("manifest"), false)?;
+        let (end, expected_crc) = format::read_manifest(&manifest, self.config)?;
+        self.active = None;
+        self.blocks.clear();
+        self.prefix = crc32fast::Hasher::new();
+        self.recover(end, expected_crc)?;
+        for name in ["manifest.next", "tail.next", "tail", "superseded.next"] {
+            remove_if_present(&self.root.join(name))?;
+        }
+        self.directory.sync_all()?;
+        self.written = end;
+        self.durable = end;
+        Ok(())
     }
 
     fn acquire(path: &Path, config: StoreConfig) -> io::Result<Self> {
@@ -243,20 +254,20 @@ impl WalStore {
         self.wal_directory()?.sync_all()
     }
 
-    fn stage_manifest(&self) -> io::Result<PathBuf> {
+    fn stage_manifest(&self, end: u64, crc: u32) -> io::Result<PathBuf> {
         let next = self.root.join("manifest.next");
         let mut file = open_file(&next, true)?;
-        file.write_all(&format::manifest(
-            self.config,
-            self.written,
-            self.prefix.clone().finalize(),
-        ))?;
+        file.write_all(&format::manifest(self.config, end, crc))?;
         file.sync_all()?;
         Ok(next)
     }
 
     fn publish(&self) -> io::Result<()> {
-        fs::rename(self.stage_manifest()?, self.root.join("manifest"))?;
+        self.publish_end(self.written, self.prefix.clone().finalize())
+    }
+
+    fn publish_end(&self, end: u64, crc: u32) -> io::Result<()> {
+        fs::rename(self.stage_manifest(end, crc)?, self.root.join("manifest"))?;
         self.directory.sync_all()
     }
 

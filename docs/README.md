@@ -1,7 +1,7 @@
 # pg_wspd documentation
 
 Start with the [design overview](design.md) for the architecture and scope.
-The current fork supports **native pass-through only**. Use the
+**Live writes and crash recovery use native WAL.** Use the
 [Rust provider](#rust-pass-through-provider) to observe writes, flushes and recovery
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
@@ -9,7 +9,21 @@ and [shared-memory service](architecture/ipc.md) run independently.
 The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-probe)
 checks attachment and reads service status without sending WAL. Alternatively,
 [first-start staging](architecture/recovery.md#run-the-staging-prototype)
-imports and verifies the initial shutdown WAL once, without activating it.
+imports and verifies the initial shutdown WAL once. Only that fresh,
+clean startup [reads its checkpoint and confirms its recovery end over IPC](architecture/recovery.md#fresh-checkpoint-startup).
+PG19 also [decodes the staged records over IPC](architecture/recovery.md#ipc-record-validation)
+at bootstrap and on restart, independently of native recovery.
+The service assigns the staging store ID and fences stale postmaster
+generations. No manual store ID or generation is needed for staging.
+
+**Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
+uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
+for live WAL and crash recovery, not the prototype's append-only API.
+PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+after a checkpoint. See the
+[cutover protocol](architecture/recovery.md#import-and-activation) and
+[acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
+Do not remove native WAL or use a staged target for crash recovery.
 
 | Question | Document |
 | --- | --- |
@@ -27,7 +41,8 @@ the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
 is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
 not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
 directories to exercise native segment layout and integrity. Separate
-[crash tests](../crates/storage/src/crash_tests.rs) interrupt publication
+[crash tests](../crates/storage/src/crash_tests.rs) interrupt append and
+[resume publication](architecture/wal-storage.md#recovery-tail-publication)
 and simulate a torn partial-page append.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
@@ -66,13 +81,17 @@ cross-segment record in a disposable cluster. It also runs the
 [IPC lifecycle and staging tests](../crates/io/tests/service/postgres.rs)
 with separate services and private, Unix-socket-only PostgreSQL clusters.
 These cover 1 and 16 MiB WAL segments, interrupted imports, invalid
-checkpoints, occupied targets, service loss and native crash recovery.
+checkpoints, occupied targets, service loss, copied data directories,
+interrupted ownership transfers, native crash recovery and validation
+after PostgreSQL has recycled the original checkpoint segment.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
 Do not preload the C test provider alongside it. Registration is
 cluster-wide; installing the SQL extension exposes diagnostics only.
-Version 3 requires rebuilding both the server and the provider. Use a fresh
+Rebuild both server and extension for the bootstrap reader and
+[recovery evidence](architecture/postgresql-wal-api.md#recovery-evidence) helpers,
+even when upgrading from an earlier version 3 build. Use a fresh
 test cluster or recreate the SQL extension to install the new diagnostic.
 
 ```sql
@@ -88,8 +107,9 @@ the subset ending on segment boundaries. Counters are shared across
 processes and reset when PostgreSQL recreates shared memory. Each counter
 is sampled independently, so concurrent writes can affect comparisons.
 
-`pg_wspd_recovery_stats()` reports full local startup page reads (including
-re-reads) and the subset fetched for checkpoint lookup. `record_end` is
+`pg_wspd_recovery_stats()` counts successful startup page reads (including
+re-reads) and the subset fetched for the checkpoint. On fresh bootstrap
+this includes the IPC checkpoint's final partial page. `record_end` is
 the end of the last complete record. `insert_lsn` is PostgreSQL's chosen
 restart position, not the current live insertion point. If a continuation
 is missing, `aborted_record` and `missing_continuation` identify the

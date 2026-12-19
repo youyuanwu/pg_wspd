@@ -14,6 +14,7 @@ use pg_wspd_protocol::{Identity, Operation, Progress, Server};
 use pg_wspd_storage::{StoreConfig, WalStore};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
+mod ownership;
 mod stage;
 
 #[derive(Parser)]
@@ -26,8 +27,6 @@ enum Command {
         target: PathBuf,
         #[arg(long)]
         ipc_dir: PathBuf,
-        #[arg(long)]
-        store_id: u64,
         #[arg(long)]
         capacity_bytes: u64,
     },
@@ -46,7 +45,7 @@ enum Command {
 struct Options {
     store: PathBuf,
     #[arg(long)]
-    store_id: u64,
+    store_id: u128,
     #[arg(long)]
     system_id: u64,
     #[arg(long, default_value_t = 1)]
@@ -83,10 +82,9 @@ fn main() -> io::Result<()> {
         Command::Stage {
             target,
             ipc_dir,
-            store_id,
             capacity_bytes,
         } => {
-            return stage::run(target, ipc_dir, store_id, capacity_bytes);
+            return stage::run(target, ipc_dir, capacity_bytes);
         }
         Command::Serve {
             options,
@@ -131,7 +129,10 @@ fn serve(
 fn dispatch(store: &mut WalStore, start_lsn: u64, request: Operation<'_>) -> io::Result<Progress> {
     store.check_live()?;
     let result = match request {
-        Operation::Stage { .. } => Err(io::Error::new(
+        Operation::Stage { .. }
+        | Operation::Confirm { .. }
+        | Operation::PrepareResume { .. }
+        | Operation::Resume { .. } => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a staging target",
         )),

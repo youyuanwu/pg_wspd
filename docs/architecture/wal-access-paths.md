@@ -5,9 +5,60 @@
 | Access path | Provider interaction |
 | --- | --- |
 | Native `initdb` and first postmaster start | [Bootstrap once](recovery.md#first-start-bootstrap) with explicit authorization, before launching WAL users. |
-| Startup and crash redo | `start` establishes ownership, `read` supplies WAL and `resume` sets the validated insertion point. |
+| Startup and crash redo | `start` pins the segment images. PG determines the insertion point from `read` results; `resume` grants write ownership without changing the files. |
 | Backend commit, WAL writer, buffer eviction and segment switch | [Write and flush](wal-storage.md#write-and-commit-path) through `XLogWrite()`, including flush-only requests. |
-| Checkpoint and shutdown | Use the same durability barrier. Retain every external segment; do not scan local files to decide what to remove. |
+| Checkpoint and shutdown | Flush checkpoint WAL, persist `pg_control`, then [remove obsolete segments](#checkpoints-retention-and-recycling) through the provider. |
+
+**After cutover, no server process opens a native WAL segment**, even for
+read-only existence checks. Keep path formatting and LSN arithmetic in
+PostgreSQL. Apply these rules to the [PG19 WAL manager](../../postgres/src/backend/access/transam/xlog.c)
+in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch-proposed):
+
+- Keep `ValidateXLOGDirectoryStructure()` for local scaffolding and
+  `SyncDataDirectory()` for local data. Check inventory before cleanup;
+  do not let `RemoveTempXlogFiles()` silently erase unexpected state.
+  Reject unexpected segments, `.partial` and segment creation temporaries.
+- Skip native preallocation at startup, checkpoints and restartpoints.
+  Do not install, recycle, rename, close or sync a native segment. Keep
+  native descriptor state invalid; assert that file helpers are unreachable
+  in external mode. Preserve the native `initdb` path.
+- Use the published segment bounds for `XLogGetOldestSegno()` and cleanup,
+  not a local directory scan or a flush LSN. An allocated segment need not
+  be full of WAL. No general inventory API is required on one timeline.
+- Guard generic `WALRead()` and local segment readers before opening
+  files. Reject unsupported backup, standby, archive, summarizer, inspection
+  and prepared-transaction paths at admission **and** at runtime entry.
+  `pg_ls_waldir()` continues to describe the local directory only.
+
+### Checkpoints, retention and recycling
+
+**Required for the first external primary.** Replaying a record does not
+make it disposable: the next crash can still need it. Preserve PG19's
+[checkpoint and restartpoint ordering](../../postgres/src/backend/access/transam/xlog.c).
+In particular, ordinary crash redo requests an end-of-recovery checkpoint.
+
+1. Complete the checkpoint's data sync and WAL barrier and durably update
+   `pg_control`. Only then run post-checkpoint cleanup. Never use the
+   replay cursor, checkpoint record location or latest flush as the cutoff.
+2. Let `K` be the first segment to **keep**. Start with the segment
+   containing the new checkpoint's redo pointer, which can precede the
+   checkpoint record. Preserve `KeepLogSeg()` and any recalculation after
+   slot invalidation. `wal_keep_size` can move `K` earlier. Neither
+   `max_wal_size` nor service capacity overrides retention.
+3. At `RemoveOldXlogFiles()`, use the service's oldest retained segment
+   `L` from `start` or the last confirmed removal. While `L < K`, issue
+   `remove(tli, L)` oldest first. Never remove `K` itself. Stop on a
+   deferred request; do not skip ahead. For example, if redo is in segment
+   42 but retention requires 40, only segments through 39 are eligible.
+4. Advance `L`, `lastRemovedSegNo` and checkpoint statistics only for
+   [confirmed retirements](wal-storage.md#durable-segment-removal). Do not
+   count physical reuse as a second removal. After an ambiguous result,
+   reconcile with durable service state before issuing more removals.
+
+While recovery pins its snapshot, defer restartpoint removal. Recompute
+the cutoff at the next eligible checkpoint after `resume`, rather than
+queueing stale delete requests. Archive, slot and summarizer consumers
+remain disabled in the initial profile.
 
 ## Later increments
 
@@ -41,16 +92,15 @@ expose external inventory separately. Report provider I/O waits, byte
 counts, durable end and oldest retained segment without counting IPC
 submission as completed storage I/O.
 
-### Checkpoints, retention and recycling
+### Retention with additional consumers
 
-Keep checkpoint and restartpoint ordering in [xlog.c](../../postgres/src/backend/access/transam/xlog.c).
-After a durable checkpoint, core applies its redo, slot, WAL keep,
-summarization, backup and archive constraints to the provider inventory.
+Extend the initial cutoff with slot, summarization, backup and archive
+constraints as those features become available. Require successful archive
+completion before retiring a segment that must be archived.
 Pass eligible segment identities, not a blanket delete across timelines.
 Serialize retirement against new pins; existing readers must finish on
 the original bytes or receive an explicit removal error, never read a
-recycled segment. Update PostgreSQL's removal accounting only for confirmed
-retirements. Recover inventory and pending reclamation after a crash.
+recycled segment.
 
 ### Streaming, standby and promotion
 
@@ -61,7 +111,7 @@ retirements. Recover inventory and pending reclamation after a crash.
 - **Receive.** [WAL receiver](../../postgres/src/backend/replication/walreceiver.c)
   writes and syncs outside `XLogWrite()`. Use a separate standby store and
   one authorized writer at a time. On reconnect verify any repeated prefix
-  before appending new bytes. Publish received write and flush positions
+  before writing at the negotiated offset. Publish received write and flush positions
   separately; replay progress still belongs to the startup process.
 - **Promote.** Stop and fence the receiver. Core selects the fork point
   and new timeline, preserves the old partial segment and installs the

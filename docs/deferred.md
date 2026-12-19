@@ -31,6 +31,17 @@ Recheck them when updating the PostgreSQL pin.
 Feature support can wait; preventing silent access to stale or absent WAL
 cannot. These checks apply only to external mode.
 
+**Delivery order:** implement the binding guard and external protocol,
+then snapshot-based startup/redo and resume, then live write/flush and removal
+dispatch. Test each behind the gate. Enable first-start cutover only once
+the combined path passes below. A dual-write mode, importing an existing
+staging snapshot or restoring local segments is not an intermediate step.
+
+- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future):
+  existing native and staging tests still pass. Reject a staged target,
+  standalone service, wrong provider version and any attempt to disable
+  external mode on a bound cluster. Test feature-disabled binaries, a
+  missing preload and a damaged guard independently of the service.
 - [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
   with native `initdb` and the same startup path as the external primary.
   Verify the imported bytes through the shutdown end, not segment EOF,
@@ -54,34 +65,97 @@ cannot. These checks apply only to external mode.
   and [pg_walinspect](../postgres/contrib/pg_walinspect/pg_walinspect.c) too.
 - [ ] Enforce the [external mode profile](design.md#external-mode-admission).
   Exercise each rejection and verify native clusters remain unaffected.
-  Retain all external segments until safe removal is implemented; test that
-  capacity exhaustion fails explicitly without evicting required WAL.
+  Test that genuine capacity exhaustion fails explicitly without evicting
+  required WAL.
+- [ ] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+  across online, end-of-recovery and shutdown checkpoints. Generate more
+  WAL than the target can hold cumulatively, with space for the live set
+  and checkpoint overhead. Verify obsolete files are reclaimed, the redo
+  segment survives and `wal_keep_size` can move the cutoff earlier. Restart
+  after the bootstrap segment is gone. Replay alone must never remove WAL.
+- [ ] Interrupt cleanup before and after `pg_control` publication, during
+  [retirement](architecture/wal-storage.md#durable-segment-removal), after
+  commit but before reply, and during unlink. Check that replay still works,
+  pending cleanup finishes, and no removal publishes unrelated dirty bytes.
+  Reject stale generations, wrong timelines, skipped identities, active
+  segments and ordinary backend requests. A duplicate must not remove the
+  next segment. Verify recovery pins block deletion and recycled storage
+  exposes no prior bytes.
 - [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
   not disrupt the current writer.
+- [ ] Exercise [file semantics](architecture/wal-storage.md#external-segment-semantics)
+  against a native fixed-size file. Write at nonadjacent offsets, read the
+  zero-filled space between them and rewrite a partial page at its original
+  offset. Reject a changed protected prefix and out-of-segment access.
+  Confirm an unwritten range is readable but a missing published file,
+  truncated segment or damaged block is never reported as zeros.
+- [ ] Crash between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
+  Check old-or-new images across multiple segments, including a same-offset
+  rewrite that does not increase the high-water mark. Crash again while
+  restoring the undo journal. Confirm `resume` alone changes no file
+  bytes, snapshot ID or durable flush receipt.
+- [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
+  a complete switch record but inside the padding, then crash before the
+  switch finishes. PG must resume at the next segment, write a committed
+  row and replay across the switch on a second crash. Check for no padding
+  upload during `resume` and no lost commits. Reject a corrupt switch
+  record rather than skipping the rest of that segment.
 - [ ] Distinguish a partial final header or continuation from a corrupt
   durable record followed by acknowledged commits. The latter must fail
-  startup without changing the WAL bytes or active tail. Crash during
-  `resume` and verify the acknowledged prefix survives.
+  startup without changing the WAL bytes. Test `I < F` for a genuine
+  incomplete tail and verify the first page rewrite preserves every
+  earlier complete record and clears stale bytes beyond the new end.
+- [ ] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
+  with no local segments. Force a checkpoint whose redo precedes the
+  checkpoint record, then commit **after** it. Stop immediately, restart
+  against the surviving service and verify those rows. Repeat after killing
+  both processes. Observe IPC checkpoint, redo and final-page reads from
+  the new generation, with no second import or local WAL reads.
+- [ ] Record successful synchronous commits in a separate durable client
+  log. Exercise concurrent group commits, WAL buffer eviction, rewrites of
+  partial pages, batches over 64 KiB, switches and cross-process flush-only
+  barriers under supported sync methods. Compare the recovered database
+  with every acknowledged transaction; a lost reply is not proof of abort.
+- [ ] Interrupt a write between chunks, a barrier after manifest publication,
+  `resume` before reply, and the first overwrite-continuation record.
+  Crash before and after checkpoint control-file publication and during
+  redo. Verify bounded failure, no fallback or blind retry, and successful
+  recovery from the published images. No rejected generation may write.
+- [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
+  the service and restart cleanly without creating native segments.
+  If a clean-shutdown marker conflicts with later WAL, verify startup
+  refuses to grant write access or discard those bytes.
 - [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
+- [ ] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines).
+  A 5-second flush and a 45-second store recovery request should succeed.
+  An unanswered request must expire at its own deadline despite wakeups.
+  Confirmed disconnects must fail promptly without waiting for expiry.
 - [ ] Reject local segments and `.partial` files at bound-cluster startup.
   Test refusal by the fork's [pg_rewind](../postgres/src/bin/pg_rewind/parsexlog.c),
   [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
   [pg_upgrade](../postgres/src/bin/pg_upgrade/pg_upgrade.c) before mutation.
   Verify refusal leaves local and service state intact.
 
+## End-of-recovery crash window
+
+- [ ] Investigate whether [PG19 startup](../postgres/src/backend/access/transam/xlog.c)
+  can make new WAL durable after the end-of-recovery checkpoint sets
+  `DB_SHUTDOWNED` but before `DB_IN_PRODUCTION` reaches disk. Compare
+  native and external restart behavior under `wal_level=minimal` and
+  revisit before enabling `replica`. If reachable, inject a crash in that
+  interval and verify automatic recovery preserves every required record
+  before considering a change to PostgreSQL's control-file ordering.
+
 ## Segment lifecycle and readers
 
-- [ ] **Retention and recycling.** Adapt `RemoveOldXlogFiles`,
-  `PreallocXlogFiles` and `XLogGetOldestSegno` in
-  [xlog.c](../postgres/src/backend/access/transam/xlog.c). Let PostgreSQL
-  determine the safe cutoff, accounting for redo, slots, WAL keep settings
-  and archiving as those features are enabled. Test concurrent readers,
-  crash during removal and restart at the oldest retained segment. Physical
-  file reuse and preallocation need not be required of every provider.
+- [ ] **Extended retention.** Apply slot, summarization, archive and backup
+  constraints as those features are enabled. Test multiple timelines,
+  concurrent pinned readers and delayed physical reuse. Single-timeline
+  removal is required above; recycling and preallocation remain optional.
 - [ ] **Online WAL readers.** Support cross-segment reads without a kernel
   file descriptor. Test prepared transaction commit and rollback before
   and after checkpoint and restart, concurrent repack, and inspection at

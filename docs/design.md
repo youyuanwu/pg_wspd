@@ -1,38 +1,44 @@
 # pg_wspd: extension-managed WAL storage for PostgreSQL 19
 
-**Status: experimental, native pass-through only.** The [PostgreSQL submodule](../postgres)
+**Status: experimental, native WAL remains authoritative.** The [PostgreSQL submodule](../postgres)
 uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 [Version 3](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches primary
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
-PostgreSQL still uses `pg_wal`. The [standalone IPC service](architecture/ipc.md)
-owns a separate POSIX store. Optional [first-start staging](architecture/recovery.md#run-the-staging-prototype)
-copies and verifies bootstrap WAL once. It does not activate external storage.
+The [IPC service](architecture/ipc.md) owns a separate POSIX store.
+[First-start staging](architecture/recovery.md#run-the-staging-prototype) supplies the
+[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. Later restarts and crash redo use native WAL.
 
 ## Decision
 
-Let a preloaded extension replace PostgreSQL's local WAL segment storage
-with a standalone service reached over shared-memory IPC. **The service is
-the only authoritative copy of WAL in external mode.** It does not mirror
-`pg_wal` or write files there on PostgreSQL's behalf. A cluster using the
-default provider continues to use ordinary local WAL without a service.
+**External-only WAL, not dual writes.** From the first write after
+[cutover](architecture/recovery.md#import-and-activation), commits, checkpoints,
+shutdown and crash redo use one service-owned stream. No local segment
+cache, fallback, or promotion of a stale staging snapshot. `pg_control`
+and relation storage stay local. Native clusters need no service.
 
 Follow [pg_spd](https://github.com/youyuanwu/pg_spd)'s split: a versioned
-fork API, a Rust/pgrx adapter and a separate Rust service. In proposed
-[managed mode](architecture/ipc.md#managed-service-lifecycle), the extension
-launches the service and watches it through a postmaster child-exit hook.
-**Unexpected service exit stops PostgreSQL without automatic restart.**
-WAL has one ordered stream per cluster. Relation storage stays unchanged.
+fork API, Rust/pgrx adapter and separate Rust service on the same host.
+Launch the service independently. [Managed supervision](architecture/ipc.md#managed-service-lifecycle)
+is a separate proposal, not a prerequisite or part of this WAL patch.
 
 ## Initial scope
 
-**Design for all WAL access, implement one path at a time.** The target is
-a WAL storage manager, not a hook on the primary's write system call.
-The first external primary is fresh, disposable and single-timeline. It
-retains all WAL and supports writes, checkpoints, restart and crash recovery.
-Tests use the same [first-start bootstrap](architecture/recovery.md#first-start-bootstrap):
-run native `initdb`, provision an empty target and start PostgreSQL with
-`pg_wspd.bootstrap=on`. Disable replication, archiving,
-online backup and optional online WAL readers.
+The first external primary is fresh, disposable and single-timeline.
+Use native `initdb`, an empty target and explicit first-start
+authorization. [External mode](architecture/recovery.md#external-activation-design-future)
+is proposed, not enabled by today's `pg_wspd.bootstrap=on`.
+
+### External-only lifecycle
+
+1. **Bind.** Verify and import native shutdown WAL once. Persist the binding
+   and retire local segments before admitting any external writer.
+2. **Recover.** Fence the old owner and pin the durable segment images.
+   PostgreSQL [reads and replays](architecture/recovery.md#from-native-initialization-to-external-writes)
+   them, chooses the insertion point and calls `resume` to acquire write access.
+3. **Write.** Every WAL producer writes at segment offsets over IPC. Publish durability
+   only after the service barrier. Restart repeats step 2, never step 1.
+4. **Reclaim.** After a durable checkpoint, [PostgreSQL selects obsolete segments](architecture/wal-access-paths.md#checkpoints-retention-and-recycling).
+   The service removes them and may reuse their storage. Replay alone never authorizes deletion.
 
 ### External mode admission
 
@@ -63,8 +69,7 @@ See [build modes and patch scope](architecture/postgresql-wal-api.md#build-modes
 ## Architecture
 
 ```text
-  Initial: primary writer, startup/redo, checkpoints
-  Later:   online readers, replication, retention, archive, backup
+  Primary writer, startup/redo, checkpoints and shutdown
                                 |
                                 v
   ---------------- PG19 WAL storage provider interface ----------------
@@ -75,20 +80,18 @@ See [build modes and patch scope](architecture/postgresql-wal-api.md#build-modes
                                       iceoryx2 request/reply
                                                |
                                       WAL storage service
-                                      ordered writes, durable end,
-                                      segment index and reads
+                                      segment reads, offset writes,
+                                      ordered durability barriers
                                                |
                                       private POSIX store first
 ```
 
-PostgreSQL owns WAL format, LSN allocation, group commit, checkpoint and
-redo policy, and the decision to acknowledge a transaction. The service
-stores opaque WAL bytes. It does not parse transactions or decide which
-records to replay. Logical decoding, custom resource managers and archive
-modules do not replace the physical write and durability path.
+PostgreSQL owns WAL format, record validity, end-of-WAL detection, insertion,
+group commit and redo. The service implements [fixed-size segment I/O](architecture/wal-storage.md#external-segment-semantics),
+integrity and durability. It neither parses records nor enforces an append cursor.
 
 - The [external provider contract](architecture/postgresql-wal-api.md#initial-provider-contract)
-  requires `start`, `write`, `flush`, `read` and `resume`.
+  requires `start`, `write`, `flush`, `read`, `resume` and `remove`.
 - [WAL storage and durability](architecture/wal-storage.md) distinguishes
   accepting bytes from making them recoverable across a crash.
 - [Bootstrap and recovery](architecture/recovery.md) explains how the
@@ -102,11 +105,11 @@ The provider owns **WAL segment bytes and their inventory**. PostgreSQL
 decides which timeline, source and byte range a consumer may use. A segment
 is addressed by store, system identifier, timeline and segment number, not
 by pathname. Use the cluster's segment and WAL block sizes, and half-open
-byte ranges. A file's physical length is not a write or durability position.
+byte ranges. Neither file length nor the last flush LSN defines the end of WAL.
 
 | Resource | Owner in external mode |
 | --- | --- |
-| Active, completed and historical WAL segments, including partial tails | Service. Track valid ranges, durability and segment identity across restart. |
+| Active, completed and historical WAL segments | Service. Preserve offset writes, initialized zeros, integrity and durable versions across restart. |
 | WAL buffers, record validation, redo, timeline selection, replication feedback and retention policy | PostgreSQL. A buffer hit need not visit storage. |
 | `pg_control`, binding, timeline and backup history files, archive status, slot state and WAL summaries | PostgreSQL. Keep these local with their existing durability rules. Reconcile references to service segments on restart. |
 | Archive, backup and offline tool inputs | Explicit exports or streams of pinned bytes plus required metadata. These are not an alternate live store. |
@@ -126,23 +129,21 @@ turn `pg_wal` into a virtual filesystem.
 2. **Standalone service.** Test multiple clients, partial pages, segment
    switches, flush-only requests, capacity limits and stale generations.
    Crash between data sync, manifest publication and reply. Reopen and
-   compare recovered bytes with the acknowledged prefix.
-3. **External primary.** Exercise concurrent commits, WAL buffer eviction,
+   compare the recovered segment images with the last published versions.
+3. **External primary.** Deliver [recovery and writing together](deferred.md#required-before-enabling-the-first-external-primary).
+   Exercise concurrent commits, WAL buffer eviction, segment removal,
    `pg_switch_wal()`, checkpoints, clean restart and crash redo with no
    local WAL segments. Record successful synchronous commits outside the
    cluster and verify every one after killing PostgreSQL, the service or
    both. Inject lost replies, missing segments and wrong-store startup.
    Require bounded failure, no fallback and no missing acknowledged commit.
-   **Stop here for initial functional scope.** Verify the
-   [first-milestone restrictions](deferred.md#required-before-enabling-the-first-external-primary)
-   before enabling external mode.
-4. **Performance.** Compare native, pass-through and IPC modes at equal
-   durability. Measure commit latency percentiles, throughput, WAL lock
-   waits, IPC bytes and requests, flush latency and recovery time before
-   adding pipelining or SPDK. Process-kill tests alone do not establish
-   power-loss durability.
+   **Stop here for initial functional scope.** Keep activation disabled
+   until the entire path passes, not just individual callbacks.
+4. **Performance.** Compare latency, throughput, WAL lock waits, IPC,
+   flush and recovery costs at equal durability before pipelining or SPDK.
+   Process-kill tests alone do not establish power-loss durability.
 
-After the baseline, add online reads and inventory before reclamation.
+After the baseline, extend retention to pinned online readers and multiple timelines.
 Build streaming and timeline transitions before promotion, and export
 and restore before PITR. Enable each consumer independently only when its
 [deferred acceptance checks](deferred.md) pass; do not make the initial

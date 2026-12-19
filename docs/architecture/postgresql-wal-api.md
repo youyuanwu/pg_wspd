@@ -18,7 +18,8 @@ installed headers and extension build.
 | Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
-| Enabled | External (future) | Require the preloaded provider and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
+| Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
+| Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
 macro in the fork's server and mutating tools. Reject an external request
@@ -33,14 +34,13 @@ functions. Preserve WAL formats, locking and group commit. Avoid changing
 existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
 out of PostgreSQL core.
 
-Gate the proposed [postmaster child hooks](#postmaster-child-hooks) under
-the same macro. Keep executable selection, launch and service-specific
-policy in the extension, not in PostgreSQL core.
+The proposed [postmaster child hooks](#postmaster-child-hooks) belong to a
+separate supervision change. External-only WAL uses an independently
+launched service and requires no changes to child management.
 
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
-must read external pages and preserve the reason replay stopped, with
-[xlogreader.c](../../postgres/src/backend/access/transam/xlogreader.c)
-reporting record failures. Keep [process initialization](wal-storage.md#process-initialization)
+preserves the failed decode position for [recovery evidence](#recovery-evidence).
+General external redo is still pending. Keep [process initialization](wal-storage.md#process-initialization)
 and primary write dispatch small. Aim for **fewer than 500 lines added
 plus deleted in existing PostgreSQL source files** for the first milestone,
 excluding new files and generated configuration. This is a review target,
@@ -138,15 +138,65 @@ During clean primary startup and local crash recovery:
   and preserves the aborted-record and missing-page positions. There is
   no native delegation for this notification.
 
-Archive and standby recovery bypass these callbacks. File selection,
-page and record validation, redo and segment lifecycle remain native.
-Version 3 does not authorize a service `resume` or replace local storage.
+Archive and standby recovery bypass these callbacks. Except for the
+fresh checkpoint below, file selection remains native. PostgreSQL still
+owns page and record validation, redo and segment lifecycle.
+Version 3 does not authorize changing the service tail or replacing local storage.
 
 The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
 pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
-It passes the original arguments to the native functions, then updates
-atomic counters in PG19 shared memory without inspecting WAL page data.
+For pass-through requests it forwards the original arguments to the
+native functions, then updates atomic counters in PG19 shared memory.
 See [setup and diagnostics](../README.md#rust-pass-through-provider).
+
+## Bootstrap reader
+
+`WalStorageUseBootstrapReader(checkpoint, end, reader)` is an additive
+helper, not a change to the v3 provider table. Only the startup process
+can register it, once, before recovery initializes its reader. The Rust
+provider opts in for [fresh checkpoint startup](recovery.md#fresh-checkpoint-startup)
+only. An older provider that does not opt in retains native delegation.
+
+PG19 checks for a clean timeline-1 shutdown matching the control file and
+rejects archive recovery and backup labels. `XLogPageRead` dispatches
+before segment lookup, without opening a descriptor. The callback receives
+the page LSN, exact valid length and a zeroed page. It must fill and return
+that length, never call `WalStorageNativeRead` or supply invented bytes.
+The reader checks the decoded shutdown record, payload and aligned end
+on initial lookup and the final read in `FinishWalRecovery`. The Rust
+provider uses `finish_recovery` to [confirm the exact end](recovery.md#fresh-checkpoint-startup)
+with the service before native insertion. This path
+does not permit replay from the staged snapshot or change native writes.
+
+## Recovery evidence
+
+**Current bounded-snapshot helper.** Its two outcomes and exact-end
+checks apply to v3 staging and test fixtures. They cannot model a switch
+whose logical end exceeds the last flush. The [external reader](#external-dispatch-proposed)
+must use segment coverage and keep record evidence inside PostgreSQL.
+
+Inside `finish_recovery` only, a provider with an independently verified
+snapshot can call `WalStorageValidateRecovery(durable_end, reader, evidence)`.
+This is an additive v3 helper, not a callback table change. The reader has
+the same exact-length contract as the bootstrap reader. The caller must
+pin the same timeline, generation and immutable byte range used for recovery.
+Do not supply the physical length of a native file as the durable end.
+
+The [helper](../../postgres/src/backend/access/transam/walstorage.c) returns
+`WalStorageEvidence` with the last complete record's start and either:
+
+- `WAL_STORAGE_COMPLETE`: the insertion and record ends both match the
+  durable end. The remaining evidence fields are zero.
+- `WAL_STORAGE_INCOMPLETE`: the rejected record's start, `total_len`
+  (zero only when fewer than four record bytes exist) and the first
+  unavailable LSN. Combine these with the original recovery result,
+  including its aborted-record and continuation positions.
+
+An inconsistent or unverifiable result is fatal. The helper does not
+choose a new insertion point, perform redo, or modify the snapshot. The
+Rust provider accepts **only complete** evidence for the fresh checkpoint.
+See [end validation](recovery.md#validating-the-end-of-wal) for the
+distinction between the PG19 tests and enabled IPC behavior.
 
 ## Testing the native provider
 
@@ -167,8 +217,9 @@ make -j2 -C src/test/modules/test_wal_storage check
 The [test module](../../postgres/src/test/modules/test_wal_storage)
 uses backend-local counters in a disposable cluster. It exercises
 registration errors, partial pages, segment completion, buffered writes,
-flush-only requests, checkpoint reads, crash recovery and missing or
-duplicate delegation. To test the
+flush-only requests, checkpoint reads, crash recovery, complete and
+interrupted snapshots, CRC failures and missing or duplicate delegation.
+To test the
 native path, run `make -j2 check MAX_CONNECTIONS=4` with and without
 the build flag. To run the same regressions with pass-through enabled,
 use the enabled build and set `TEMP_CONFIG` to the absolute path of a
@@ -177,21 +228,23 @@ pass `EXTRA_INSTALL=src/test/modules/test_wal_storage` to `make check`.
 
 ## Initial provider contract
 
-Only these five operations are needed for the first external milestone
-(semantics, not a final C ABI):
+These six logical operations are required for the first external
+milestone. All calls after `start` are scoped to its store, generation,
+timeline and pinned service incarnation (semantics, not a final C ABI):
 
 | Operation | Contract |
 | --- | --- |
-| `start(binding_or_bootstrap, expected_generation, owner)` | Conditionally acquire [exclusive ownership](recovery.md#binding-and-ownership) once per server generation. Return the new generation, retained range and fixed recovery durable end. Never evict a live owner. |
-| `write(tli, segno, offset, bytes)` | Accept the exact next range within one segment. Success means all bytes are owned by the service, not necessarily durable. |
-| `flush(tli, end_lsn)` | Make the contiguous stream through the exclusive end durable and recoverable, including segment metadata. Covers writes by all PostgreSQL processes. |
-| `read(tli, segno, offset, length)` | Return exact stored bytes, distinguishing the known end of WAL from a hole, corruption or I/O failure. |
-| `resume(tli, expected_durable_end, end_lsn, stop_reason)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) for the current generation and recovery snapshot. Reject stale or unexplained tail changes. This is not a general truncate operation. |
+| `start(binding_or_bootstrap, expected_generation, owner)` | Acquire [exclusive ownership](recovery.md#binding-and-ownership). Return generation, pinned segment snapshot `S`, last barrier receipt and startup ticket. Never evict a live owner. |
+| `write(tli, segno, offset, bytes, zero_suffix_len)` | Write at the given offset in one segment. Optionally zero the unused suffix of the final page explicitly. Overlaps are legal subject to [prefix protection](wal-storage.md#crash-safe-offset-writes). Acknowledge the actual range, not a new append cursor. |
+| `flush(tli, through_lsn)` | Make all preceding writes across clients and the associated metadata durable. Return the published version and covered PG flush position. |
+| `read(tli, segno, offset, length)` | Read exactly from the selected segment image, including initialized zeros. Return coverage separately. Distinguish an unallocated segment from an I/O or integrity error. |
+| `resume(tli, snapshot_id, protect_before, ticket)` | Once per generation, release the recovery read phase and grant write access. `protect_before` is PG's [validated insertion LSN](recovery.md#validating-the-end-of-wal). Do not change segment contents or publish a new flush position. |
+| `remove(tli, segno)` | Durably retire one [PG-selected obsolete segment](wal-access-paths.md#checkpoints-retention-and-recycling). Confirm its identity and the new oldest retained segment. Physical reuse is private to the service. |
 
 For [first start](recovery.md#first-start-bootstrap), `start` accepts an
 explicit bootstrap request with validated source metadata and an expectation
 of an unclaimed target, not a wildcard generation. Import and verification
-are phases of this operation, not normal WAL writes or a sixth callback.
+are phases of this operation, not normal WAL writes or extra callbacks.
 An existing binding always requires its recorded generation.
 
 `start` is not a client connection. The fork also invokes a
@@ -204,8 +257,38 @@ Core retains segment arithmetic, switch records, checkpoint triggers, WAL
 statistics and publication of shared write/flush positions. Move file
 creation, preallocation, close, recycling and directory scans behind the
 native path where applicable. The external store creates segments on first
-write and initially retains all of them. Do not infer retention from an
-empty `pg_wal`. The service must never evict WAL autonomously to free space.
+write and retains them until an explicit `remove`. Do not infer retention
+from an empty `pg_wal`. The service must never evict WAL autonomously.
+
+### External dispatch (proposed)
+
+Add a versioned external provider contract rather than changing v3
+delegation semantics. Select the route once per server generation after
+checking the guard and provider capabilities. All processes inherit the
+same route; no per-request choice or fallback. Reject incomplete callback
+sets before import. Expose checked completions, not `void` callbacks that
+can silently skip I/O. Keep the v3 native delegation checks intact.
+
+| PG19 path | External behavior |
+| --- | --- |
+| Startup | Establish the [pinned snapshot](ipc.md#external-service-protocol-proposed) before user processes access WAL. Use `BaseInit()` only for process-local attachment. |
+| `XLogPageRead()` | Dispatch **before** `WaitForWALToBecomeAvailable()` or file selection. No `readFile`, `ws_file`, archive lookup or native retry. Initialize timeline-1 history and maintain page offset, reader timeline and read accounting. |
+| `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
+| `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |
+| `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
+| `RemoveOldXlogFiles()` | Keep PG's cutoff calculation. Replace the local scan and unlink/recycle loop with ordered `remove` calls from the provider's oldest retained segment. Update removal accounting only on durable confirmation. |
+| Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
+
+For an existing segment, request a full `XLOG_BLCKSZ` page at its
+file offset, even across the last flush LSN. The service returns the
+actual image. PG uses coverage to distinguish record bytes from unused
+space: do not let a split header or payload borrow zeros to appear complete.
+Preserve normal PG handling of switch padding. Nonblocking prefetch may
+return `XLREAD_WOULDBLOCK`; it is not a stop. Preserve the attempted
+position through deferred errors. Only sequential end discovery may stop
+at proven unused space or an unallocated next segment. Missing required
+WAL, short responses, changed snapshots and corrupt records are fatal.
+The narrow v3 bootstrap reader is not this route.
 
 ## Extending the contract
 
@@ -220,9 +303,9 @@ to the native provider for an externally bound cluster.
 | --- | --- |
 | Inventory | Look up a segment or enumerate a consistent range by timeline, including valid length, completion state and oldest retained segment. |
 | Read handles | Pin a segment generation and readable range, read by offset, release on close, error or client death. A handle is opaque, not an OS descriptor. |
-| Retention | Retire eligible identities, report actual removals and reclaim bytes only after pins drain. Allocation, preallocation and physical reuse are provider choices. |
+| Multi-timeline retention | Extend single-timeline removal to timeline-specific horizons, archive completion and concurrent reader pins. |
 | Timeline branch | Atomically install a child timeline's inherited prefix at a fork LSN without mutating the parent. |
-| Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Do not turn ordinary primary writes into random overwrites. |
+| Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Offset-write authority on a primary does not authorize replacing segment history. |
 | Export | Stream a pinned range to a consumer or materialize a temporary standard segment for a path-only interface. Build on reads rather than requiring a second storage engine. |
 
 Open, close, create, copy, rename, truncate and unlink in the native path

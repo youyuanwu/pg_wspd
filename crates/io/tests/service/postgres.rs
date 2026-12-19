@@ -7,7 +7,9 @@ use std::{
 };
 
 use super::{Fixture, START, Service};
-use pg_wspd_protocol::{Client, Identity, Operation, Progress, Server, Stage, StageMode};
+use pg_wspd_protocol::{
+    Binding, Client, Grant, Identity, Operation, Progress, Server, StageMode, publish_record,
+};
 
 const STATUS: &str = "SELECT server_id, written_end::pg_lsn - '0/0'::pg_lsn, \
     durable_end::pg_lsn - '0/0'::pg_lsn FROM pg_wspd_ipc_status()";
@@ -61,20 +63,17 @@ impl Postgres<'_> {
     }
 }
 
-fn staging_service(root: &Path) -> Service {
+pub(super) fn staging_service(root: &Path) -> Service {
     let ipc = root.join("ipc");
     let child = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
         .arg("stage")
         .arg(root.join("target"))
         .arg("--ipc-dir")
         .arg(&ipc)
-        .args(["--store-id", "41", "--capacity-bytes", "33554432"])
+        .args(["--capacity-bytes", "33554432"])
         .spawn()
         .unwrap();
-    let identity = Identity {
-        store_id: 41,
-        ..Default::default()
-    };
+    let identity = Identity::default();
     let mut service = Service {
         child,
         ipc,
@@ -120,7 +119,6 @@ fn init_bootstrap(root: &Path, size: u32) {
              unix_socket_directories = '{}'
              shared_preload_libraries = 'pg_wspd'
              pg_wspd.ipc_directory = '{}/ipc'
-             pg_wspd.store_id = '41'
              max_wal_senders = 0
              max_replication_slots = 0
              wal_level = minimal
@@ -176,11 +174,11 @@ fn rejects_invalid_bootstrap_sources_and_populated_targets() {
     pg.start_with(bootstrap, Some("bootstrap target is not empty"));
     assert_eq!(fs::read(&sentinel).unwrap(), b"existing");
     assert_eq!(fs::read(&file).unwrap(), bytes);
-    assert!(!data.join("pg_wspd.stage.pending").exists());
+    assert!(!data.join("pg_wspd.binding.pending").exists());
     fs::remove_file(sentinel).unwrap();
     pg.start_with(bootstrap, None);
     run(pg.ctl().args(["-m", "fast", "stop"]));
-    fs::remove_file(data.join("pg_wspd.stage")).unwrap();
+    fs::remove_file(data.join("pg_wspd.binding")).unwrap();
     pg.start_with(bootstrap, Some("bootstrap requires a fresh initdb cluster"));
 }
 
@@ -196,8 +194,9 @@ fn only_resumes_a_matching_pending_import() {
 
     // Simulate a service that accepted the reservation, then failed on the
     // first upload. No special failure path is needed in the extension.
-    let mut server = Server::bind_stage(&ipc, 41).unwrap();
+    let mut server = Server::bind_stage(&ipc).unwrap();
     let mut prefix = Vec::new();
+    let mut progress = Progress::default();
     std::thread::scope(|scope| {
         let startup = scope.spawn(|| pg.start_with(bootstrap, Some("interrupted upload")));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -205,14 +204,22 @@ fn only_resumes_a_matching_pending_import() {
             assert!(Instant::now() < deadline);
             if !server
                 .serve_one(|request| match request {
-                    Operation::Stage {
-                        stage,
-                        mode: StageMode::Create,
-                    } => Ok(Progress {
-                        start_lsn: stage.start(),
-                        written_end: stage.start(),
-                        durable_end: stage.start(),
-                    }),
+                    Operation::Stage { start, grant } => {
+                        assert_eq!(start.mode, StageMode::Create);
+                        *grant = Grant {
+                            store_id: 41,
+                            generation: 1,
+                            transition: 100,
+                        };
+                        let lsn = start.binding.stage.start();
+                        progress = Progress {
+                            start_lsn: lsn,
+                            written_end: lsn,
+                            durable_end: lsn,
+                        };
+                        Ok(progress)
+                    }
+                    Operation::Confirm { transition: 100 } => Ok(progress),
                     Operation::Write { bytes, .. } => {
                         prefix.extend_from_slice(bytes);
                         Err(std::io::Error::other("interrupted upload"))
@@ -226,30 +233,54 @@ fn only_resumes_a_matching_pending_import() {
         }
         startup.join().unwrap();
     });
+    let pending = path.join("data/pg_wspd.binding.pending");
+    let plan = Binding::load(&pending).unwrap().unwrap();
+    assert_eq!(plan.stage.identity.generation, 1);
+    // A matching pending upload must re-read the prefix, not append over it.
+    progress.written_end += prefix.len() as u64;
+    std::thread::scope(|scope| {
+        let startup =
+            scope.spawn(|| pg.start_with(bootstrap, Some("staged WAL differs from source")));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut checked = false;
+        while !checked {
+            assert!(Instant::now() < deadline);
+            if !server
+                .serve_one(|request| {
+                    match request {
+                        Operation::Stage { start, grant } => {
+                            assert_eq!(start.mode, StageMode::Continue);
+                            assert_eq!(start.binding, plan);
+                            *grant = Grant {
+                                store_id: 41,
+                                generation: 2,
+                                transition: 101,
+                            };
+                        }
+                        Operation::Confirm { transition: 101 } => (),
+                        Operation::Read { lsn, out } => {
+                            assert_eq!(lsn, progress.start_lsn);
+                            out.copy_from_slice(&prefix);
+                            out[0] ^= 1;
+                            checked = true;
+                        }
+                        _ => panic!("unexpected staging operation"),
+                    }
+                    Ok(progress)
+                })
+                .unwrap()
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        startup.join().unwrap();
+    });
     drop(server);
-    let pending = path.join("data/pg_wspd.stage.pending");
-    let plan = Stage::load(&pending).unwrap().unwrap();
+    let updated = Binding::load(&pending).unwrap().unwrap();
+    assert_eq!(updated.stage.identity.generation, 2);
     let _service = staging_service(path);
     pg.start_with(bootstrap, Some("missing or mismatched bootstrap claim"));
-    assert_eq!(Stage::load(&pending).unwrap(), Some(plan));
-
-    // Restore the matching service-side claim with an accepted prefix.
-    let (mut uploader, _) =
-        Client::stage(&ipc, plan, StageMode::Create, super::TIMEOUT, None, |_| {
-            std::thread::sleep(Duration::from_millis(1));
-            Ok(())
-        })
-        .unwrap();
-    uploader.write(plan.start(), &prefix).unwrap();
-    pg.start_with(bootstrap, None);
-    assert!(!pending.exists());
-    assert_eq!(
-        Stage::load(&path.join("data/pg_wspd.stage")).unwrap(),
-        Some(plan)
-    );
-    assert_eq!(uploader.status().unwrap().durable_end, plan.end);
-    assert!(uploader.flush(plan.end).is_err());
-    run(pg.ctl().args(["-m", "fast", "stop"]));
+    assert_eq!(Binding::load(&pending).unwrap(), Some(updated));
 }
 
 #[test]
@@ -270,16 +301,15 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let service = staging_service(path);
     let pg = Postgres(path);
     let bootstrap = "pg_wspd.bootstrap=on";
-    let marker = data.join("pg_wspd.stage");
-    pg.start_with("pg_wspd.bootstrap=off", Some("pg_wspd.generation"));
-    assert!(!marker.exists() && !path.join("target/claim").exists());
+    let marker = data.join("pg_wspd.binding");
+    pg.start_with("pg_wspd.bootstrap=off", Some("pg_wspd.store_id"));
+    assert!(!marker.exists() && !path.join("target/owner").exists());
     pg.start_with(bootstrap, None);
-    run(pg.psql().args([
-        "-c",
-        "CREATE EXTENSION pg_wspd; CREATE TABLE committed AS SELECT 42 AS i;",
-    ]));
-    let plan = Stage::load(&marker).unwrap().unwrap();
-    assert_eq!(Stage::load(&path.join("target/claim")).unwrap(), Some(plan));
+    run(pg.psql().args(["-c", "CREATE EXTENSION pg_wspd"]));
+    let first = Binding::load(&marker).unwrap().unwrap();
+    let plan = first.stage;
+    assert_ne!(plan.identity.store_id, 0);
+    assert_eq!(plan.identity.generation, 1);
     let end = (plan.end - plan.start()) as usize;
     assert!(end > 0 && end < original.len());
     let staged = path.join("target/snapshot/pg_wal");
@@ -295,13 +325,63 @@ fn stages_initdb_once_and_keeps_native_wal() {
     ]));
     assert!(dump.contains("CHECKPOINT_SHUTDOWN"), "{dump}");
     assert_eq!(run(pg.psql().args(["-c", "SELECT record_end::pg_lsn = durable_end::pg_lsn FROM pg_wspd_recovery_stats(), pg_wspd_ipc_status()"])), "t");
+    let decoded = format!(
+        "staged WAL records over IPC through shutdown checkpoint 0/{:08X} ending at 0/{:08X}",
+        plan.checkpoint, plan.end
+    );
+    let log = path.join("postgres.log");
+    assert!(fs::read_to_string(&log).unwrap().contains(&decoded));
+    let startup_read = format!(
+        "pg_wspd startup reading fresh checkpoint 0/{:08X} over IPC",
+        plan.checkpoint
+    );
+    assert!(fs::read_to_string(&log).unwrap().contains(&startup_read));
+    let resumed = format!(
+        "pg_wspd confirmed fresh WAL recovery end 0/{:08X} over IPC",
+        plan.end
+    );
+    assert!(fs::read_to_string(&log).unwrap().contains(&resumed));
+    assert_eq!(
+        run(pg.psql().args([
+            "-c",
+            "SELECT checkpoint_pages > 0 FROM pg_wspd_recovery_stats()"
+        ])),
+        "t"
+    );
+    // Let PostgreSQL recycle the original segment. The bound reader must
+    // still decode that checkpoint, not the newer native recovery checkpoint.
+    run(pg.psql().args(["-c", "SELECT pg_switch_wal(); CHECKPOINT"]));
+    assert!(!native.exists());
+    run(pg
+        .psql()
+        .args(["-c", "CREATE TABLE committed AS SELECT 42 AS i"]));
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     drop(service);
     let service = staging_service(path);
-    pg.start_with(bootstrap, None);
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    pg.start_with("pg_wspd.bootstrap=off", None);
+    assert!(fs::read_to_string(&log).unwrap()[offset..].contains(&decoded));
+    assert!(
+        !fs::read_to_string(&log).unwrap()[offset..].contains("startup reading fresh checkpoint")
+    );
     assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
-    assert_eq!(Stage::load(&marker).unwrap(), Some(plan));
+    let second = Binding::load(&marker).unwrap().unwrap();
+    assert_eq!(second.stage.identity.store_id, plan.identity.store_id);
+    assert_eq!(second.stage.token, plan.token);
+    assert_eq!(second.stage.identity.generation, 2);
+    assert_ne!(second.transition, first.transition);
     assert_eq!(fs::read(staged.join(name)).unwrap(), bytes);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    publish_record(&marker, &first).unwrap();
+    pg.start_with(bootstrap, Some("stale or mismatched WAL binding"));
+    publish_record(&marker, &second).unwrap();
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    pg.start_with(bootstrap, None);
+    let restarted = fs::read_to_string(&log).unwrap();
+    assert!(restarted[offset..].contains(&decoded));
+    assert!(!restarted[offset..].contains("startup reading fresh checkpoint"));
+    assert_eq!(restarted.matches(&resumed).count(), 1);
+    assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
     run(pg.ctl().args(["-m", "fast", "stop"]));
     drop(service);
     fs::rename(path.join("target"), path.join("saved")).unwrap();
@@ -309,6 +389,228 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let _empty = staging_service(path);
     pg.start_with(bootstrap, Some("missing or mismatched bootstrap claim"));
     assert!(fs::read_dir(path.join("target")).unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn startup_reads_without_a_descriptor_but_requires_native_wal_before_writing() {
+    withheld_bootstrap(
+        false,
+        false,
+        "pg_wspd cannot resume native WAL after bootstrap",
+    );
+    withheld_bootstrap(
+        true,
+        false,
+        "bootstrap insertion page differs from verified WAL",
+    );
+    withheld_bootstrap(false, true, "staged WAL range changed during recovery");
+}
+
+fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let control = run(Command::new("pg_controldata").env("LC_ALL", "C").arg(&data));
+    let name = control
+        .lines()
+        .find_map(|line| line.strip_prefix("Latest checkpoint's REDO WAL file:"))
+        .unwrap()
+        .trim();
+    let native = data.join("pg_wal").join(name);
+    let hidden = path.join("withheld");
+    let pg = Postgres(path);
+    let mut server = Server::bind_stage(path.join("ipc")).unwrap();
+    let mut wal = Vec::new();
+    let mut progress = Progress::default();
+    let mut last_page_reads = 0;
+    let mut prepared = None;
+    let mut resumed = false;
+    std::thread::scope(|scope| {
+        let startup = scope.spawn(|| pg.start_with("pg_wspd.bootstrap=on", Some(expected)));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !startup.is_finished() {
+            assert!(Instant::now() < deadline);
+            if !server
+                .serve_one(|request| {
+                    match request {
+                        Operation::Stage { start, grant } => {
+                            assert_eq!(start.mode, StageMode::Create);
+                            *grant = Grant {
+                                store_id: 41,
+                                generation: 1,
+                                transition: 100,
+                            };
+                            let start_lsn = start.binding.stage.start();
+                            progress = Progress {
+                                start_lsn,
+                                written_end: start_lsn,
+                                durable_end: start_lsn,
+                            };
+                        }
+                        Operation::Confirm { .. } => (),
+                        Operation::Write { lsn, bytes } => {
+                            assert_eq!(lsn, progress.written_end);
+                            wal.extend_from_slice(bytes);
+                            progress.written_end += bytes.len() as u64;
+                        }
+                        Operation::Flush { through } => {
+                            assert_eq!(through, progress.written_end);
+                            progress.durable_end = through;
+                        }
+                        Operation::PrepareResume { end, ticket } => {
+                            assert_eq!(end, progress.durable_end);
+                            prepared = Some(ticket);
+                        }
+                        Operation::Resume { end, ticket } => {
+                            // Both startup and the independent recovery evidence
+                            // reader must see the final page before handoff.
+                            assert!(last_page_reads >= 2);
+                            assert_eq!(prepared.take(), Some(ticket));
+                            assert_eq!(end, progress.durable_end);
+                            resumed = true;
+                            if change_end {
+                                return Ok(Progress {
+                                    durable_end: end - 1,
+                                    ..progress
+                                });
+                            }
+                        }
+                        Operation::Attach => {
+                            // The postmaster has finished import and independent validation.
+                            // Withhold only this disposable cluster's source before startup.
+                            if !hidden.exists() {
+                                assert!(data.join("pg_wspd.binding").exists());
+                                fs::rename(&native, &hidden).unwrap();
+                            }
+                        }
+                        Operation::Read { lsn, out } => {
+                            let offset = (lsn - progress.start_lsn) as usize;
+                            out.copy_from_slice(&wal[offset..offset + out.len()]);
+                            if hidden.exists() && offset + out.len() == wal.len() {
+                                assert!(!native.exists());
+                                if corrupt {
+                                    out[0] ^= 1;
+                                }
+                                last_page_reads += 1;
+                            }
+                        }
+                        _ => panic!("unexpected bootstrap operation"),
+                    }
+                    Ok(progress)
+                })
+                .unwrap()
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        startup.join().unwrap();
+    });
+    assert!(last_page_reads > 0 && !native.exists());
+    assert_eq!(resumed, !corrupt);
+    fs::rename(hidden, native).unwrap();
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn staged_reader_rejects_invalid_ipc_pages() {
+    enum Fault {
+        Checksum,
+        Read,
+        DurableEnd,
+    }
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let pg = Postgres(path);
+    let service = staging_service(path);
+    pg.start_with("pg_wspd.bootstrap=on", None);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    drop(service);
+
+    let marker = path.join("data/pg_wspd.binding");
+    let directory = path.join("target/snapshot/pg_wal");
+    let segment = fs::read_dir(directory).unwrap().next().unwrap().unwrap();
+    let bytes = fs::read(segment.path()).unwrap();
+    let mut server = Server::bind_stage(path.join("ipc")).unwrap();
+    for (fault, expected) in [
+        (Fault::Checksum, "incorrect resource manager data checksum"),
+        (Fault::Read, "injected staged page failure"),
+        (
+            Fault::DurableEnd,
+            "staged WAL range changed during recovery",
+        ),
+    ] {
+        let binding = Binding::load(&marker).unwrap().unwrap();
+        let stage = binding.stage;
+        let progress = Progress {
+            start_lsn: stage.start(),
+            written_end: stage.end,
+            durable_end: stage.end,
+        };
+        // Supply the original bytes to the independent range checksum pass.
+        // Only the decoder's second pass sees the fault.
+        let mut checksum_done = false;
+        let mut injected = false;
+        std::thread::scope(|scope| {
+            let startup = scope.spawn(|| pg.start_with("pg_wspd.bootstrap=off", Some(expected)));
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !startup.is_finished() {
+                assert!(Instant::now() < deadline);
+                if !server
+                    .serve_one(|request| {
+                        match request {
+                            Operation::Stage { start, grant } => {
+                                assert_eq!(start.mode, StageMode::Verify);
+                                assert_eq!(start.binding, binding);
+                                *grant = Grant {
+                                    store_id: stage.identity.store_id,
+                                    generation: stage.identity.generation + 1,
+                                    transition: binding.transition.checked_add(1).unwrap_or(1),
+                                };
+                            }
+                            Operation::Confirm { .. } => (),
+                            Operation::Read { lsn, out } => {
+                                let end = lsn + out.len() as u64;
+                                assert!(lsn >= stage.start() && end <= stage.end);
+                                let offset = (lsn - stage.start()) as usize;
+                                out.copy_from_slice(&bytes[offset..offset + out.len()]);
+                                if checksum_done && (lsn..end).contains(&stage.checkpoint) {
+                                    injected = true;
+                                    match fault {
+                                        Fault::Read => {
+                                            return Err(std::io::Error::other(
+                                                "injected staged page failure",
+                                            ));
+                                        }
+                                        Fault::DurableEnd => {
+                                            return Ok(Progress {
+                                                durable_end: stage.end - 1,
+                                                ..progress
+                                            });
+                                        }
+                                        Fault::Checksum => {
+                                            // Change the transaction ID without updating the record CRC.
+                                            out[(stage.checkpoint - lsn) as usize + 4] ^= 1;
+                                        }
+                                    }
+                                }
+                                checksum_done |= end == stage.end;
+                            }
+                            _ => panic!("unexpected operation during read-only validation"),
+                        }
+                        Ok(progress)
+                    })
+                    .unwrap()
+                {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            startup.join().unwrap();
+        });
+        assert!(injected);
+    }
 }
 
 impl Postgres<'_> {
@@ -405,29 +707,7 @@ fn pins_service_across_backends_and_fences_on_failure() {
         .arg("CREATE EXTENSION pg_wspd; CHECKPOINT;"));
     let expected = format!("{}|{START}|{START}", service.client().server_id());
 
-    // Force a shared-memory reset without restarting the postmaster.
-    let mut victim = pg.session(&expected);
-    writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
-    let mut pid = String::new();
-    BufReader::new(victim.stdout.as_mut().unwrap())
-        .read_line(&mut pid)
-        .unwrap();
-    let pid: i32 = pid.trim().parse().unwrap();
-    assert!(pid > 1);
-    let log = path.join("postgres.log");
-    let offset = fs::metadata(&log).unwrap().len() as usize;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    victim.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let text = fs::read_to_string(&log).unwrap();
-        if text[offset..].contains("database system is ready to accept connections") {
-            assert!(text[offset..].contains("all server processes terminated; reinitializing"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "{text}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crash_backend(&pg, &expected);
     let session = pg.session(&expected);
     assert_eq!(run(pg.psql().arg("-c").arg(STATUS)), expected);
 
@@ -454,4 +734,87 @@ fn pins_service_across_backends_and_fences_on_failure() {
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+fn crash_backend(pg: &Postgres<'_>, expected: &str) {
+    let mut victim = pg.session(expected);
+    writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
+    let mut pid = String::new();
+    BufReader::new(victim.stdout.as_mut().unwrap())
+        .read_line(&mut pid)
+        .unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    assert!(pid > 1);
+    let log = pg.0.join("postgres.log");
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    victim.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if text[offset..].contains("database system is ready to accept connections") {
+            assert!(text[offset..].contains("all server processes terminated; reinitializing"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn fences_generations_and_recovers_an_interrupted_transfer() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let marker = data.join("pg_wspd.binding");
+    let service = staging_service(path);
+    let bootstrap = "pg_wspd.bootstrap=on";
+    pg.start_with(bootstrap, None);
+    run(pg.psql().args(["-c", "CREATE EXTENSION pg_wspd"]));
+    let first = Binding::load(&marker).unwrap().unwrap();
+    let mut stale = Client::connect(&service.ipc, first.stage.identity, super::TIMEOUT).unwrap();
+    assert!(stale.status().is_ok());
+    let expected = run(pg.psql().args(["-c", STATUS]));
+    crash_backend(&pg, &expected);
+    let second = Binding::load(&marker).unwrap().unwrap();
+    assert_eq!(second.stage.identity.generation, 2);
+    assert_eq!(
+        stale.status().unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    assert!(Client::connect(&service.ipc, first.stage.identity, super::TIMEOUT).is_err());
+    assert_eq!(run(pg.psql().args(["-c", STATUS])), expected);
+    let mut previous =
+        Client::connect(&service.ipc, second.stage.identity, super::TIMEOUT).unwrap();
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    assert!(previous.status().is_err(), "dead owner still served");
+
+    // Prevent local publication after the service persists its proposal.
+    let blocked = data.join("pg_wspd.binding.next");
+    fs::create_dir(&blocked).unwrap();
+    pg.start_with(bootstrap, Some("pg_wspd bootstrap failed"));
+    assert_eq!(Binding::load(&marker).unwrap(), Some(second));
+    assert!(Client::connect(&service.ipc, second.stage.identity, super::TIMEOUT).is_err());
+    fs::remove_dir(blocked).unwrap();
+    drop(previous);
+    drop(stale);
+    drop(service);
+    let _service = staging_service(path);
+    pg.start_with(bootstrap, None);
+    let third = Binding::load(&marker).unwrap().unwrap();
+    assert_eq!(third.stage.identity.generation, 3);
+    assert_eq!(third.stage.identity.store_id, first.stage.identity.store_id);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+
+    let copy = path.join("copy");
+    fs::create_dir(&copy).unwrap();
+    run(Command::new("cp")
+        .arg("-a")
+        .arg(&data)
+        .arg(copy.join("data")));
+    Postgres(&copy).start_with(bootstrap, Some("WAL binding does not match this cluster"));
+    assert_eq!(Binding::load(&marker).unwrap(), Some(third));
 }

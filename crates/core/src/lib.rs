@@ -5,6 +5,7 @@ use pgrx::{PgMemoryContexts, prelude::*};
 
 mod bootstrap;
 mod ipc;
+mod reader;
 
 pgrx::pg_module_magic!(name, version);
 
@@ -99,6 +100,9 @@ unsafe extern "C-unwind" fn read_wal(request: *const pg_sys::WalStorageRead) {
 unsafe extern "C-unwind" fn finish_recovery(result: *const pg_sys::WalStorageRecovery) {
     let result = unsafe { &*result };
     let stats = shared();
+    if let Some(probe) = &stats.probe {
+        probe.finish_recovery(result);
+    }
     stats.record_end.store(result.record_end, Relaxed);
     stats.insert_lsn.store(result.insert_lsn, Relaxed);
     stats.aborted_record.store(result.aborted_record, Relaxed);

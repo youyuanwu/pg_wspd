@@ -1,4 +1,4 @@
-//! Version 2 has a separate little-endian manifest and native WAL segments.
+//! Version 3 adds the upper 64 bits of the store ID before the manifest CRC.
 
 use std::{
     fs::File,
@@ -8,8 +8,8 @@ use std::{
 
 use super::StoreConfig;
 
-const MAGIC: &[u8; 8] = b"WSPD0002";
-const MANIFEST_SIZE: usize = 68;
+const V2_SIZE: usize = 68;
+const V3_SIZE: usize = 76;
 
 pub(super) fn corrupt(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -25,10 +25,11 @@ pub(super) fn read_exact(file: &File, offset: u64, bytes: &mut [u8]) -> io::Resu
     })
 }
 
-pub(super) fn manifest(config: StoreConfig, end: u64, prefix_crc: u32) -> [u8; MANIFEST_SIZE] {
-    let mut bytes = [0; MANIFEST_SIZE];
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..16].copy_from_slice(&config.store_id.to_le_bytes());
+pub(super) fn manifest(config: StoreConfig, end: u64, prefix_crc: u32) -> Vec<u8> {
+    let upper = (config.store_id >> 64) as u64;
+    let mut bytes = vec![0; 64];
+    bytes[..8].copy_from_slice(if upper == 0 { b"WSPD0002" } else { b"WSPD0003" });
+    bytes[8..16].copy_from_slice(&(config.store_id as u64).to_le_bytes());
     bytes[16..24].copy_from_slice(&config.system_id.to_le_bytes());
     bytes[24..28].copy_from_slice(&config.timeline.to_le_bytes());
     bytes[28..32].copy_from_slice(&config.segment_size.to_le_bytes());
@@ -37,16 +38,23 @@ pub(super) fn manifest(config: StoreConfig, end: u64, prefix_crc: u32) -> [u8; M
     bytes[44..52].copy_from_slice(&config.capacity_bytes.to_le_bytes());
     bytes[52..60].copy_from_slice(&end.to_le_bytes());
     bytes[60..64].copy_from_slice(&prefix_crc.to_le_bytes());
-    let crc = crc32fast::hash(&bytes[..64]);
-    bytes[64..].copy_from_slice(&crc.to_le_bytes());
+    if upper != 0 {
+        bytes.extend_from_slice(&upper.to_le_bytes());
+    }
+    bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
     bytes
 }
 
 pub(super) fn read_manifest(file: &File, config: StoreConfig) -> io::Result<(u64, u32)> {
-    if file.metadata()?.len() != MANIFEST_SIZE as u64 {
+    let size = if config.store_id > u128::from(u64::MAX) {
+        V3_SIZE
+    } else {
+        V2_SIZE
+    };
+    if file.metadata()?.len() != size as u64 {
         return Err(corrupt("invalid WAL manifest size"));
     }
-    let mut bytes = [0; MANIFEST_SIZE];
+    let mut bytes = vec![0; size];
     read_exact(file, 0, &mut bytes)?;
     let end = u64::from_le_bytes(bytes[52..60].try_into().unwrap());
     let prefix_crc = u32::from_le_bytes(bytes[60..64].try_into().unwrap());

@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-use pg_wspd_protocol::{Client, Identity, MAX_PAYLOAD, Progress, Stage, StageMode};
+use pg_wspd_protocol::{Binding, Client, Identity, MAX_PAYLOAD, Progress, Stage, StageMode};
 use pgrx::pg_sys;
 
 fn invalid(message: &'static str) -> io::Error {
@@ -174,32 +174,103 @@ fn chunks(
     Ok(hasher.finalize())
 }
 
+/// Published for this shared-memory instance only, never loaded from a binding.
+pub(super) struct FreshCheckpoint {
+    pub stage: Stage,
+    pub ticket: u128,
+    last_page_crc: u32,
+    // The shutdown record may continue into the next segment.
+    native: [Option<(u64, u64)>; 2],
+}
+
+impl FreshCheckpoint {
+    pub fn check_native_segments(&self) -> io::Result<()> {
+        let size = self.stage.identity.segment_size;
+        let first = self.stage.start() / u64::from(size);
+        for (i, &expected) in self.native.iter().enumerate() {
+            let Some(expected) = expected else { continue };
+            let mut path = [0; pg_sys::MAXPGPATH as usize];
+            unsafe {
+                pg_sys::XLogFilePath(
+                    path.as_mut_ptr(),
+                    self.stage.identity.timeline,
+                    first + i as u64,
+                    size as i32,
+                );
+            }
+            let path = unsafe { CStr::from_ptr(path.as_ptr()) };
+            let meta = fs::symlink_metadata(path.to_str().expect("ASCII WAL path"))?;
+            if !meta.is_file()
+                || meta.len() != u64::from(size)
+                || (meta.dev(), meta.ino()) != expected
+            {
+                return Err(invalid(
+                    "verified native WAL segment was replaced or resized",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn read(&self, client: &mut Client, page: u64, bytes: &mut [u8]) -> io::Result<()> {
+        client.read_staged(&self.stage, page, bytes)?;
+        // Startup seeds the first native write with this page's prefix, which
+        // can contain bytes preceding the checkpoint's own record CRC.
+        if self.stage.end - page == bytes.len() as u64
+            && crc32fast::hash(bytes) != self.last_page_crc
+        {
+            return Err(invalid(
+                "bootstrap insertion page differs from verified WAL",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn stage(
-    identity: Identity,
-    connect: impl FnOnce(Stage, StageMode) -> io::Result<(Client, Progress)>,
-) -> io::Result<Client> {
+    mut identity: Identity,
+    allow_create: bool,
+    connect: impl FnOnce(Binding, StageMode, &Path) -> io::Result<(Client, Progress, Binding)>,
+) -> io::Result<(Client, Option<FreshCheckpoint>)> {
     check_profile()?;
     let data = fs::metadata(".")?;
-    let pending = Path::new("./pg_wspd.stage.pending");
-    let completed = Path::new("./pg_wspd.stage");
-    let saved = Stage::load(completed)?;
-    let interrupted = Stage::load(pending)?;
+    let data_dir = Path::new(".");
+    let pending = &data_dir.join(Binding::PENDING);
+    let completed = &data_dir.join(Binding::COMPLETED);
+    if Path::new("pg_wspd.stage").try_exists()?
+        || Path::new("pg_wspd.stage.pending").try_exists()?
+    {
+        return Err(invalid(
+            "legacy staging receipts cannot establish WAL ownership",
+        ));
+    }
+    let saved = Binding::load(completed)?;
+    let interrupted = Binding::load(pending)?;
     if saved.is_some() && interrupted.is_some() {
         return Err(invalid("conflicting bootstrap markers"));
     }
-    if let Some(plan) = saved.or(interrupted)
-        && (plan.identity != identity || plan.device != data.dev() || plan.inode != data.ino())
-    {
-        return Err(invalid("bootstrap marker does not match this cluster"));
+    if let Some(binding) = saved.or(interrupted) {
+        let plan = binding.stage;
+        identity.store_id = plan.identity.store_id;
+        identity.generation = plan.identity.generation;
+        if plan.identity != identity || plan.device != data.dev() || plan.inode != data.ino() {
+            return Err(invalid("WAL binding does not match this cluster"));
+        }
+    } else if !allow_create {
+        return Err(invalid("unbound WAL store requires pg_wspd.bootstrap=on"));
     }
-    if let Some(plan) = saved {
+    if let Some(binding) = saved {
         // Native WAL has moved on. Never compare with or reimport live files.
-        let (mut client, _) = connect(plan, StageMode::Verify)?;
-        let checksum = chunks(plan.start(), plan.end, |lsn, buf| client.read(lsn, buf))?;
+        let plan = binding.stage;
+        let (mut client, _, current) = connect(binding, StageMode::Verify, completed)?;
+        let checksum = chunks(plan.start(), plan.end, |lsn, buf| {
+            client.read_staged(&current.stage, lsn, buf)
+        })?;
         if checksum != plan.checksum {
             return Err(invalid("staged WAL checksum mismatch"));
         }
-        return Ok(client);
+        super::reader::validate(&mut client, current.stage)?;
+        return Ok((client, None));
     }
     if Path::new("postmaster.opts").try_exists()? {
         return Err(invalid("bootstrap requires a fresh initdb cluster"));
@@ -218,22 +289,25 @@ pub(super) fn stage(
     };
     source.validate_inventory(plan)?;
     plan.checksum = chunks(plan.start(), end, |lsn, buf| source.read(lsn, buf))?;
-    let mode = if let Some(previous) = interrupted {
-        plan.token = previous.token;
-        if plan != previous {
+    let (binding, mode) = if let Some(previous) = interrupted {
+        plan.token = previous.stage.token;
+        if plan != previous.stage {
             return Err(invalid("bootstrap WAL changed during import"));
         }
-        StageMode::Continue
+        (previous, StageMode::Continue)
     } else {
         if !unsafe { pg_sys::pg_strong_random((&raw mut plan.token).cast(), size_of::<u128>()) } {
             return Err(io::Error::other("cannot generate bootstrap transition ID"));
         }
-        StageMode::Create
+        (
+            Binding {
+                stage: plan,
+                transition: 0,
+            },
+            StageMode::Create,
+        )
     };
-    let (mut client, progress) = connect(plan, mode)?;
-    if mode == StageMode::Create {
-        plan.save(pending)?;
-    }
+    let (mut client, progress, current) = connect(binding, mode, pending)?;
     let mut remote = vec![0; MAX_PAYLOAD];
     let mut compare = |client: &mut Client, pos, bytes: &[u8]| {
         let read = &mut remote[..bytes.len()];
@@ -254,14 +328,42 @@ pub(super) fn stage(
     if client.flush(end)? != end {
         return Err(invalid("wrong bootstrap WAL flush position"));
     }
+    let last_page = (end - 1) & !(u64::from(pg_sys::XLOG_BLCKSZ) - 1);
+    let mut last_page_crc = crc32fast::Hasher::new();
     let checksum = chunks(plan.start(), end, |pos, bytes| {
         source.read(pos, bytes)?;
+        let skip = last_page.saturating_sub(pos) as usize;
+        if skip < bytes.len() {
+            last_page_crc.update(&bytes[skip..]);
+        }
         compare(&mut client, pos, bytes)
     })?;
     if checksum != plan.checksum {
         return Err(invalid("bootstrap WAL changed during verification"));
     }
+    super::reader::validate(&mut client, current.stage)?;
+    let mut native = [None; 2];
+    for (slot, (_, file)) in native
+        .iter_mut()
+        .zip(source.segments.range(plan.start()..end))
+    {
+        let meta = file.metadata()?;
+        *slot = Some((meta.dev(), meta.ino()));
+    }
+    let mut ticket = 0u128;
+    if !unsafe { pg_sys::pg_strong_random((&raw mut ticket).cast(), size_of::<u128>()) } {
+        return Err(io::Error::other("cannot generate WAL startup ticket"));
+    }
+    client.prepare_resume(&current.stage, ticket)?;
     fs::rename(pending, completed)?;
     File::open(".")?.sync_all()?;
-    Ok(client)
+    Ok((
+        client,
+        Some(FreshCheckpoint {
+            stage: current.stage,
+            ticket,
+            last_page_crc: last_page_crc.finalize(),
+            native,
+        }),
+    ))
 }

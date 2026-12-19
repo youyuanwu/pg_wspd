@@ -2,16 +2,19 @@
 
 use std::{
     cell::Cell,
-    ffi::{CString, OsStr},
+    ffi::{CString, OsStr, c_char, c_int},
     io,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    path::{Path, PathBuf},
+    sync::atomic::{
+        AtomicBool,
+        Ordering::{Relaxed, SeqCst},
+    },
     time::Duration,
 };
 
-use super::{format_lsn, shared};
-use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS};
+use super::{bootstrap, format_lsn, shared};
+use pg_wspd_protocol::{Binding, Client, Identity, MAX_CLIENTS, Start, publish_record};
 use pgrx::{
     guc::{GucContext, GucFlags, GucRegistry, GucSetting},
     prelude::*,
@@ -26,6 +29,7 @@ static GENERATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::
 pub(super) struct Probe {
     identity: Identity,
     server: u128,
+    pub(super) fresh: Option<bootstrap::FreshCheckpoint>,
     fenced: AtomicBool,
 }
 
@@ -64,7 +68,7 @@ pub(super) fn register_settings() {
         GucRegistry::define_string_guc(
             name,
             description,
-            c"Set directory and store ID for bootstrap; also set generation for the standalone probe.",
+            c"Bootstrap negotiates the store ID and generation. Set both only for a standalone probe.",
             setting,
             GucContext::Postmaster,
             GucFlags::default(),
@@ -79,25 +83,33 @@ fn directory() -> PathBuf {
     PathBuf::from(OsStr::from_bytes(path.as_bytes()))
 }
 
-fn id(setting: &GucSetting<Option<CString>>, name: &str) -> u64 {
+fn id<T: std::str::FromStr + Default + PartialEq>(
+    setting: &GucSetting<Option<CString>>,
+    name: &str,
+) -> T {
     setting
         .get()
         .and_then(|v| v.to_str().ok()?.parse().ok())
-        .filter(|&v| v != 0)
+        .filter(|v| *v != T::default())
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.{name} must be a nonzero unsigned integer"))
 }
 
 pub(super) fn init_probe() -> Option<Probe> {
-    let bootstrap = BOOTSTRAP.get();
-    if !bootstrap
+    let bound = [Binding::PENDING, Binding::COMPLETED].iter().any(|path| {
+        Path::new(path)
+            .try_exists()
+            .unwrap_or_else(|e| pg_sys::FATAL!("cannot inspect WAL binding: {e}"))
+    });
+    let staging = BOOTSTRAP.get() || bound;
+    if !staging
         && DIRECTORY.get().is_none()
         && STORE_ID.get().is_none()
         && GENERATION.get().is_none()
     {
         return None;
     }
-    if bootstrap && GENERATION.get().is_some() {
-        pg_sys::FATAL!("pg_wspd.generation cannot be set during bootstrap");
+    if staging && (GENERATION.get().is_some() || STORE_ID.get().is_some()) {
+        pg_sys::FATAL!("pg_wspd.store_id and pg_wspd.generation cannot be set for staging");
     }
     if !unsafe { pg_sys::IsPostmasterEnvironment } {
         pg_sys::FATAL!("pg_wspd IPC probe requires a postmaster");
@@ -107,9 +119,13 @@ pub(super) fn init_probe() -> Option<Probe> {
         pg_sys::FATAL!("pg_wspd IPC probe needs {slots} clients; service limit is {MAX_CLIENTS}");
     }
     let identity = Identity {
-        store_id: id(&STORE_ID, "store_id"),
+        store_id: if staging {
+            0
+        } else {
+            id(&STORE_ID, "store_id")
+        },
         system_id: unsafe { pg_sys::GetSystemIdentifier() },
-        generation: if bootstrap {
+        generation: if staging {
             0
         } else {
             id(&GENERATION, "generation")
@@ -118,21 +134,32 @@ pub(super) fn init_probe() -> Option<Probe> {
         segment_size: unsafe { pg_sys::wal_segment_size } as u32,
         block_size: pg_sys::XLOG_BLCKSZ,
     };
-    let client = if bootstrap {
-        super::bootstrap::stage(identity, |stage, mode| {
-            Client::stage(directory(), stage, mode, TIMEOUT, PIN.get(), wait)
+    let (client, fresh) = if staging {
+        bootstrap::stage(identity, BOOTSTRAP.get(), |binding, mode, path| {
+            let start = Start {
+                binding,
+                mode,
+                pid: std::process::id(),
+                reset: PIN.get().is_some(),
+            };
+            Client::stage(directory(), start, TIMEOUT, PIN.get(), wait, |next| {
+                publish_record(path, &next)
+            })
         })
         .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd bootstrap failed: {e}"))
     } else {
-        Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
-            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"))
+        let client = Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
+            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"));
+        (client, None)
     };
     let server = client.server_id();
+    let identity = client.identity();
     drop(client);
     PIN.set(Some(server));
     Some(Probe {
         identity,
         server,
+        fresh,
         fenced: AtomicBool::new(false),
     })
 }
@@ -160,6 +187,47 @@ fn wait(remaining: Duration) -> io::Result<()> {
 }
 
 impl Probe {
+    pub(super) fn finish_recovery(&self, result: &pg_sys::WalStorageRecovery) {
+        let Some(fresh) = &self.fresh else { return };
+        let stage = &fresh.stage;
+        let mut evidence = pg_sys::WalStorageEvidence::default();
+        unsafe {
+            pg_sys::WalStorageValidateRecovery(stage.end, Some(read_bootstrap), &mut evidence);
+        }
+        if result.tli != stage.identity.timeline
+            || evidence.stop != pg_sys::WalStorageStop::WAL_STORAGE_COMPLETE
+            || evidence.previous_record != stage.checkpoint
+        {
+            pg_sys::FATAL!("pg_wspd recovery did not end at the fresh shutdown checkpoint");
+        }
+        self.execute(|client| client.resume_checkpoint(stage, fresh.ticket));
+        // Native writes can create a missing segment. Do not resume into a hole.
+        if let Err(error) = fresh.check_native_segments() {
+            pg_sys::FATAL!("pg_wspd cannot resume native WAL after bootstrap: {error}");
+        }
+        log!(
+            "pg_wspd confirmed fresh WAL recovery end {} over IPC",
+            format_lsn(stage.end)
+        );
+    }
+
+    fn execute<T>(&self, operation: impl FnOnce(&mut Client) -> io::Result<T>) -> T {
+        self.check();
+        let Some(mut client) = CLIENT.take() else {
+            error!("pg_wspd IPC client unavailable; start a new session");
+        };
+        let result = match operation(&mut client) {
+            Ok(result) => result,
+            Err(e) => {
+                drop(client);
+                self.fail(e)
+            }
+        };
+        CLIENT.set(Some(client));
+        self.check();
+        result
+    }
+
     fn check(&self) {
         if self.fenced.load(SeqCst) {
             pg_sys::FATAL!("pg_wspd IPC probe is fenced");
@@ -189,6 +257,39 @@ pub(super) unsafe extern "C-unwind" fn init_process() {
     .unwrap_or_else(|e| probe.fail(e));
     CLIENT.set(Some(client));
     probe.check();
+    if unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_STARTUP
+        && let Some(fresh) = &probe.fresh
+    {
+        unsafe {
+            pg_sys::WalStorageUseBootstrapReader(
+                fresh.stage.checkpoint,
+                fresh.stage.end,
+                Some(read_bootstrap),
+            );
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn read_bootstrap(
+    page: pg_sys::XLogRecPtr,
+    len: c_int,
+    buffer: *mut c_char,
+) -> c_int {
+    let state = shared();
+    let probe = state.probe.as_ref().expect("missing bootstrap client");
+    let fresh = probe.fresh.as_ref().expect("missing fresh WAL checkpoint");
+    // Core supplies an initialized page and asks for exactly the valid prefix.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len as usize) };
+    probe.execute(|client| fresh.read(client, page, bytes));
+    state.recovery_pages.fetch_add(1, Relaxed);
+    if state.checkpoint_pages.fetch_add(1, Relaxed) == 0 {
+        log!(
+            "pg_wspd startup reading fresh checkpoint {} over IPC",
+            format_lsn(fresh.stage.checkpoint)
+        );
+    }
+    len
 }
 
 #[pg_guard]
@@ -209,19 +310,7 @@ fn pg_wspd_ipc_status() -> TableIterator<
     let Some(probe) = &shared().probe else {
         error!("pg_wspd IPC probe is disabled");
     };
-    probe.check();
-    let Some(mut client) = CLIENT.take() else {
-        error!("pg_wspd IPC client unavailable; start a new session");
-    };
-    let progress = match client.status() {
-        Ok(progress) => progress,
-        Err(e) => {
-            drop(client);
-            probe.fail(e)
-        }
-    };
-    CLIENT.set(Some(client));
-    probe.check();
+    let progress = probe.execute(Client::status);
     TableIterator::once((
         probe.server.to_string(),
         format_lsn(progress.start_lsn),

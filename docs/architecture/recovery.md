@@ -1,32 +1,36 @@
 # Bootstrap and recovery
 
 **Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
-delegates startup page reads to PostgreSQL and reports its recovery
-positions. It can stage a snapshot of the shutdown WAL on first startup.
+supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
+Subsequent startup reads and crash redo still use local files.
 **Local WAL remains authoritative.** The external recovery protocol
-below is not yet enabled: it requires independent evidence of the durable
-end and the reason for a failed record read.
+below is not yet enabled. The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
+and [append-store tail cut](wal-storage.md#recovery-tail-publication) are
+prototype mechanisms. External recovery will use segment images and leave
+the end-of-WAL decision in PostgreSQL.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
 disposable, single-timeline cluster. It uses three
 [provider operations](postgresql-wal-api.md#initial-provider-contract)
-(`start`, `read` and `resume`) to recover from the service's
-[durable end](wal-storage.md#service-and-persistence).
+(`start`, `read` and `resume`) to recover from a pinned set of
+[durable segment images](wal-storage.md#external-segment-semantics).
 
 ## First-start bootstrap
 
-Run native `initdb`, configure the preloaded provider and the
-[external profile](../design.md#external-mode-admission), and provision an
-empty target. Start the service before PostgreSQL today. In proposed
-[managed mode](ipc.md#managed-service-lifecycle), start only PostgreSQL;
-the preloaded extension launches the service in the postmaster before bootstrap.
-Use this same sequence in the [test fixture](../../crates/io/tests/service/postgres.rs).
-There is no offline import command or test-only conversion path.
+Both staging and the [proposed external mode](#external-activation-design-future)
+start with native `initdb`, the preloaded provider, the
+[external profile](../design.md#external-mode-admission) and an empty target.
+Start the service before PostgreSQL. Use the same first-start import in
+tests and deployment, not an offline conversion tool. The modes diverge
+**before the first post-import write**: staging keeps native authority;
+external mode retires native segments and never writes them again.
 
 ### Run the staging prototype
 
 After `just init`, rebuild the extension and service from the same checkout.
-Use a fresh, disposable directory and the repository-local PG19 binaries:
+Use Linux 5.3+ with pidfds, the same user and PID namespace, and `/proc`
+access to the postmaster's working directory. Use a fresh, disposable
+directory and the repository-local PG19 binaries:
 
 ```bash
 just install
@@ -36,13 +40,13 @@ work=$(mktemp -d)
 initdb -D "$work/data" --no-locale --wal-segsize=1
 mkdir -m 700 "$work/ipc" "$work/target"
 target/debug/pg_wspd_io stage "$work/target" --ipc-dir "$work/ipc" \
-    --store-id 41 --capacity-bytes 33554432
+    --capacity-bytes 33554432
 ```
 
 Leave the service running. In a second terminal, use the same `work`
 path and PG19 binaries. Append these settings to `postgresql.conf`,
-substituting the actual absolute paths. Do **not** set `pg_wspd.generation`
-or run `pg_wspd_io init` for this mode.
+substituting the actual absolute paths. Do **not** set `pg_wspd.store_id`
+or `pg_wspd.generation`, or run `pg_wspd_io init` for this mode.
 
 ```ini
 listen_addresses = ''
@@ -57,7 +61,6 @@ summarize_wal = off
 sync_replication_slots = off
 shared_preload_libraries = 'pg_wspd'
 pg_wspd.ipc_directory = '/absolute/path/to/work/ipc'
-pg_wspd.store_id = '41'
 pg_wspd.bootstrap = on
 ```
 
@@ -78,88 +81,208 @@ The snapshot starts at that segment's first byte and ends at the reader's
 aligned `EndRecPtr`. Recycled future files are not appended. The extension
 uploads bounded chunks, flushes, and compares every byte read back over IPC.
 
-The [staging service](../../crates/io/src/stage.rs) owns `target/claim`
-and `target/snapshot/`. PostgreSQL writes `pg_wspd.stage.pending` under
-`PGDATA` before upload, then renames it to `pg_wspd.stage` after verification.
-These are snapshot receipts, **not active cluster bindings**. Matching
-pending imports verify the existing prefix before continuing. One-sided or
-conflicting receipts fail closed. On restart with bootstrap enabled, reuse
-the same target and capacity; the extension verifies the original snapshot
-instead of copying current WAL. Missing or corrupt snapshots stop startup.
+The [staging service](../../crates/io/src/stage.rs) owns `target/owner`
+and `target/snapshot/`. PostgreSQL writes `pg_wspd.binding.pending` under
+`PGDATA` before upload, then renames it to `pg_wspd.binding` after verification.
+This [binding](#binding-and-ownership) covers staging only. It does **not**
+activate external WAL. Matching pending imports verify the existing prefix
+before continuing. One-sided or conflicting records fail closed. Legacy
+`pg_wspd.stage` receipts cannot establish ownership; use a fresh test pair.
+
+On restart, reuse the same service target and capacity. You may turn
+`pg_wspd.bootstrap` off: the preloaded extension detects the binding,
+acquires a new generation and verifies the original snapshot without
+copying current WAL. Missing or corrupt snapshots stop startup.
 
 No local segments are removed. Later PostgreSQL writes and recovery use
 native files only; the snapshot is neither a mirror nor a current backup.
 `CREATE EXTENSION` is for diagnostics only. Stop the service with Ctrl-C
 after PostgreSQL stops. `just test` runs this workflow automatically.
 
+### IPC record validation
+
+After the byte comparison on import, and after the snapshot checksum
+check on each restart, the postmaster runs a separate read-only
+[PG19 WAL reader](../../crates/core/src/reader.rs). Its only page source
+is the pinned IPC client. It never opens a local WAL segment, runs redo
+or moves the service tail. A failed first validation leaves the bootstrap
+binding pending, not complete.
+
+`XLogFindNextRecord` skips any leading continuation from a recycled segment.
+`XLogReadRecord` then checks WAL page headers, record links and CRCs up to
+the original shutdown checkpoint. The callback checks the timeline and
+reports only real bytes from the final partial page. Every reply must
+still describe the bound range and durable end. A failed read, short
+page, invalid record or mismatched checkpoint stops startup.
+
+On success the server log reports the decoded record count, checkpoint
+LSN and aligned end. These match the **staged** snapshot even if native
+WAL has advanced. They are not a recovery decision or authorization to
+resume writes. The [integration tests](../../crates/io/tests/service/postgres.rs)
+exercise recycling of the original native segment and inject a bad record
+CRC, a service read failure and a changed durable end.
+
+### Fresh checkpoint startup
+
+Only the postmaster that just imported and verified the native shutdown
+WAL publishes a fresh checkpoint in shared memory. The startup process
+attaches its own pinned IPC client and registers the
+[bootstrap reader](postgresql-wal-api.md#bootstrap-reader) before checkpoint
+lookup. The log reports `pg_wspd startup reading fresh checkpoint` when
+the first page arrives. This is a real startup read, separate from the
+postmaster's independent record validation above.
+
+The reader supplies only the segment header and pages required by that
+one clean shutdown record, including a continuation if needed. A short
+read, service failure, changed range, wrong timeline or mismatch against
+`pg_control` stops startup without trying local WAL. The extension checks
+the final page prefix against a CRC computed from the verified source:
+PostgreSQL reuses those bytes when it initializes its native write buffer.
+
+Before insertion, `finish_recovery` requests [complete-prefix evidence](postgresql-wal-api.md#recovery-evidence)
+over IPC. It requires the original checkpoint and timeline, matching record
+and insertion ends, and no aborted record or missing continuation.
+The startup process redeems a [one-use ticket](ipc.md#bootstrap-staging-service)
+to confirm that exact end with the service. A changed range, integrity
+failure or lost reply stops startup. This `resume` is **non-mutating**:
+it neither activates the store nor authorizes live writes. The extension
+also checks that the required native segment paths
+still name the same files of the expected size. **Do not remove local WAL.**
+
+An existing completed binding never restores the fresh flag, even with
+`pg_wspd.bootstrap=on`. On a clean restart, crash restart or shared-memory
+reset the postmaster still validates the fixed snapshot via IPC, but
+PostgreSQL reads the current checkpoint and replays WAL from native files.
+
 ### External activation design (future)
 
-`pg_wspd.bootstrap` is a postmaster-only authorization, **off by default**.
-It authorizes one fresh import, not migration of an existing database.
-Neither a clean shutdown nor the presence of `pg_wal` proves that a cluster
-is new. Never infer permission from files, missing metadata or service
-unavailability. Native and pass-through startup remain unchanged.
+Use a core-owned postmaster-only selector (proposed `wal_storage_provider=pg_wspd`)
+and a dedicated [external service](ipc.md#external-service-protocol-proposed).
+For an unbound cluster require **both** this selector and `pg_wspd.bootstrap=on`.
+Core must reject a missing provider even on first start; an extension-only
+GUC could remain an inert placeholder without the preload. The bootstrap
+flag authorizes one fresh import, never migration. A completed staging
+binding is ineligible even if the cluster now reports a clean shutdown:
+the snapshot has no post-bootstrap commits. Use a new `initdb` and a new
+target. No runtime mode switch, downgrade or automatic unbind is supported.
 
-After the postmaster locks `PGDATA` and loads `pg_control`, the extension
-coordinates bootstrap during [shared-memory initialization](wal-storage.md#process-initialization),
-before any WAL users launch. Check admission and resolve the local and
-service states **before** considering the bootstrap flag:
+The fork checks for external state independently of the selector and
+extension. After locking `PGDATA` and loading `pg_control`, the postmaster
+resolves the local and service states during
+[shared-memory initialization](wal-storage.md#process-initialization),
+before launching WAL users. The bootstrap flag cannot override a binding.
 
 | External startup state | Action |
 | --- | --- |
 | Unbound, valid fresh `initdb` WAL, empty unclaimed target | Import only with explicit authorization; otherwise refuse startup. |
 | Unbound, populated or already claimed target | Refuse; never adopt or overwrite it. |
+| Staging binding, pending staging import or staging service | Refuse external mode; never reinterpret a staging receipt. |
 | Matching pending transition | Reconcile only that transition, never start a new import. |
 | Bound, matching initialized store, no local segments | Acquire ownership and recover normally, even if the flag remains on. |
 | Missing service, lost store, unexpected segments, inconsistent or unverifiable state | Refuse startup without fallback or automatic cleanup. |
 
 ### Import and activation
 
-1. PostgreSQL checks the clean shutdown state and validates the checkpoint,
-   required WAL range and shutdown record using PG19 WAL rules. Reject gaps,
-   corruption, `.partial` files and unexplained WAL. Derive the exclusive
-   end from the validated record and alignment, not the preallocated segment
-   length. The extension supplies the system identifier, checkpoint timeline,
-   WAL geometry and physical directory identity; the service supplies the
-   initial generation, not an operator setting.
-2. As part of `start`, exclusively reserve the empty target and durably
-   record a unique pending transition in the store and `PGDATA` before
-   copying bytes. Bind it to the owner, directory, store, cluster, geometry,
-   source segment inventory and validated range. Block native startup,
-   other claimants and ordinary writes during conversion.
-3. The service imports the specified raw byte range into its private store
-   and flushes data and metadata. Verify the durable range byte-for-byte
-   against the source and recheck the checkpoint through the service.
-   Keep local WAL intact until verification succeeds.
-4. Persist the verified binding as pending activation. Retire only the
-   recorded local segments from the active path and sync the affected
-   directories. Preserve `pg_control`, `pg_wal` and its required subdirectories.
-   Commit the matching ownership transition and mark the binding active
-   before launching children. The service is now the only WAL source.
+Two filesystems cannot commit together. Use a unique conversion ID, an
+immutable source inventory and ordered, checksummed phase records. Sync
+each replacement file, rename and parent directory before advancing. Hold
+the data-directory and target locks; do not launch children mid-conversion.
 
-After interruption, verify both transition records and the recorded phase
-under [exclusive ownership](#binding-and-ownership). Recheck already copied
-bytes before continuing; after retirement begins, require the verified
-durable copy and account for every remaining source file. Never replay an
-ambiguous request blindly. A one-sided or conflicting transition blocks
-startup until resolved. A crash reset must not reimport an active store.
+1. **Pending.** Validate fresh timeline-1 shutdown WAL with the native
+   bootstrap reader. Record the control checkpoint, segment identities,
+   sizes, checksums and validated range, distinguishing recycled files
+   from valid bytes. Refuse gaps, `.partial` or unexplained files. Publish
+   the [local guard](#additional-requirements-before-external-activation)
+   before any removal. Reserve the empty store and persist the matching
+   pending identity and generation on both sides before uploading.
+2. **Verified.** Only the importing postmaster may write the agreed
+   range into zero-initialized segments. Flush and read it back byte-for-byte,
+   verify the remaining space is initialized, then decode through the
+   exact shutdown end over IPC. Persist the verified end and checksum on
+   the service, then locally. All native segments are still intact.
+3. **Retiring.** Durably record intent locally before the first unlink.
+   From this point forward only the verified store can supply WAL. Remove
+   only inventoried, unchanged segments, including unused preallocations;
+   sync `pg_wal` and verify no segments remain. Keep `pg_control`,
+   `pg_wal`, `archive_status` and `summaries`. Persist local retirement.
+4. **Active.** The service commits the binding against that retirement
+   receipt, then the postmaster durably marks the local binding active.
+   Enter read-only recovery, **not** normal writing. The import end is
+   the first barrier position, never a file length or permanent ceiling.
+
+On interruption, reacquire [exclusive ownership](#binding-and-ownership).
+Before retirement, verify every source and the accepted upload prefix.
+During retirement, revalidate the entire durable import before continuing;
+only inventoried removals are explainable. An active service and matching
+retired local receipt can finish local activation without another upload.
+Permit only these ordered phase differences for the same conversion.
+Missing records, mismatched IDs, changed files or an uncertain store block
+startup. Never roll back to native WAL or infer completion from an empty
+directory. Never remove external state to retry a failed startup.
 
 ## From native initialization to external writes
 
-1. Resolve [bootstrap or the existing binding](#first-start-bootstrap) and
-   acquire [ownership](#binding-and-ownership) before launching WAL users.
-2. Attach the startup process before `StartupXLOG()` needs its first checkpoint
-   read, without relying on a database connection or `CREATE EXTENSION`.
-3. In [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c),
-   replace the local segment lookup, open/read/close assumptions in
-   `XLogFileReadAnyTLI()` and `XLogPageRead()` for external mode. Read a
-   stable snapshot through the service's durable end. Only the suffix of
-   the final partial page may be zero-filled for the page reader. Never
-   interpret a transport error or missing required bytes as end of WAL.
-4. PostgreSQL validates page headers, record CRCs and checkpoint references,
-   performs normal redo and [validates the end of WAL](#validating-the-end-of-wal).
-   Call `resume` before publishing the new insertion state or writing
-   recovery WAL. Run shutdown checkpoint writes through the same provider.
+The same sequence applies after cutover, clean shutdown, a crash during
+redo, or a postmaster shared-memory reset. The store is **current because
+every post-cutover write goes there**, not because restart copies `pg_wal`.
+
+```text
+postmaster    start(active binding) -> generation G, segment snapshot S, ticket
+startup       read checkpoint and redo pages from S; PostgreSQL determines I
+startup       resume(G, S, protect_before=I, ticket) -> write grant for G
+PostgreSQL    initialize WAL buffers at I; emit any required recovery WAL
+WAL users     write segment offsets; flush before publishing durable progress
+next startup  new generation, latest published images; no native segment lookup
+```
+
+1. **Freeze the files.** Revoke and drain the prior generation, reconcile
+   [durable removals](wal-storage.md#durable-segment-removal), undo unpublished
+   writes and verify the retained images even if the service survived
+   PostgreSQL. Pin snapshot `S` and the service incarnation in shared
+   memory. Do not require the original bootstrap segment after retirement.
+   The binding identifies the store, not the end of WAL.
+   Only startup may redeem the ticket. Early auxiliary processes may
+   attach but cannot write.
+2. **Locate the checkpoint.** In [InitWalRecovery](../../postgres/src/backend/access/transam/xlogrecovery.c),
+   use local `pg_control` to locate the checkpoint **in the service**.
+   Require the expected timeline, system ID, geometry, checkpoint payload
+   and a retained redo pointer. Validate any earlier `XLOG_CHECKPOINT_REDO`
+   record. A clean startup requires a shutdown checkpoint with no subsequent
+   WAL, not a checkpoint at physical EOF. A dirty cluster must replay even
+   when its last checkpoint was a shutdown record. Never skip later writes
+   based on the checkpoint type alone or tolerate missing required WAL.
+3. **Replay.** Route checkpoint lookup, `PerformWalRecovery`, prefetch,
+   `FinishWalRecovery` and evidence reads through the same
+   [segment page source](postgresql-wal-api.md#external-dispatch-proposed).
+   PG19 applies records from the checkpoint's redo position, which can
+   precede the checkpoint itself. Require replay through the checkpoint
+   and all required consistency points. Local data-directory sync and
+   redo's WAL-before-data checks still apply; redo cannot modify `S`.
+4. **Resume.** PostgreSQL [validates the stop](#validating-the-end-of-wal)
+   and chooses `I`, not necessarily its last complete record end. Require
+   the [write grant](ipc.md#external-service-protocol-proposed) for `S`
+   and `I` before initializing insert, write and flush progress. This
+   changes permission, not files. On a partial page retain exactly the
+   verified prefix before `I`; at a missing continuation start a new page
+   and let PG19 emit and flush `OVERWRITE_CONTRECORD` first.
+5. **Open for writes.** Preserve PG19's startup-only insertion phase and
+   control-file update ordering. All subsequent WAL, including recovery actions, checkpoints
+   and shutdown, uses the [external write path](wal-storage.md#write-and-commit-path).
+
+If `pg_control` says `DB_SHUTDOWNED` but the snapshot contains later WAL,
+stop before `resume` without modifying the snapshot. Automatic recovery
+from this [possible startup crash window](../deferred.md#end-of-recovery-crash-window)
+is deferred; do not add a control-file transition to the initial patch.
+
+If `resume` or its reply is interrupted, abort startup. A new owner must
+pin the published images and replay again. Until the first post-recovery
+barrier publishes a successor, the same fragments must lead PG to the
+same missing page. Never reuse the old ticket. A crash after durable WAL
+but before a local checkpoint update replays from the older valid
+checkpoint; the service retains its WAL. After the control-file update,
+interrupted cleanup can leave extra old segments. Rebuild removal accounting
+from confirmed retirements, not the last checkpoint's proposed cutoff.
+Never remove a segment just because replay passed it.
 
 Route required server reads through the provider and explicitly reject
 [unsupported consumers](../deferred.md) rather than letting them see empty
@@ -169,7 +292,49 @@ for the later recovery paths.
 
 ## Binding and ownership
 
-The fork checks pending and active bindings even without the extension.
+### Implemented for staging
+
+The [ownership service](../../crates/io/src/ownership.rs) checks the IPC
+node's process ID, the physical `PGDATA` directory via `/proc/PID/cwd`,
+and `postmaster.pid`. It pins the owner with a Linux pidfd and records
+the boot ID, PID and process start ticks for restart checks. A lost port
+or a timeout does not release a live owner's claim. This is fencing for
+cooperating processes on one host, not authentication against other
+programs running as the database user.
+
+The [binding](../../crates/protocol/src/stage.rs) contains the cluster
+system ID, generated store ID, device and inode, WAL geometry, timeline,
+snapshot range and checksum, import token, generation and transition ID.
+The service additionally records the target directory identity. Both
+sides use CRC-protected records and sync the file, rename and directory.
+
+1. The service serializes requests and rejects stale bindings, copied
+   directories and competing owners before changing state. It fences
+   the old generation and durably records the previous and proposed
+   bindings before returning a grant.
+2. The postmaster publishes the grant locally and confirms it. The service
+   checks the on-disk binding and commits the matching transition before
+   admitting clients. A backend crash reset explicitly surrenders the
+   previous generation to the same service after old children exit.
+3. After owner death, a pending proposal with the old binding still on
+   disk can be reissued unchanged. If PostgreSQL already published the
+   proposal, advance from that generation rather than reusing it. Any
+   other mismatch blocks startup. A service restart requires a new
+   postmaster; existing clients cannot switch server ports.
+
+### Additional requirements before external activation
+
+Use a versioned, CRC-protected external guard under `global/`, separate
+from the staging receipts. Record provider ID, cluster ID, conversion ID,
+phase and the bound store ID once assigned. Keep the detailed generation
+and transition record separately. Check for **either** record before native
+WAL access or mutation; a missing counterpart, bad checksum, unknown version
+or missing required provider is not an unbound cluster. Do not require a
+change to the native `pg_control` layout. The guard remains after activation.
+Deleting both records or rolling back a store outside this protocol is
+unsupported; the guard is not protection against administrative tampering.
+
+The fork must check pending and active external bindings even without the extension.
 Only the matching provider may reconcile a pending bootstrap. Reject missing or
 mismatched provider, store, system identifier or WAL geometry. An active
 cluster must not contain `standby.signal`, `recovery.signal`, `backup_label`
@@ -204,30 +369,31 @@ alone cannot protect a store shared by two different directories.
 
 ## Validating the end of WAL
 
-Let `D` be the exclusive durable end returned by `start`. It is a byte
-boundary, not necessarily a record boundary. Verify the service's range
-integrity through `D` independently of PostgreSQL's record checks. Record
-the reason reading stopped, the first rejected record's start, its length
-when available, and the first unavailable byte. Preserve this evidence
-through `FinishWalRecovery()`; `EndOfLog` alone is not proof of a safe tail.
+**PostgreSQL decides where WAL ends.** Its reader works on the same
+immutable snapshot throughout replay and verification. Segment size says
+which offsets are addressable. The last barrier `F` says which flush was
+acknowledged. Neither says which record is last. File reads can return
+initialized zeros beyond `F`; zero bytes alone do not establish EOF.
 
-- **Complete prefix:** accept the normal PG19 insertion point when the
-  validated stream accounts for all bytes through `D`, including record
-  alignment, page headers and segment-switch padding.
-- **Incomplete final record:** allow an earlier insertion point only if
-  the verified prefix reaches the last record and the first missing byte
-  is exactly `D`. The record header must itself straddle `D`, or its
-  validated length and page layout must require bytes beyond `D`. Never
-  count zero-filled bytes as evidence. Preserve PG19's `missingContrecPtr`
-  and `OVERWRITE_CONTRECORD` handling in
-  [StartupXLOG](../../postgres/src/backend/access/transam/xlog.c).
-- **Anything else:** a hole, failed integrity check, invalid complete
-  record, unmet checkpoint requirement or ambiguous stop fails startup.
-  Do not call `resume`, shorten WAL or advance the active tail. A CRC
-  failure or `missingContrecPtr` alone does not prove a torn final record.
+Preserve the failed decoder position through `FinishWalRecovery()`.
+Recheck the last complete record, CRC, page headers, previous-record links
+and insertion-page prefix against `S`. Use integrity-checked coverage to
+distinguish real record fragments from unwritten space, including split
+headers and continuations. Require every intervening byte to be accounted
+for by records, alignment, headers or PG-defined padding. Never treat an
+unexplained gap inside a promised flush or before later WAL as a normal end.
 
-The service checks the generation, timeline and expected `D` again at
-`resume`. Publish the new tail atomically, preserving the valid last-page
-prefix and retaining any superseded suffix outside the active stream.
-After a crash, recovery must see either the old snapshot or the complete
-new one, never a partially overwritten acknowledged prefix.
+| PG19 observation | PostgreSQL's decision |
+| --- | --- |
+| Complete records followed only by unused space or an unallocated next segment | Resume at the normal aligned end. |
+| Complete `XLOG_SWITCH` with only part of its padding written | Follow [PG19's switch rule](../../postgres/src/backend/access/transam/xlogreader.c) to the next segment boundary. Validate the remaining padding against the initialized file image. Continue reading if the next segment exists; otherwise `I` is that boundary, even when `I > F`. |
+| Provably incomplete final header or payload | Require that the available header or its validated length needs bytes beyond the last written fragment, with no later WAL. Use PG's insertion point, even when `I < F`. Preserve `missingContrecPtr` and `OVERWRITE_CONTRECORD` semantics for interrupted continuations. |
+| Invalid complete record, missing required bytes, corrupt file, changed snapshot, short I/O or ambiguous stop | Fail before `resume`. A CRC error or a missing-continuation pointer alone never authorizes replacement. |
+
+Never move behind a required consistency point or discard a complete
+record. The [v3 evidence helper](postgresql-wal-api.md#recovery-evidence)
+currently rejects a logical record end beyond its supplied byte limit.
+External mode must replace that comparison with the segment checks above,
+not relax it for arbitrary records. The service needs no switch-specific
+operation or record decoder. Only later [offset writes and barriers](wal-storage.md#crash-safe-offset-writes)
+can replace an incomplete suffix or publish a new segment.

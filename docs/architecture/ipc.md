@@ -92,17 +92,119 @@ or a service are running.
 
 Use [`pg_wspd_io stage`](recovery.md#run-the-staging-prototype) instead
 of `init` and `serve` to accept a single initial shutdown snapshot. The
-service locks an existing empty target directory. The first `Stage`
+service locks a target directory, initially empty. The first `Stage`
 request supplies the cluster identity and WAL geometry, directory device
-and inode, transition token, checkpoint, end and source checksum. The
-service checks the configured store ID and capacity before claiming it.
-Generation zero is reserved for staging; it is not an ownership lease.
-Normal services still require a nonzero generation and reject staging.
+and inode, import token, checkpoint, end and source checksum. Zero store
+ID and generation are valid only for a fresh claim. The service checks
+capacity, generates a random 128-bit store ID and proposes generation 1.
+Later requests supply the exact previous [binding](recovery.md#binding-and-ownership).
+`Confirm` must come from the proposing port after the postmaster persists
+the service's grant. No data requests are admitted during the handoff.
 
 Only the accepted upload port can append to the snapshot or request the
 final barrier. No append can pass the declared end. A matching continuation
 supersedes the old port. A completed snapshot supports status and read-back,
-not new WAL. The server checks the stored claim on subsequent handshakes.
+not new WAL. Every operation checks the pinned server and generation.
+The staging service also checks the owner's Linux pidfd before dispatch.
+The [staged record reader](recovery.md#ipc-record-validation) checks each
+page reply against the snapshot's exact start, written and durable ends.
+Unlike an ordinary live read, it rejects a changed range even when the
+requested bytes are still available.
+
+After independent validation, only the fresh uploader may send
+`PrepareResume(end, ticket)`. This seals the upload and registers a random
+128-bit ticket for the current generation. The postmaster passes it to
+startup in shared memory, never in the binding. A different port must send
+`Resume(end, ticket)` with the same identity and end. Both replies must
+match the snapshot's exact range. The service consumes the ticket once,
+checks the durable snapshot again and leaves the bytes unchanged. A new
+ownership grant discards the ticket; `Verify` cannot prepare one.
+This is a cooperative startup handoff, not authentication against the
+database user. There is no IPC request for shortening staged or standalone
+WAL. Rebuild client and service together for these additional v2 operations.
+
+## External service protocol (proposed)
+
+Use a dedicated `pg_wspd_io external` mode, a new wire namespace and a
+distinct on-disk target type. These are design names, not commands available
+today. Keep the native segment layout but use the
+[offset-write engine](wal-storage.md#external-segment-semantics), not the
+staging protocol's append cursor. Reject standalone, staging and external
+clients or targets used interchangeably. One target serves one cluster,
+timeline and writer generation. Launch the service independently.
+
+The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership).
+`start` is a conditional transaction, not a backend attach. Its internal
+grant, local publication and confirmation steps reuse generation fencing.
+`start` on a new target also drives the [one-time import](recovery.md#import-and-activation).
+The service serializes these transitions with data requests:
+
+| State | Permitted operations |
+| --- | --- |
+| Unclaimed | One authorized fresh reservation on an empty target. |
+| Importing | Matching postmaster only: bounded import, flush, verification and activation. No ordinary writers. |
+| Bound, no writer | Verify binding, prior owner exit or surrender, then acquire the next generation. Never reopen writable based on disk state alone. |
+| Recovering | Attach, status and immutable startup reads. One startup port can present the generation's resume ticket. |
+| Writable | Ordered writes, cross-client flushes and checkpointer-only removal for the confirmed generation. No recovery read handles or further resume. |
+| Fenced | Reject ordinary requests. Require verified recovery under a new generation; uncertain storage I/O requires reopening the engine. |
+
+1. **Pin.** Drain earlier I/O and revoke old ports, including after a
+   PostgreSQL-only crash. Under the target lock reconcile the journal
+   and validate the manifest and retention record. Return the immutable snapshot ID,
+   retained segment bounds, last barrier receipt, generation, timeline,
+   service incarnation and a fresh one-use startup ticket. Publish these
+   in shared memory, never a live connection.
+2. **Read.** Bind each recovery request to that snapshot. Echo the segment,
+   offset and length. Return exact bytes plus a bounded description of
+   written and initialized-zero spans in the request. Never encode a
+   missing or failed read as zero bytes. Pin the ticket to the startup
+   client, not the upload port. Ordinary attaches grant no resume rights.
+3. **Resume.** Check the pinned snapshot, owner liveness, generation,
+   timeline, startup port and ticket. Accept PG's protection boundary `I`
+   within the retained file span, including the boundary just after the
+   last segment. Consume the ticket and acknowledge the writable generation,
+   snapshot and `I` together. `I` need not equal the last flush. Never
+   accept a truncate request or interpret a PG record or stop tag.
+4. **Write and flush.** Serialize requests across clients, one outstanding
+   per process. Validate segment and offset bounds, including any explicit
+   zero-fill range. Acknowledge the exact request after taking ownership
+   of its bytes. A flush publishes a new [durable version](wal-storage.md#crash-safe-offset-writes)
+   including all earlier writes, even rewrites by another port. Validate
+   the barrier receipt separately from write lengths. A disconnect is not
+   cancellation: fence on ambiguous completion, never retry on a new port.
+5. **Remove.** Only the confirmed generation's checkpointer may request
+   [retirement](wal-storage.md#durable-segment-removal). Check owner,
+   incarnation, generation, timeline and exact segment number. Reject
+   attempts to skip the oldest segment, remove the active one or mutate
+   a recovery snapshot. A busy segment stays retained; defer cleanup to
+   a later checkpoint. Confirm the retired identity and new lower bound
+   only after durable publication. An already retired identity must not
+   advance the bound again. On a lost reply, fence the uncertain client
+   and reconcile the bound at the next `start`, never blindly replay.
+
+Writable permission is volatile. Service restart, owner death or surrender
+invalidates it. On detected service failure, fence all PostgreSQL clients;
+a replacement service requires a new postmaster. An unrelated backend
+crash may reuse the **same** service only after all old children have
+exited and a new generation has completed recovery. Immediate detection
+of an idle service exit is a separate [supervision proposal](#managed-service-lifecycle).
+
+### External IPC deadlines
+
+Use two initial deadlines for the proposed external mode:
+
+| Request | Deadline per exchange |
+| --- | --- |
+| Ordinary IPC, including backend attachment, reads, writes, flushes and removals | 30 seconds |
+| Startup and store recovery, including ownership negotiation, journal reconciliation, snapshot verification, recovery reads and `resume` | 5 minutes |
+
+Use a monotonic deadline for each request, not a time limit on the entire
+bootstrap or redo pass. Polling and latch wakeups do not reset it. Fail
+immediately on a confirmed disconnect, service replacement or postmaster
+death. A timeout does not prove owner death or cancel outstanding I/O.
+Follow the [fencing rules](wal-storage.md#critical-sections-and-failures)
+without retrying an ambiguous mutation. These deadlines do not change the
+current v2 probe or staging prototype.
 
 ## PostgreSQL lifecycle probe
 
@@ -178,7 +280,10 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
 
 ## Protocol and failure boundaries
 
-- [Version 1](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
+The following describes the implemented v2 standalone and staging protocol,
+not the proposed external segment protocol above.
+
+- [Version 2](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
   request/response, fixed-layout integer headers and raw byte slices.
   This is a same-host interface for matching builds. No process-local
   pointers or Rust-owned containers cross the shared-memory boundary.
@@ -188,7 +293,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   within one segment. Reads may cross segment boundaries.
 - `connect` attaches to an existing owner. Every request targets the
   original server port and includes the store and system IDs, timeline,
-  geometry, operator-supplied generation, client port and request number.
+  geometry, generation, client port and request number.
   The [server](../../crates/protocol/src/server.rs) checks the target and
   request shape before dispatch. The client verifies reply origin, echoed
   request, progress and length before copying any returned WAL.
@@ -205,10 +310,11 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   Do not retry it blindly. After controlled recovery, explicitly attach
   a new client and inspect the recovered positions. Storage I/O failures
   fence the store, including status and new attachments, until reopen.
-- The nonzero generation is a caller-provided check, not a persistent
-  ownership protocol. Even with the same generation a replacement server
-  has a different port ID. [Persistent postmaster ownership](recovery.md#binding-and-ownership)
-  and critical-section WAL transport are future work.
+- Only `stage` negotiates persistent postmaster ownership. Standalone
+  `init`/`serve` and the read-only probe keep their explicit IDs and
+  generation checks. A replacement service always has a different port ID.
+  Rebuild both ends together: the v2 IPC namespace and headers are not
+  compatible with v1.
 
 Run `just ipc-test` for the [service lifecycle tests](../../crates/io/tests/service.rs),
 [deadline test](../../crates/protocol/tests/deadline.rs) and request validation.

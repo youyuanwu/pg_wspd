@@ -4,7 +4,7 @@ use std::{
     os::unix::fs::FileExt,
 };
 
-use pg_wspd_storage::{StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
 
 const SEGMENT: u32 = 1 << 20;
 const START: u64 = SEGMENT as u64 * 5;
@@ -23,6 +23,204 @@ fn bytes(store: &mut WalStore, lsn: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0; len];
     store.read(lsn, &mut out).unwrap();
     out
+}
+
+#[test]
+fn resume_requires_evidence_and_an_unchanged_durable_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut wal = WalStore::create(&path, CONFIG).unwrap();
+    let end = START + 64;
+    let durable = end + 32;
+    wal.write(START, &[1; 64]).unwrap();
+    wal.write(end, &32u32.to_ne_bytes()).unwrap();
+    wal.write(end + 4, &[2; 28]).unwrap();
+    wal.flush(durable).unwrap();
+    let manifest = fs::read(path.join("manifest")).unwrap();
+    let complete = Recovery {
+        timeline: 1,
+        expected_durable_end: durable,
+        record_end: durable,
+        insert_lsn: durable,
+        aborted_record: 0,
+        missing_continuation: 0,
+        stop: Stop::Complete,
+    };
+    wal.resume(complete).unwrap();
+    let shorter = Recovery {
+        record_end: end,
+        insert_lsn: end,
+        ..complete
+    };
+    for request in [
+        shorter,
+        Recovery {
+            timeline: 2,
+            ..complete
+        },
+        Recovery {
+            expected_durable_end: durable - 1,
+            ..complete
+        },
+        Recovery {
+            insert_lsn: durable + 1,
+            ..complete
+        },
+        Recovery {
+            missing_continuation: durable,
+            ..complete
+        },
+        // A bad CRC on a complete record is not a missing suffix.
+        Recovery {
+            stop: Stop::Incomplete {
+                previous_record: START + 40,
+                record_start: end,
+                total_len: Some(32),
+                first_unavailable: durable,
+            },
+            ..shorter
+        },
+        Recovery {
+            stop: Stop::Incomplete {
+                previous_record: START + 40,
+                record_start: end,
+                total_len: Some(33),
+                first_unavailable: durable,
+            },
+            ..shorter
+        },
+    ] {
+        assert_eq!(
+            wal.resume(request).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    wal.write(durable, b"pending").unwrap();
+    assert!(wal.resume(complete).is_err());
+    drop(wal);
+    let mut wal = WalStore::open(&path, CONFIG).unwrap();
+    File::options()
+        .write(true)
+        .open(path.join(FIRST))
+        .unwrap()
+        .write_all_at(b"!", 1)
+        .unwrap();
+    assert_eq!(
+        wal.resume(complete).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert!(wal.check_live().is_err());
+    assert_eq!(fs::read(path.join("manifest")).unwrap(), manifest);
+}
+
+#[test]
+fn resume_preserves_only_the_valid_prefix_and_archives_each_partial_header() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut wal = WalStore::create(&path, CONFIG).unwrap();
+    let end = START + 80;
+    wal.write(START, &[1; 80]).unwrap();
+    for (index, suffix) in [b"ab", b"cd"].into_iter().enumerate() {
+        wal.write(end, suffix).unwrap();
+        wal.flush(end + 2).unwrap();
+        let mut recovery = Recovery {
+            timeline: 1,
+            expected_durable_end: end + 2,
+            record_end: end,
+            insert_lsn: end,
+            aborted_record: 0,
+            missing_continuation: 0,
+            stop: Stop::Incomplete {
+                previous_record: START + 40,
+                record_start: end,
+                total_len: None,
+                first_unavailable: end + 1,
+            },
+        };
+        assert!(wal.resume(recovery).is_err());
+        recovery.stop = Stop::Incomplete {
+            previous_record: START + 40,
+            record_start: end,
+            total_len: None,
+            first_unavailable: end + 2,
+        };
+        wal.resume(recovery).unwrap();
+        assert_eq!((wal.written_end(), wal.durable_end()), (end, end));
+        assert_eq!(bytes(&mut wal, START, 80), [1; 80]);
+        assert!(
+            fs::read(path.join(FIRST)).unwrap()[80..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let archive = path.join(format!("superseded.{end:016X}.{:016X}.{index}", end + 2));
+        assert_eq!(fs::read(archive).unwrap(), suffix);
+    }
+}
+
+#[test]
+fn resume_keeps_aborted_record_until_the_missing_continuation_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let boundary = START + u64::from(SEGMENT);
+    let record = boundary - 32;
+    let mut wal = WalStore::create(&path, CONFIG).unwrap();
+    wal.write(START, &vec![1; SEGMENT as usize - 32]).unwrap();
+    let previous = record - 24;
+    let mut fragment = [0; 32];
+    fragment[..4].copy_from_slice(&64u32.to_ne_bytes());
+    fragment[8..16].copy_from_slice(&previous.to_ne_bytes());
+    wal.write(record, &fragment).unwrap();
+    // The long page header is not part of xl_tot_len.
+    let mut page = [0; 48];
+    page[..2].copy_from_slice(&0xD122u16.to_ne_bytes());
+    page[2..4].copy_from_slice(&3u16.to_ne_bytes());
+    page[4..8].copy_from_slice(&CONFIG.timeline.to_ne_bytes());
+    page[8..16].copy_from_slice(&boundary.to_ne_bytes());
+    page[16..20].copy_from_slice(&32u32.to_ne_bytes());
+    page[24..32].copy_from_slice(&CONFIG.system_id.to_ne_bytes());
+    page[32..36].copy_from_slice(&SEGMENT.to_ne_bytes());
+    page[36..40].copy_from_slice(&CONFIG.block_size.to_ne_bytes());
+    wal.write(boundary, &page).unwrap();
+    let durable = boundary + 48;
+    wal.flush(durable).unwrap();
+    let recovery = Recovery {
+        timeline: 1,
+        expected_durable_end: durable,
+        record_end: record,
+        insert_lsn: boundary,
+        aborted_record: record,
+        missing_continuation: boundary,
+        stop: Stop::Incomplete {
+            previous_record: previous,
+            record_start: record,
+            total_len: Some(64),
+            first_unavailable: durable,
+        },
+    };
+    assert!(
+        wal.resume(Recovery {
+            insert_lsn: record,
+            ..recovery
+        })
+        .is_err()
+    );
+    assert!(
+        wal.resume(Recovery {
+            aborted_record: 0,
+            ..recovery
+        })
+        .is_err()
+    );
+    wal.resume(recovery).unwrap();
+    assert_eq!(bytes(&mut wal, record, 32), fragment);
+    assert!(!path.join("pg_wal/000000010000000000000006").exists());
+    page[16..20].copy_from_slice(&31u32.to_ne_bytes());
+    wal.write(boundary, &page).unwrap();
+    wal.flush(durable).unwrap();
+    drop(wal);
+    let mut wal = WalStore::open(path, CONFIG).unwrap();
+    assert!(wal.resume(recovery).is_err());
+    assert_eq!(bytes(&mut wal, boundary, 48), page);
 }
 
 #[test]
@@ -174,6 +372,29 @@ fn initialization_and_reopen_require_exclusive_matching_identity() {
         assert!(WalStore::open(&path, config).is_err());
     }
     WalStore::open(&path, CONFIG).unwrap();
+}
+
+#[test]
+fn manifest_checks_the_entire_128_bit_store_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut config = StoreConfig {
+        store_id: (1 << 127) | CONFIG.store_id,
+        ..CONFIG
+    };
+    let mut store = WalStore::create(&path, config).unwrap();
+    store.write(config.start_lsn, b"abc").unwrap();
+    store.flush(config.start_lsn + 3).unwrap();
+    drop(store);
+    let mut recovered = WalStore::open(&path, config).unwrap();
+    assert_eq!(bytes(&mut recovered, config.start_lsn, 3), b"abc");
+    drop(recovered);
+    config.store_id ^= 1 << 100;
+    for wrong in [config, CONFIG] {
+        assert!(
+            matches!(WalStore::open(&path, wrong), Err(e) if e.kind() == ErrorKind::InvalidData)
+        );
+    }
 }
 
 #[test]

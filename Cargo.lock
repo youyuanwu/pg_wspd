@@ -854,10 +854,12 @@ name = "pg_wspd_io"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "getrandom 0.4.4",
  "iceoryx2",
  "libc",
  "pg_wspd_protocol",
  "pg_wspd_storage",
+ "serde",
  "signal-hook",
  "tempfile",
 ]
@@ -866,6 +868,7 @@ dependencies = [
 name = "pg_wspd_protocol"
 version = "0.0.1"
 dependencies = [
+ "crc32fast",
  "iceoryx2",
  "libc",
  "serde",

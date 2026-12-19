@@ -1,11 +1,12 @@
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
+use super::ownership::Owner;
 use pg_wspd_protocol::{Operation, Server, Stage, StageMode};
-use pg_wspd_storage::{StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -31,26 +32,14 @@ fn claim(
     if stage.end - stage.start() > capacity_bytes {
         return Err(invalid("insufficient bootstrap WAL capacity"));
     }
-    let marker = target.join("claim");
     let path = target.join("snapshot");
     match mode {
-        StageMode::Create => {
-            if fs::read_dir(target)?.next().transpose()?.is_some() {
-                return Err(invalid("bootstrap target is not empty"));
-            }
-            stage.save(&marker)?;
-            WalStore::create(path, config)
-        }
-        StageMode::Continue | StageMode::Verify => {
-            if Stage::load(&marker)? != Some(stage) {
-                return Err(invalid("missing or mismatched bootstrap claim"));
-            }
-            WalStore::open(path, config)
-        }
+        StageMode::Create => WalStore::create(path, config),
+        StageMode::Continue | StageMode::Verify => WalStore::open(path, config),
     }
 }
 
-pub(super) fn run(target: PathBuf, ipc: PathBuf, store_id: u64, capacity: u64) -> io::Result<()> {
+pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()> {
     let directory = File::open(&target)?;
     if !directory.metadata()?.is_dir() || capacity == 0 {
         return Err(invalid(
@@ -58,33 +47,77 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, store_id: u64, capacity: u64) -
         ));
     }
     directory.try_lock()?;
-    let mut snapshot: Option<(Stage, WalStore)> = None;
-    let server = Server::bind_stage(ipc, store_id)?;
+    let mut owner = None;
+    let mut snapshot = None;
+    let mut fresh = false;
+    let mut startup_ticket = None;
+    let server = Server::bind_stage(ipc)?;
     super::serve(server, |request| {
-        if let Operation::Stage { stage, mode } = request {
-            if let Some((current, store)) = &snapshot {
-                if *current != stage
-                    || mode == StageMode::Create
-                    || Stage::load(&target.join("claim"))? != Some(stage)
-                {
-                    return Err(invalid("bootstrap target already claimed or mismatched"));
-                }
-                store.check_live()?;
-            } else {
-                snapshot = Some((stage, claim(&target, capacity, stage, mode)?));
+        if let Operation::Stage { start, grant } = request {
+            let next = Owner::prepare(&target, owner.as_ref(), start)?;
+            let stage = next.binding().stage;
+            if snapshot.is_none() {
+                snapshot = Some(claim(&target, capacity, stage, start.mode)?);
             }
-            let (_, store) = snapshot.as_mut().unwrap();
+            let store = snapshot.as_mut().unwrap();
+            store.check_live()?;
             if store.written_end() > stage.end
-                || (mode == StageMode::Verify && store.durable_end() != stage.end)
+                || (start.mode == StageMode::Verify && store.durable_end() != stage.end)
             {
                 return Err(invalid("wrong durable bootstrap WAL range"));
             }
+            // The single dispatch loop drains old I/O before this point.
+            // Fence the old owner even if publication has an ambiguous outcome.
+            let next = owner.insert(next);
+            next.publish(&target)?;
+            fresh = start.mode != StageMode::Verify;
+            startup_ticket = None;
+            *grant = next.binding().grant();
             return super::dispatch(store, stage.start(), Operation::Status);
         }
-        let (stage, store) = snapshot
+        let owner = owner
             .as_mut()
             .ok_or_else(|| invalid("no bootstrap claim"))?;
+        let store = snapshot.as_mut().expect("owner requires a snapshot");
+        let stage = owner.binding().stage;
+        if let Operation::Confirm { transition } = request {
+            owner.confirm(&target, transition)?;
+            return super::dispatch(store, stage.start(), Operation::Status);
+        }
+        owner.check()?;
         match request {
+            Operation::PrepareResume { end, ticket } => {
+                if !fresh
+                    || end != stage.end
+                    || store.durable_end() != end
+                    || store.written_end() != end
+                {
+                    return Err(invalid("expected a freshly completed WAL snapshot"));
+                }
+                let progress = super::dispatch(store, stage.start(), Operation::Status)?;
+                fresh = false;
+                startup_ticket = Some(ticket);
+                return Ok(progress);
+            }
+            Operation::Resume { end, ticket } => {
+                if startup_ticket != Some(ticket) || end != stage.end {
+                    return Err(invalid("invalid WAL startup ticket or recovery end"));
+                }
+                startup_ticket = None;
+                store.resume(Recovery {
+                    timeline: stage.identity.timeline,
+                    expected_durable_end: end,
+                    record_end: end,
+                    insert_lsn: end,
+                    aborted_record: 0,
+                    missing_continuation: 0,
+                    stop: Stop::Complete,
+                })?;
+                return super::dispatch(store, stage.start(), Operation::Status);
+            }
+            Operation::Write { .. } | Operation::Flush { .. } if !fresh => {
+                return Err(invalid("bootstrap WAL snapshot is sealed"));
+            }
             Operation::Write { lsn, bytes } if lsn + bytes.len() as u64 > stage.end => {
                 return Err(invalid("write beyond bootstrap WAL"));
             }
