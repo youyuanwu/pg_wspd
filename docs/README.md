@@ -16,6 +16,12 @@ at bootstrap and on restart, independently of native recovery.
 The service assigns the staging store ID and fences stale postmaster
 generations. No manual store ID or generation is needed for staging.
 
+**Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
+uses the same service stream for live WAL and crash recovery. See the
+[cutover protocol](architecture/recovery.md#import-and-activation) and
+[acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
+Do not remove native WAL or use a staged target for crash recovery.
+
 | Question | Document |
 | --- | --- |
 | Where does the PostgreSQL fork dispatch WAL I/O? | [PostgreSQL WAL provider API](architecture/postgresql-wal-api.md) |

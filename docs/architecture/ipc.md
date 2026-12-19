@@ -123,6 +123,62 @@ This is a cooperative startup handoff, not authentication against the
 database user. There is no IPC request for shortening staged or standalone
 WAL. Rebuild client and service together for these additional v2 operations.
 
+## External service protocol (proposed)
+
+Use a dedicated `pg_wspd_io external` mode, a new wire namespace and a
+distinct on-disk target type. These are design names, not commands available
+today. Keep native segment layout and reuse the POSIX engine, not the
+staging snapshot's fixed end. Reject standalone, staging and external
+clients or targets used interchangeably. One target serves one cluster,
+timeline and writer generation. Launch the service independently.
+
+The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership).
+`start` is a conditional transaction, not a backend attach. Its internal
+grant, local publication and confirmation steps reuse generation fencing.
+`start` on a new target also drives the [one-time import](recovery.md#import-and-activation).
+The service serializes these transitions with data requests:
+
+| State | Permitted operations |
+| --- | --- |
+| Unclaimed | One authorized fresh reservation on an empty target. |
+| Importing | Matching postmaster only: bounded import, flush, verification and activation. No ordinary writers. |
+| Bound, no writer | Verify binding, prior owner exit or surrender, then acquire the next generation. Never reopen writable based on disk state alone. |
+| Recovering | Attach, status and immutable startup reads. One startup port can present the generation's resume ticket. |
+| Writable | Ordered writes and cross-client flushes for the confirmed generation. No recovery read handles or further resume. |
+| Fenced | Reject ordinary requests. Require verified recovery under a new generation; uncertain storage I/O requires reopening the engine. |
+
+1. **Pin.** Drain earlier I/O and revoke old ports before exposing a
+   snapshot. Reopen the engine under the target lock even after a
+   PostgreSQL-only crash so `written_end == durable_end == D`. Check the
+   manifest and retained data. Confirm owner, generation, timeline,
+   `[base,D)`, service incarnation and a fresh one-use startup ticket.
+   Publish these to the new shared-memory instance, never a live connection.
+2. **Read.** Each startup read names that snapshot. Verify exact bytes
+   and unchanged progress on every reply; pin the ticket to the startup
+   client, not to the postmaster upload port. Do not expose it through SQL
+   or persist it in a binding. Ordinary attaches grant no resume rights.
+3. **Resume.** Send the expected `D`, original `record_end`, `insert_lsn`,
+   aborted-record and missing-page LSNs, and the complete
+   [PG evidence](postgresql-wal-api.md#recovery-evidence). Encode the
+   stop tag and optional length explicitly. Reject unknown tags, malformed
+   combinations, stale identities, changed progress or the wrong port
+   before mutation. Recheck owner liveness, consume the ticket and run
+   [atomic tail publication](wal-storage.md#recovery-tail-publication).
+   Return both ends at `insert_lsn` only after success. Even an unchanged
+   tail needs this transition before live writes are accepted.
+4. **Write.** Keep one outstanding request per process and one ordered
+   stream across processes. Require the next absolute LSN on each write;
+   return the exact accepted end. A barrier covers all earlier writes,
+   including another client's. A disconnect is not cancellation: fence on
+   ambiguous completion, never retry a mutation on a replacement port.
+
+Writable permission is volatile. Service restart, owner death or surrender
+invalidates it. On detected service failure, fence all PostgreSQL clients;
+a replacement service requires a new postmaster. An unrelated backend
+crash may reuse the **same** service only after all old children have
+exited and a new generation has completed recovery. Immediate detection
+of an idle service exit is a separate [supervision proposal](#managed-service-lifecycle).
+
 ## PostgreSQL lifecycle probe
 
 This is an opt-in, read-only connectivity check, **not external WAL**.

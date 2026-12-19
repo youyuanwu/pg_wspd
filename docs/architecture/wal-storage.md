@@ -120,6 +120,11 @@ accepts an incomplete-record transition yet.
 
 ## Write and commit path
 
+**Proposed external mode only.** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
+at `I`, the first append starts exactly at `I`. There is no native write,
+local spool or asynchronous forwarding step. The service is the sole
+destination for every backend, auxiliary process and shutdown writer.
+
 1. PostgreSQL waits for insertions to finish and serializes writers with
    `WALWriteLock` as today. A backend, WAL writer or checkpointer may do the
    work for other processes. There is no IPC per inserted record.
@@ -127,9 +132,12 @@ accepts an incomplete-record transition yet.
    the external provider. PG19 writes whole pages locally and can rewrite
    the last partial page. If a page was written through byte 300 and the
    next request reaches byte 500, send `[300, 500)`, not the whole page.
-   Track the previous logical write end separately from the page end.
+   For a physical batch beginning at `B = segno * segment_size + offset`,
+   check `B <= start_lsn < end_lsn <= B + nbytes` with checked arithmetic.
+   Send `pages[start_lsn-B .. end_lsn-B]` only. Track the previous logical
+   write end separately from the page end.
    Include actual WAL headers and switch padding; split at segment, ring
-   buffer and IPC payload boundaries. Never expose an unfinished suffix.
+   buffer and 64 KiB IPC payload boundaries. Never expose an unfinished suffix.
 3. The extension copies each range into a bounded shared-memory loan and
    waits for an exact acknowledgement. The service rejects gaps, overlaps
    and invalid ranges. It must not retain PostgreSQL buffer pointers.
@@ -145,6 +153,23 @@ rule for dirty buffers. `synchronous_commit=off` retains PostgreSQL's usual
 loss window; an IPC enqueue is never a durable acknowledgement. Require
 `fsync=on` in external mode. Local `wal_sync_method` optimizations must
 never skip a provider barrier.
+
+### Checkpoint and shutdown ordering
+
+Keep PG19's data-page sync and checkpoint algorithm. A dirty buffer cannot
+reach disk ahead of the required service barrier. Flush the checkpoint
+record through its actual end before publishing its pointer and copy in
+local `pg_control`. A crash before publication therefore leaves an older
+usable redo point, not a pointer into unflushed WAL. Keep all segments,
+including the one containing that earlier redo point. Segment switches
+still trigger native checkpoint scheduling, not local file allocation.
+
+On smart or fast shutdown, retain the service and clients through the
+shutdown checkpoint barrier and durable `DB_SHUTDOWNED` update. Only then
+release ownership. Immediate shutdown, service loss and process crashes
+do not publish a clean shutdown or implicitly flush a pending tail.
+The next [generation](ipc.md#external-service-protocol-proposed) recovers
+from the manifest, not the last in-memory write acknowledgement.
 
 ## Service and persistence
 
@@ -204,6 +229,11 @@ Assert client readiness at entry; missing state is a critical failure.
 Callbacks must not use SQL, consult catalogs, generate WAL, unwind Rust
 through C, or wait for another PostgreSQL process that might need the lock.
 Use bounded waits that respect interrupt holdoff and detect postmaster death.
+Preallocate shared-memory loans and wait resources at attachment. Do not
+reuse the probe's interruptible wait unchanged inside a critical section.
+Check the shared fence before submission and before publishing a result.
+Keep the same lock across split requests; never publish a partially
+completed batch or allow another process to fill a gap after failure.
 
 On timeout, short acknowledgement, service restart, out-of-space or I/O
 error, fence the cluster's external I/O. Return failure to core; a failed

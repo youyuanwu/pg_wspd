@@ -31,6 +31,17 @@ Recheck them when updating the PostgreSQL pin.
 Feature support can wait; preventing silent access to stale or absent WAL
 cannot. These checks apply only to external mode.
 
+**Delivery order:** implement the binding guard and external protocol,
+then bounded startup/redo and resume, then live write/flush and maintenance
+dispatch. Test each behind the gate. Enable first-start cutover only once
+the combined path passes below. A dual-write mode, importing an existing
+staging snapshot or restoring local segments is not an intermediate step.
+
+- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future):
+  existing native and staging tests still pass. Reject a staged target,
+  standalone service, wrong provider version and any attempt to disable
+  external mode on a bound cluster. Test feature-disabled binaries, a
+  missing preload and a damaged guard independently of the service.
 - [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
   with native `initdb` and the same startup path as the external primary.
   Verify the imported bytes through the shutdown end, not segment EOF,
@@ -64,6 +75,26 @@ cannot. These checks apply only to external mode.
   durable record followed by acknowledged commits. The latter must fail
   startup without changing the WAL bytes or active tail. Crash during
   `resume` and verify the acknowledged prefix survives.
+- [ ] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
+  with no local segments. Force a checkpoint whose redo precedes the
+  checkpoint record, then commit **after** it. Stop immediately, restart
+  against the surviving service and verify those rows. Repeat after killing
+  both processes. Observe IPC checkpoint, redo and final-page reads from
+  the new generation, with no second import or local WAL reads.
+- [ ] Record successful synchronous commits in a separate durable client
+  log. Exercise concurrent group commits, WAL buffer eviction, rewrites of
+  partial pages, batches over 64 KiB, switches and cross-process flush-only
+  barriers under supported sync methods. Compare the recovered database
+  with every acknowledged transaction; a lost reply is not proof of abort.
+- [ ] Interrupt a write between chunks, a barrier after manifest publication,
+  `resume` before reply, and the first overwrite-continuation record.
+  Crash before and after checkpoint control-file publication and during
+  redo. Verify bounded failure, no fallback or blind retry, and successful
+  recovery from the published prefix. No rejected generation may append.
+- [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
+  the service. Restart cleanly, then crash during startup's first new WAL
+  write. Verify the next start does not skip required replay. Assert no
+  native segments were created at any point, including preallocation.
 - [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.

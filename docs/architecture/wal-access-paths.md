@@ -9,6 +9,29 @@
 | Backend commit, WAL writer, buffer eviction and segment switch | [Write and flush](wal-storage.md#write-and-commit-path) through `XLogWrite()`, including flush-only requests. |
 | Checkpoint and shutdown | Use the same durability barrier. Retain every external segment; do not scan local files to decide what to remove. |
 
+**After cutover, no server process opens a native WAL segment**, even for
+read-only existence checks. Keep path formatting and LSN arithmetic in
+PostgreSQL. Apply these rules to the [PG19 WAL manager](../../postgres/src/backend/access/transam/xlog.c)
+in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch-proposed):
+
+- Keep `ValidateXLOGDirectoryStructure()` for local scaffolding and
+  `SyncDataDirectory()` for local data. Check inventory before cleanup;
+  do not let `RemoveTempXlogFiles()` silently erase unexpected state.
+  Reject unexpected segments, `.partial` and segment creation temporaries.
+- Skip native preallocation at startup, checkpoints and restartpoints.
+  Do not install, recycle, rename, close or sync a native segment. Keep
+  native descriptor state invalid; assert that file helpers are unreachable
+  in external mode. Preserve the native `initdb` path.
+- Skip `RemoveOldXlogFiles()` and physical removal accounting. A retained
+  single-timeline prefix and its exclusive end define the contiguous
+  inventory; the oldest segment follows from `base`, not a directory scan.
+  Reject callers that require capabilities beyond this model. Capacity
+  exhaustion stops writing, never triggers eviction.
+- Guard generic `WALRead()` and local segment readers before opening
+  files. Reject unsupported backup, standby, archive, summarizer, inspection
+  and prepared-transaction paths at admission **and** at runtime entry.
+  `pg_ls_waldir()` continues to describe the local directory only.
+
 ## Later increments
 
 These are design constraints for later increments, not prerequisites for

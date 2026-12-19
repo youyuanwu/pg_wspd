@@ -19,7 +19,7 @@ installed headers and extension build.
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
-| Enabled | External (future) | Require the preloaded provider and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
+| Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
 macro in the fork's server and mutating tools. Reject an external request
@@ -34,9 +34,9 @@ functions. Preserve WAL formats, locking and group commit. Avoid changing
 existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
 out of PostgreSQL core.
 
-Gate the proposed [postmaster child hooks](#postmaster-child-hooks) under
-the same macro. Keep executable selection, launch and service-specific
-policy in the extension, not in PostgreSQL core.
+The proposed [postmaster child hooks](#postmaster-child-hooks) belong to a
+separate supervision change. External-only WAL uses an independently
+launched service and requires no changes to child management.
 
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
 preserves the failed decode position for [recovery evidence](#recovery-evidence).
@@ -223,8 +223,9 @@ pass `EXTRA_INSTALL=src/test/modules/test_wal_storage` to `make check`.
 
 ## Initial provider contract
 
-Only these five operations are needed for the first external milestone
-(semantics, not a final C ABI):
+Only these five logical operations are needed for the first external
+milestone. All calls after `start` are scoped to its store, generation,
+timeline and pinned service incarnation (semantics, not a final C ABI):
 
 | Operation | Contract |
 | --- | --- |
@@ -232,7 +233,7 @@ Only these five operations are needed for the first external milestone
 | `write(tli, segno, offset, bytes)` | Accept the exact next range within one segment. Success means all bytes are owned by the service, not necessarily durable. |
 | `flush(tli, end_lsn)` | Make the contiguous stream through the exclusive end durable and recoverable, including segment metadata. Covers writes by all PostgreSQL processes. |
 | `read(tli, segno, offset, length)` | Return exact stored bytes, distinguishing the known end of WAL from a hole, corruption or I/O failure. |
-| `resume(tli, expected_durable_end, end_lsn, stop_reason)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) for the current generation and recovery snapshot. Reject stale or unexplained tail changes. This is not a general truncate operation. |
+| `resume(tli, expected_durable_end, decision, evidence, ticket)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) once for the pinned recovery snapshot. Require both returned ends to equal `decision.insert_lsn`. This is not a general truncate operation. |
 
 For [first start](recovery.md#first-start-bootstrap), `start` accepts an
 explicit bootstrap request with validated source metadata and an expectation
@@ -252,6 +253,35 @@ creation, preallocation, close, recycling and directory scans behind the
 native path where applicable. The external store creates segments on first
 write and initially retains all of them. Do not infer retention from an
 empty `pg_wal`. The service must never evict WAL autonomously to free space.
+
+### External dispatch (proposed)
+
+Add a versioned external provider contract rather than changing v3
+delegation semantics. Select the route once per server generation after
+checking the guard and provider capabilities. All processes inherit the
+same route; no per-request choice or fallback. Reject incomplete callback
+sets before import. Expose checked completions, not `void` callbacks that
+can silently skip I/O. Keep the v3 native delegation checks intact.
+
+| PG19 path | External behavior |
+| --- | --- |
+| Startup | Establish the [pinned snapshot](ipc.md#external-service-protocol-proposed) before user processes access WAL. Use `BaseInit()` only for process-local attachment. |
+| `XLogPageRead()` | Dispatch **before** `WaitForWALToBecomeAvailable()` or file selection. No `readFile`, `ws_file`, archive lookup or native retry. Initialize timeline-1 history and maintain page offset, reader timeline and read accounting. |
+| `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Require the [evidence check](#recovery-evidence) and synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
+| `XLogWrite()` | Derive the logical segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch only the valid slice, never call the native helper. |
+| `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
+| Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
+
+For a page starting at `P` in `[base,D)`, request exactly
+`min(XLOG_BLCKSZ, D-P)` bytes. Initialize unused memory but report only
+real bytes. Nonblocking prefetch may return `XLREAD_WOULDBLOCK`; it is
+not a stop. A blocking request crossing `D` may report exhaustion only
+for sequential end discovery, never for a required checkpoint, redo
+start or final re-read. Preserve the attempted position through deferred
+prefetch errors. A hole, short response, changed range, invalid complete
+record or transport error is fatal. Check partial and split headers before
+the decoder consumes unavailable bytes. Never infer EOF from zeroes or a
+failed service request. The narrow v3 bootstrap reader is not this route.
 
 ## Extending the contract
 
