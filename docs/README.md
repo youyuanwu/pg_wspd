@@ -4,7 +4,8 @@ Start with the [design overview](design.md) for the architecture and scope.
 The current fork supports **native pass-through only**. Use the
 [Rust provider](#rust-pass-through-provider) to observe writes and flushes
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
-using its C test module.
+using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
+runs independently; PostgreSQL does not write to it yet.
 
 | Question | Document |
 | --- | --- |
@@ -13,6 +14,17 @@ using its C test module.
 | How does a cluster start and recover without local segments? | [Bootstrap and recovery](architecture/recovery.md) |
 | Which PostgreSQL consumers need to use the provider? | [WAL access paths](architecture/wal-access-paths.md) |
 | What must be checked before enabling each feature? | [Deferred work and acceptance checklist](deferred.md) |
+
+## Standalone POSIX WAL store
+
+Run `just storage-test` (or `cargo test --locked -p pg_wspd_storage`) with
+the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
+is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
+not a daemon. Its [tests](../crates/storage/src/tests.rs) use private temporary
+directories and subprocesses to exercise crash recovery.
+
+See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
+for the difference between accepting writes and publishing a durable prefix.
 
 ## Rust pass-through provider
 
@@ -33,7 +45,8 @@ it under `.pgrx/pg19` and registers its `pg_config`. The default `PGRX_HOME`
 is repository-local; use a dedicated location if overriding it. Re-run
 `just init` after changing PostgreSQL sources. Builds default to two jobs.
 
-`just check` runs formatting, Clippy and `just test`. The latter installs
+`just check` runs formatting, Clippy, `just storage-test` and `just test`.
+The latter installs
 the extension and uses PostgreSQL's TAP harness to start an isolated
 cluster, test late-load rejection, observe callbacks across sessions and
 verify committed data after an immediate stop and crash recovery.

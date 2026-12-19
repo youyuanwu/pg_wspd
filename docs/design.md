@@ -4,7 +4,8 @@
 uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 [Version 1](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches
 primary writes and flushes through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
-WAL still lives in `pg_wal`. External storage and cluster bindings are not implemented.
+PostgreSQL still uses `pg_wal`. The [standalone POSIX store](architecture/wal-storage.md#standalone-posix-store)
+is implemented separately; IPC and cluster binding are not yet implemented.
 
 ## Decision
 

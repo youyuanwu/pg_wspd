@@ -31,7 +31,11 @@ test: install
     TESTLOGDIR="$PGRX_HOME/tmp_check/log" \
     prove -I postgres/src/test/perl crates/core/t/*.pl
 
+storage-test:
+    cargo test --locked -p pg_wspd_storage
+
 check:
     cargo fmt --check
-    cargo clippy --locked --all-targets -- -D warnings
+    cargo clippy --workspace --locked --all-targets -- -D warnings
+    just storage-test
     just test
