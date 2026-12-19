@@ -1,7 +1,7 @@
 # PostgreSQL WAL provider API
 
 This is an experimental interface for the [PG19 fork](../design.md), not
-an upstream extension API. Version 1 wraps native WAL I/O. The proposed
+an upstream extension API. Version 2 wraps native WAL I/O. The proposed
 [external storage contract](wal-storage.md) requires a later API version.
 
 ## Build modes and patch scope
@@ -17,7 +17,7 @@ installed headers and extension build.
 | --- | --- | --- |
 | Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
-| Enabled | Pass-through | Preload a version 1 provider. It must delegate to local WAL storage. |
+| Enabled | Pass-through | Preload a version 2 provider. It must delegate to local WAL storage. |
 | Enabled | External (future) | Require the preloaded provider and matching cluster binding before accessing WAL. |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
@@ -56,7 +56,9 @@ In `_PG_init()`, call `RegisterWalStorageProvider()` with a
 using `WAL_STORAGE_API_VERSION`. Registration copies the table during
 `shared_preload_libraries` processing. Late or duplicate registration,
 incompatible versions and missing callbacks are errors. No registration
-means native I/O. No SQL extension installation is needed.
+means native I/O. No SQL extension installation is needed. Version 2 adds
+two required startup callbacks; a version 1 library is rejected before the
+server reads the new fields. Rebuild the provider against matching headers.
 
 - `write` receives a contiguous page batch within one segment. Only
   `[start_lsn, end_lsn)` is new, stable WAL. The physical batch can
@@ -67,10 +69,30 @@ means native I/O. No SQL extension installation is needed.
   flush without writes or a synchronous-open method. Core handles the
   native descriptor, sync policy, retries, wait reporting and statistics.
 
-Both callbacks run in a critical section under `WALWriteLock`. Returning
+These two callbacks run in a critical section under `WALWriteLock`. Returning
 without native delegation or delegating twice triggers `PANIC` before
-core can publish progress. File lifecycle, recovery, standby writes and
-archive handling are unchanged. This API cannot replace local storage.
+core can publish progress.
+
+During clean primary startup and local crash recovery:
+
+- `read` runs at the page read in
+  [XLogPageRead](../../postgres/src/backend/access/transam/xlogrecovery.c)
+  after core selects and opens the segment. The request identifies the
+  file timeline, page LSN, minimum required bytes and checkpoint context.
+  Call `WalStorageNativeRead()` exactly once with the original request.
+  It returns the actual byte count or -1. Core preserves that result and
+  `errno` across the callback, so a provider cannot report a short read
+  as success. Missing or repeated delegation stops startup. Inspect only
+  returned bytes and never retain the pointer.
+- `finish_recovery` receives a read-only snapshot after PG19 adjusts for
+  missing continuations and before it initializes insertion state. It
+  separates the last complete record end from the proposed insertion LSN
+  and preserves the aborted-record and missing-page positions. There is
+  no native delegation for this notification.
+
+Archive and standby recovery bypass these callbacks. File selection,
+page and record validation, redo and segment lifecycle remain native.
+Version 2 does not authorize a service `resume` or replace local storage.
 
 The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
 pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
@@ -97,7 +119,8 @@ make -j2 -C src/test/modules/test_wal_storage check
 The [test module](../../postgres/src/test/modules/test_wal_storage)
 uses backend-local counters in a disposable cluster. It exercises
 registration errors, partial pages, segment completion, buffered writes,
-flush-only requests, crash recovery and missing delegation. To test the
+flush-only requests, checkpoint reads, crash recovery and missing or
+duplicate delegation. To test the
 native path, run `make -j2 check MAX_CONNECTIONS=4` with and without
 the build flag. To run the same regressions with pass-through enabled,
 use the enabled build and set `TEMP_CONFIG` to the absolute path of a

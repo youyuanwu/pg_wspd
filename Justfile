@@ -31,6 +31,9 @@ test: install
     TESTLOGDIR="$PGRX_HOME/tmp_check/log" \
     prove -I postgres/src/test/perl crates/core/t/*.pl
 
+provider-test:
+    make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/modules/test_wal_storage" check
+
 storage-test:
     cargo test --locked -p pg_wspd_storage
 
@@ -46,4 +49,5 @@ check:
     just storage-test
     just storage-pg-test
     just ipc-test
+    just provider-test
     just test

@@ -1,5 +1,11 @@
 # Bootstrap and recovery
 
+**Current implementation:** the [version 2 provider](postgresql-wal-api.md#native-pass-through-api)
+delegates startup page reads to PostgreSQL and reports its recovery
+positions. Local WAL remains authoritative. The external recovery protocol
+below is not yet enabled: it requires independent evidence of the durable
+end and the reason for a failed record read.
+
 The [first external primary](../design.md#initial-scope) is a fresh,
 disposable, single-timeline cluster. It uses three
 [provider operations](postgresql-wal-api.md#initial-provider-contract)

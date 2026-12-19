@@ -2,7 +2,7 @@
 
 Start with the [design overview](design.md) for the architecture and scope.
 The current fork supports **native pass-through only**. Use the
-[Rust provider](#rust-pass-through-provider) to observe writes and flushes
+[Rust provider](#rust-pass-through-provider) to observe writes, flushes and recovery
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
 and [shared-memory service](architecture/ipc.md) run independently;
@@ -55,19 +55,23 @@ After `just init`, `just storage-pg-test` imports a real PG19 checkpoint
 segment into the store, compares the raw files byte for byte and runs
 `pg_waldump` directly against the store. No server is needed for this test.
 
-`just check` runs formatting, Clippy, both storage suites, `just ipc-test` and `just test`.
-The latter installs the extension and uses PostgreSQL's TAP harness to start an isolated
-cluster, test late-load rejection, observe callbacks across sessions and
-verify committed data after an immediate stop and crash recovery.
+`just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
+`just provider-test` (the fork's C provider) and `just test` (Rust provider).
+The latter installs the extension and uses PostgreSQL's TAP harness to
+exercise late loading, shared counters, crash replay and an incomplete
+cross-segment record in a disposable cluster.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
 Do not preload the C test provider alongside it. Registration is
 cluster-wide; installing the SQL extension exposes diagnostics only.
+Version 2 requires rebuilding both the server and the provider. Use a fresh
+test cluster or recreate the SQL extension to install the new diagnostic.
 
 ```sql
 CREATE EXTENSION pg_wspd;
 SELECT * FROM pg_wspd_wal_stats();
+SELECT * FROM pg_wspd_recovery_stats();
 ```
 
 `writes` counts completed batches. `logical_bytes` counts newly written
@@ -76,3 +80,12 @@ completed barriers, not necessarily system calls; `segment_flushes` is
 the subset ending on segment boundaries. Counters are shared across
 processes and reset when PostgreSQL recreates shared memory. Each counter
 is sampled independently, so concurrent writes can affect comparisons.
+
+`pg_wspd_recovery_stats()` reports full local startup page reads (including
+re-reads) and the subset fetched for checkpoint lookup. `record_end` is
+the end of the last complete record. `insert_lsn` is PostgreSQL's chosen
+restart position, not the current live insertion point. If a continuation
+is missing, `aborted_record` and `missing_continuation` identify the
+interrupted record and the page where writing resumes. Positions are
+text in PostgreSQL LSN notation (cast with `::pg_lsn`), or NULL when
+unavailable. These observations do not establish external durability.

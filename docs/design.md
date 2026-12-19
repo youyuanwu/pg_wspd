@@ -2,8 +2,8 @@
 
 **Status: experimental, native pass-through only.** The [PostgreSQL submodule](../postgres)
 uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
-[Version 1](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches
-primary writes and flushes through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
+[Version 2](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches primary
+writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
 PostgreSQL still uses `pg_wal`. The [standalone IPC service](architecture/ipc.md)
 owns a separate POSIX store. PostgreSQL integration and cluster binding are not yet implemented.
 

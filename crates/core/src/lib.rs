@@ -1,11 +1,11 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use pgrx::{PgMemoryContexts, prelude::*};
 
 pgrx::pg_module_magic!(name, version);
 
-const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 1);
+const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 2);
 
 #[derive(Default)]
 struct Counters {
@@ -14,6 +14,12 @@ struct Counters {
     physical_bytes: AtomicI64,
     flushes: AtomicI64,
     segment_flushes: AtomicI64,
+    recovery_pages: AtomicI64,
+    checkpoint_pages: AtomicI64,
+    record_end: AtomicU64,
+    insert_lsn: AtomicU64,
+    aborted_record: AtomicU64,
+    missing_continuation: AtomicU64,
 }
 
 // PostgreSQL sets this process-local pointer before initializing or attaching.
@@ -66,6 +72,30 @@ unsafe extern "C-unwind" fn flush_wal(tli: pg_sys::TimeLineID, end_lsn: pg_sys::
 }
 
 #[pg_guard]
+unsafe extern "C-unwind" fn read_wal(request: *const pg_sys::WalStorageRead) {
+    let nread = unsafe { pg_sys::WalStorageNativeRead(request) };
+    if nread == pg_sys::XLOG_BLCKSZ as i32 {
+        let stats = counters();
+        stats.recovery_pages.fetch_add(1, Relaxed);
+        if unsafe { (*request).fetching_checkpoint } {
+            stats.checkpoint_pages.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn finish_recovery(result: *const pg_sys::WalStorageRecovery) {
+    let result = unsafe { &*result };
+    let stats = counters();
+    stats.record_end.store(result.record_end, Relaxed);
+    stats.insert_lsn.store(result.insert_lsn, Relaxed);
+    stats.aborted_record.store(result.aborted_record, Relaxed);
+    stats
+        .missing_continuation
+        .store(result.missing_continuation, Relaxed);
+}
+
+#[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     if !unsafe { pg_sys::process_shared_preload_libraries_in_progress } {
         error!("pg_wspd must be loaded via shared_preload_libraries");
@@ -75,6 +105,8 @@ pub extern "C-unwind" fn _PG_init() {
         api_version: pg_sys::WAL_STORAGE_API_VERSION,
         write: Some(write_wal),
         flush: Some(flush_wal),
+        read: Some(read_wal),
+        finish_recovery: Some(finish_recovery),
     };
     unsafe {
         // The provider table is copied, but PG19 retains the shmem callbacks.
@@ -108,5 +140,37 @@ fn pg_wspd_wal_stats() -> TableIterator<
         stats.physical_bytes.load(Relaxed),
         stats.flushes.load(Relaxed),
         stats.segment_flushes.load(Relaxed),
+    ))
+}
+
+#[pg_extern]
+#[allow(
+    clippy::type_complexity,
+    reason = "pgrx needs the SQL column names and types in the function signature"
+)]
+fn pg_wspd_recovery_stats() -> TableIterator<
+    'static,
+    (
+        name!(pages, i64),
+        name!(checkpoint_pages, i64),
+        name!(record_end, Option<String>),
+        name!(insert_lsn, Option<String>),
+        name!(aborted_record, Option<String>),
+        name!(missing_continuation, Option<String>),
+    ),
+> {
+    let stats = counters();
+    let lsn = |value: &AtomicU64| {
+        let pos = value.load(Relaxed);
+        (pos != u64::from(pg_sys::InvalidXLogRecPtr))
+            .then(|| format!("{:X}/{:08X}", pos >> 32, pos as u32))
+    };
+    TableIterator::once((
+        stats.recovery_pages.load(Relaxed),
+        stats.checkpoint_pages.load(Relaxed),
+        lsn(&stats.record_end),
+        lsn(&stats.insert_lsn),
+        lsn(&stats.aborted_record),
+        lsn(&stats.missing_continuation),
     ))
 }
