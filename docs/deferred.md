@@ -32,7 +32,7 @@ Feature support can wait; preventing silent access to stale or absent WAL
 cannot. These checks apply only to external mode.
 
 **Delivery order:** implement the binding guard and external protocol,
-then bounded startup/redo and resume, then live write/flush and maintenance
+then snapshot-based startup/redo and resume, then live write/flush and maintenance
 dispatch. Test each behind the gate. Enable first-start cutover only once
 the combined path passes below. A dual-write mode, importing an existing
 staging snapshot or restoring local segments is not an intermediate step.
@@ -71,10 +71,28 @@ staging snapshot or restoring local segments is not an intermediate step.
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
   not disrupt the current writer.
+- [ ] Exercise [file semantics](architecture/wal-storage.md#external-segment-semantics)
+  against a native fixed-size file. Write at nonadjacent offsets, read the
+  zero-filled space between them and rewrite a partial page at its original
+  offset. Reject a changed protected prefix and out-of-segment access.
+  Confirm an unwritten range is readable but a missing published file,
+  truncated segment or damaged block is never reported as zeros.
+- [ ] Crash between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
+  Check old-or-new images across multiple segments, including a same-offset
+  rewrite that does not increase the high-water mark. Crash again while
+  restoring the undo journal. Confirm `resume` alone changes no file
+  bytes, snapshot ID or durable flush receipt.
+- [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
+  a complete switch record but inside the padding, then crash before the
+  switch finishes. PG must resume at the next segment, write a committed
+  row and replay across the switch on a second crash. Check for no padding
+  upload during `resume` and no lost commits. Reject a corrupt switch
+  record rather than skipping the rest of that segment.
 - [ ] Distinguish a partial final header or continuation from a corrupt
   durable record followed by acknowledged commits. The latter must fail
-  startup without changing the WAL bytes or active tail. Crash during
-  `resume` and verify the acknowledged prefix survives.
+  startup without changing the WAL bytes. Test `I < F` for a genuine
+  incomplete tail and verify the first page rewrite preserves every
+  earlier complete record and clears stale bytes beyond the new end.
 - [ ] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
   with no local segments. Force a checkpoint whose redo precedes the
   checkpoint record, then commit **after** it. Stop immediately, restart
@@ -90,7 +108,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   `resume` before reply, and the first overwrite-continuation record.
   Crash before and after checkpoint control-file publication and during
   redo. Verify bounded failure, no fallback or blind retry, and successful
-  recovery from the published prefix. No rejected generation may append.
+  recovery from the published images. No rejected generation may write.
 - [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
   the service. Restart cleanly, then crash during startup's first new WAL
   write. Verify the next start does not skip required replay. Assert no

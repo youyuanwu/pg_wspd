@@ -5,7 +5,7 @@
 | Access path | Provider interaction |
 | --- | --- |
 | Native `initdb` and first postmaster start | [Bootstrap once](recovery.md#first-start-bootstrap) with explicit authorization, before launching WAL users. |
-| Startup and crash redo | `start` establishes ownership, `read` supplies WAL and `resume` sets the validated insertion point. |
+| Startup and crash redo | `start` pins the segment images. PG determines the insertion point from `read` results; `resume` grants write ownership without changing the files. |
 | Backend commit, WAL writer, buffer eviction and segment switch | [Write and flush](wal-storage.md#write-and-commit-path) through `XLogWrite()`, including flush-only requests. |
 | Checkpoint and shutdown | Use the same durability barrier. Retain every external segment; do not scan local files to decide what to remove. |
 
@@ -22,9 +22,9 @@ in addition to the [page and batch dispatch](postgresql-wal-api.md#external-disp
   Do not install, recycle, rename, close or sync a native segment. Keep
   native descriptor state invalid; assert that file helpers are unreachable
   in external mode. Preserve the native `initdb` path.
-- Skip `RemoveOldXlogFiles()` and physical removal accounting. A retained
-  single-timeline prefix and its exclusive end define the contiguous
-  inventory; the oldest segment follows from `base`, not a directory scan.
+- Skip `RemoveOldXlogFiles()` and physical removal accounting. Use the
+  published segment inventory for the oldest and newest files, not a
+  directory scan or a flush LSN. An allocated segment need not be full of WAL.
   Reject callers that require capabilities beyond this model. Capacity
   exhaustion stops writing, never triggers eviction.
 - Guard generic `WALRead()` and local segment readers before opening
@@ -84,7 +84,7 @@ retirements. Recover inventory and pending reclamation after a crash.
 - **Receive.** [WAL receiver](../../postgres/src/backend/replication/walreceiver.c)
   writes and syncs outside `XLogWrite()`. Use a separate standby store and
   one authorized writer at a time. On reconnect verify any repeated prefix
-  before appending new bytes. Publish received write and flush positions
+  before writing at the negotiated offset. Publish received write and flush positions
   separately; replay progress still belongs to the startup process.
 - **Promote.** Stop and fence the receiver. Core selects the fork point
   and new timeline, preserves the old partial segment and installs the

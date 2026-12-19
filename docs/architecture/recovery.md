@@ -4,15 +4,16 @@
 supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
 Subsequent startup reads and crash redo still use local files.
 **Local WAL remains authoritative.** The external recovery protocol
-below is not yet enabled. PG19 can [validate a recovery boundary](#validating-the-end-of-wal)
-and the storage library can [publish a shorter tail](wal-storage.md#recovery-tail-publication),
-but neither IPC mode exposes tail shortening.
+below is not yet enabled. The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
+and [append-store tail cut](wal-storage.md#recovery-tail-publication) are
+prototype mechanisms. External recovery will use segment images and leave
+the end-of-WAL decision in PostgreSQL.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
 disposable, single-timeline cluster. It uses three
 [provider operations](postgresql-wal-api.md#initial-provider-contract)
-(`start`, `read` and `resume`) to recover from the service's
-[durable end](wal-storage.md#service-and-persistence).
+(`start`, `read` and `resume`) to recover from a pinned set of
+[durable segment images](wal-storage.md#external-segment-semantics).
 
 ## First-start bootstrap
 
@@ -194,8 +195,9 @@ the data-directory and target locks; do not launch children mid-conversion.
    the [local guard](#additional-requirements-before-external-activation)
    before any removal. Reserve the empty store and persist the matching
    pending identity and generation on both sides before uploading.
-2. **Verified.** Only the importing postmaster may append the agreed
-   range. Flush and read it back byte-for-byte, then decode through the
+2. **Verified.** Only the importing postmaster may write the agreed
+   range into zero-initialized segments. Flush and read it back byte-for-byte,
+   verify the remaining space is initialized, then decode through the
    exact shutdown end over IPC. Persist the verified end and checksum on
    the service, then locally. All native segments are still intact.
 3. **Retiring.** Durably record intent locally before the first unlink.
@@ -206,7 +208,7 @@ the data-directory and target locks; do not launch children mid-conversion.
 4. **Active.** The service commits the binding against that retirement
    receipt, then the postmaster durably marks the local binding active.
    Enter read-only recovery, **not** normal writing. The import end is
-   the initial durable end, never a permanent ceiling or restart position.
+   the first barrier position, never a file length or permanent ceiling.
 
 On interruption, reacquire [exclusive ownership](#binding-and-ownership).
 Before retirement, verify every source and the accepted upload prefix.
@@ -225,41 +227,40 @@ redo, or a postmaster shared-memory reset. The store is **current because
 every post-cutover write goes there**, not because restart copies `pg_wal`.
 
 ```text
-postmaster    start(active binding) -> generation G, [base,D), startup ticket
-startup       read(checkpoint), read(redo ... D), validate stop against [base,D)
-startup       resume(G, D, decision, evidence, ticket) -> written = durable = I
+postmaster    start(active binding) -> generation G, segment snapshot S, ticket
+startup       read checkpoint and redo pages from S; PostgreSQL determines I
+startup       resume(G, S, protect_before=I, ticket) -> write grant for G
 PostgreSQL    initialize WAL buffers at I; emit any required recovery WAL
-WAL users     write contiguous ranges; flush before publishing durable progress
-next startup  new generation, new D from the manifest; no native segment lookup
+WAL users     write segment offsets; flush before publishing durable progress
+next startup  new generation, latest published images; no native segment lookup
 ```
 
-1. **Freeze the stream.** Revoke and drain the prior generation, discard
-   unflushed bytes and verify the durable manifest even if the service
-   survived PostgreSQL. Pin the resulting `[base,D)` and service incarnation
-   in shared memory. The binding identifies the store, not its advancing
-   tail. Only startup may redeem the generation's ticket. Early auxiliary
-   processes may attach but cannot append.
+1. **Freeze the files.** Revoke and drain the prior generation, undo
+   unpublished writes and verify the durable manifest even if the service
+   survived PostgreSQL. Pin snapshot `S` and the service incarnation in
+   shared memory. The binding identifies the store, not the end of WAL.
+   Only startup may redeem the ticket. Early auxiliary processes may
+   attach but cannot write.
 2. **Locate the checkpoint.** In [InitWalRecovery](../../postgres/src/backend/access/transam/xlogrecovery.c),
    use local `pg_control` to locate the checkpoint **in the service**.
    Require the expected timeline, system ID, geometry, checkpoint payload
    and a retained redo pointer. Validate any earlier `XLOG_CHECKPOINT_REDO`
-   record. A clean shutdown requires a shutdown checkpoint ending at `D`.
-   A dirty cluster must replay even when its last checkpoint was a shutdown
-   record. Reject inconsistent clean state or missing required WAL.
+   record. A clean startup requires a shutdown checkpoint with no subsequent
+   WAL, not a checkpoint at physical EOF. A dirty cluster must replay even
+   when its last checkpoint was a shutdown record. Never skip later writes
+   based on the checkpoint type alone or tolerate missing required WAL.
 3. **Replay.** Route checkpoint lookup, `PerformWalRecovery`, prefetch,
    `FinishWalRecovery` and evidence reads through the same
-   [bounded page source](postgresql-wal-api.md#external-dispatch-proposed).
+   [segment page source](postgresql-wal-api.md#external-dispatch-proposed).
    PG19 applies records from the checkpoint's redo position, which can
    precede the checkpoint itself. Require replay through the checkpoint
    and all required consistency points. Local data-directory sync and
-   redo's WAL-before-data checks still apply; redo cannot extend `D`.
-4. **Resume.** [Validate the stop](#validating-the-end-of-wal) and send
-   the original PG decision plus evidence to the service. Let `I` be PG's
-   proposed insertion LSN, not necessarily its last complete record end.
-   Never cut below a required consistency point or discard any complete
-   record. A durable byte position in a record is not a commit boundary.
-   Require an exact durable acknowledgement at `I` before initializing
-   insert, write and flush progress. On a partial page retain exactly the
+   redo's WAL-before-data checks still apply; redo cannot modify `S`.
+4. **Resume.** PostgreSQL [validates the stop](#validating-the-end-of-wal)
+   and chooses `I`, not necessarily its last complete record end. Require
+   the [write grant](ipc.md#external-service-protocol-proposed) for `S`
+   and `I` before initializing insert, write and flush progress. This
+   changes permission, not files. On a partial page retain exactly the
    verified prefix before `I`; at a missing continuation start a new page
    and let PG19 emit and flush `OVERWRITE_CONTRECORD` first.
 5. **Open for writes.** Ensure `pg_control` durably indicates a non-clean
@@ -270,11 +271,11 @@ next startup  new generation, new D from the manifest; no native segment lookup
    and shutdown, uses the [external write path](wal-storage.md#write-and-commit-path).
 
 If `resume` or its reply is interrupted, abort startup. A new owner must
-read the published manifest and replay again. If the cut persisted but
-the overwrite record did not, the retained fragments must still lead PG
-to the same missing page. Never reuse the old ticket or blindly issue a
-second cut. A crash after durable WAL but before a local checkpoint update
-replays from the older valid checkpoint; the service retains its WAL.
+pin the published images and replay again. Until the first post-recovery
+barrier publishes a successor, the same fragments must lead PG to the
+same missing page. Never reuse the old ticket. A crash after durable WAL
+but before a local checkpoint update replays from the older valid
+checkpoint; the service retains its WAL.
 
 Route required server reads through the provider and explicitly reject
 [unsupported consumers](../deferred.md) rather than letting them see empty
@@ -361,47 +362,31 @@ alone cannot protect a store shared by two different directories.
 
 ## Validating the end of WAL
 
-The clean bootstrap implements the complete-prefix case only. For incomplete
-records the [PG19 tests](../../postgres/src/test/modules/test_wal_storage/t/001_provider.pl)
-use a disposable primary and an explicitly bounded page source. The
-[storage checks](../../crates/storage/src/resume.rs) still run separately.
-External crash redo must use the same pinned snapshot throughout replay
-and verification. Never use native redo results against an older snapshot.
+**PostgreSQL decides where WAL ends.** Its reader works on the same
+immutable snapshot throughout replay and verification. Segment size says
+which offsets are addressable. The last barrier `F` says which flush was
+acknowledged. Neither says which record is last. File reads can return
+initialized zeros beyond `F`; zero bytes alone do not establish EOF.
 
-Let `D` be the exclusive durable end returned by `start`. It is a byte
-boundary, not necessarily a record boundary. Verify the service's range
-integrity through `D` independently of PostgreSQL's record checks. Record
-the reason reading stopped, the first rejected record's start, its length
-when available, and the first unavailable byte. Preserve this evidence
-through `FinishWalRecovery()`; `EndOfLog` alone is not proof of a safe tail.
+Preserve the failed decoder position through `FinishWalRecovery()`.
+Recheck the last complete record, CRC, page headers, previous-record links
+and insertion-page prefix against `S`. Use integrity-checked coverage to
+distinguish real record fragments from unwritten space, including split
+headers and continuations. Require every intervening byte to be accounted
+for by records, alignment, headers or PG-defined padding. Never treat an
+unexplained gap inside a promised flush or before later WAL as a normal end.
 
-The fork saves the failed decoder position when the prefetcher delivers
-the error, before the final re-read resets the reader. The
-[evidence helper](postgresql-wal-api.md#recovery-evidence) uses a separate
-PG19 reader to verify the last complete record's position, CRC, aligned
-end and insertion-page prefix against the snapshot. If bytes remain, it
-walks their page headers and continuation lengths from the rejected
-position through `D`. It checks available header fields, including split
-previous-record links, without allocating the declared payload or parsing
-error messages. A short provider response anywhere inside `D` is fatal.
+| PG19 observation | PostgreSQL's decision |
+| --- | --- |
+| Complete records followed only by unused space or an unallocated next segment | Resume at the normal aligned end. |
+| Complete `XLOG_SWITCH` with only part of its padding written | Follow [PG19's switch rule](../../postgres/src/backend/access/transam/xlogreader.c) to the next segment boundary. Validate the remaining padding against the initialized file image. Continue reading if the next segment exists; otherwise `I` is that boundary, even when `I > F`. |
+| Provably incomplete final header or payload | Require that the available header or its validated length needs bytes beyond the last written fragment, with no later WAL. Use PG's insertion point, even when `I < F`. Preserve `missingContrecPtr` and `OVERWRITE_CONTRECORD` semantics for interrupted continuations. |
+| Invalid complete record, missing required bytes, corrupt file, changed snapshot, short I/O or ambiguous stop | Fail before `resume`. A CRC error or a missing-continuation pointer alone never authorizes replacement. |
 
-- **Complete prefix:** accept the normal PG19 insertion point when the
-  validated stream accounts for all bytes through `D`, including record
-  alignment, page headers and segment-switch padding.
-- **Incomplete final record:** allow an earlier insertion point only if
-  the verified prefix reaches the last record and the first missing byte
-  is exactly `D`. The record header must itself straddle `D`, or its
-  validated length and page layout must require bytes beyond `D`. Never
-  count zero-filled bytes as evidence. Preserve PG19's `missingContrecPtr`
-  and `OVERWRITE_CONTRECORD` handling in
-  [StartupXLOG](../../postgres/src/backend/access/transam/xlog.c).
-- **Anything else:** a hole, failed integrity check, invalid complete
-  record, unmet checkpoint requirement or ambiguous stop fails startup.
-  Do not call `resume`, shorten WAL or advance the active tail. A CRC
-  failure or `missingContrecPtr` alone does not prove a torn final record.
-
-The service checks the generation, timeline and expected `D` again at
-`resume`. Publish the new tail atomically, preserving the valid last-page
-prefix and retaining any superseded suffix outside the active stream.
-After a crash, recovery must see either the old snapshot or the complete
-new one, never a partially overwritten acknowledged prefix.
+Never move behind a required consistency point or discard a complete
+record. The [v3 evidence helper](postgresql-wal-api.md#recovery-evidence)
+currently rejects a logical record end beyond its supplied byte limit.
+External mode must replace that comparison with the segment checks above,
+not relax it for arbitrary records. The service needs no switch-specific
+operation or record decoder. Only later [offset writes and barriers](wal-storage.md#crash-safe-offset-writes)
+can replace an incomplete suffix or publish a new segment.

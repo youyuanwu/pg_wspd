@@ -7,6 +7,11 @@ segments. A successful `write` transfers bytes to the service; a successful
 
 ## Standalone POSIX store
 
+**Implemented prototype, not the external contract.** Standalone and
+staging mode use a contiguous append cursor, prefix manifest and bounded
+reads. The [external design](#external-segment-semantics) keeps the raw
+segment layout but replaces these rules with file-offset I/O.
+
 The [storage library](../../crates/storage/src/lib.rs) implements the byte
 store independently of PostgreSQL. A [separate IPC service](ipc.md)
 owns one instance of the library. PostgreSQL decodes complete records. The service
@@ -88,6 +93,9 @@ before and after publication, not power loss.
 
 ### Recovery tail publication
 
+This describes the existing append-store experiment only. Its record-aware
+tail cut is **not** the proposed external `resume` operation.
+
 [`WalStore::resume`](../../crates/storage/src/resume.rs) rejects a changed
 timeline, stale durable end, outstanding writes or inconsistent insertion
 positions. It checks every protected block and the published manifest.
@@ -118,37 +126,72 @@ Physical I/O failures fence the handle. The PG19 [evidence helper](postgresql-wa
 and incomplete-record publication are tested separately. No IPC mode
 accepts an incomplete-record transition yet.
 
+## External segment semantics
+
+**Proposed.** Expose the effects of PostgreSQL segment files, not a byte
+queue or a general filesystem. The service owns file descriptors. PostgreSQL
+chooses `(timeline, segment number, offset)` and interprets the bytes.
+
+| File operation | Service behavior |
+| --- | --- |
+| Create | On first authorized write, create a full `wal_segment_size` segment initialized to zero. Sparse storage is fine if unwritten bytes reliably read as zero. Never recreate a missing published file. |
+| Read | Return the exact in-segment range, including initialized zeros beyond the last write. A read never creates a file. Distinguish an unallocated next segment from damage to an existing one. |
+| Write | Replace bytes at the specified offset, preserving the rest. Allow overlaps, page rewrites and nonadjacent offsets; reject out-of-bounds requests, stale owners and changes to protected bytes. |
+| Sync | Publish a crash-consistent version of all earlier dirty ranges and segment metadata across clients. An acknowledgement covers the requested PG flush position, not an inference from the largest offset touched. |
+
+Keep three quantities separate:
+
+- `S` is a durable snapshot: segment identities, versions, checksums and
+  coverage distinguishing bytes written by PG from initialized zero space.
+  Both are readable. A stored zero byte is not evidence of unused space.
+- `F` is the logical LSN covered by a successful PostgreSQL flush barrier
+  in that generation. It is neither physical EOF nor a record boundary.
+- `I` is the insertion LSN chosen by PostgreSQL during recovery. It can
+  precede `F` for an incomplete tail or exceed it after a segment switch.
+  `resume` grants write ownership; it does not resize files, create padding,
+  rewind a manifest or set the old generation's flush receipt to `I`.
+
+For example, in a 16 MiB segment a complete switch record near 4 MiB
+can be durable with writes through only 8 MiB. The rest of the existing
+file already reads as zero. [PG19 advances to 16 MiB](recovery.md#validating-the-end-of-wal)
+and writes offset zero of the next segment. No service-side switch
+parser, synthetic append or special flush of the unused 8 MiB is needed.
+
 ## Write and commit path
 
 **Proposed external mode only.** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
-at `I`, the first append starts exactly at `I`. There is no native write,
+at `I`, the first physical write may start **before** `I` on the same
+page. New logical WAL starts at `I`. There is no native write,
 local spool or asynchronous forwarding step. The service is the sole
 destination for every backend, auxiliary process and shutdown writer.
 
 1. PostgreSQL waits for insertions to finish and serializes writers with
    `WALWriteLock` as today. A backend, WAL writer or checkpointer may do the
    work for other processes. There is no IPC per inserted record.
-2. For each contiguous batch, core supplies only the new valid bytes to
-   the external provider. PG19 writes whole pages locally and can rewrite
-   the last partial page. If a page was written through byte 300 and the
-   next request reaches byte 500, send `[300, 500)`, not the whole page.
-   For a physical batch beginning at `B = segno * segment_size + offset`,
-   check `B <= start_lsn < end_lsn <= B + nbytes` with checked arithmetic.
-   Send `pages[start_lsn-B .. end_lsn-B]` only. Track the previous logical
-   write end separately from the page end.
-   Include actual WAL headers and switch padding; split at segment, ring
-   buffer and 64 KiB IPC payload boundaries. Never expose an unfinished suffix.
+2. Address the physical batch at `B = segno * segment_size + offset`.
+   Check `B <= start_lsn < end_lsn <= B + nbytes` without overflow.
+   Copy the stable image `[B,end_lsn)`, including the unchanged page prefix,
+   not just `[start_lsn,end_lsn)`. If progress moves from byte 300 to 500
+   on a page, PostgreSQL may rewrite bytes 0 through 499 at the same offset.
+   Only 200 bytes advance logical progress. Never copy concurrently changing
+   buffer bytes past `end_lsn`. For a partial final page, explicitly reset
+   its unused suffix to initialized zeros in the same batch, so old fragments
+   cannot reappear after recovery. Include actual page headers and switch
+   padding supplied by PG. Split at ring, segment and 64 KiB IPC boundaries.
 3. The extension copies each range into a bounded shared-memory loan and
-   waits for an exact acknowledgement. The service rejects gaps, overlaps
-   and invalid ranges. It must not retain PostgreSQL buffer pointers.
+   waits for exact offset and length acknowledgements. The service owns
+   accepted bytes and never retains PostgreSQL buffer pointers. PostgreSQL
+   must account for every required range; a later write cannot prove that an
+   earlier request succeeded.
 4. At a segment boundary or requested flush, core asks the provider to
    flush through the **actual** write end it intends to publish. A different
    process may issue this barrier from the one that wrote the bytes.
    Only after success may core advance the flush position and wake waiters.
 
-The invariant is `published flush <= service durable end <= service written
-end` during normal operation. PostgreSQL must also preserve `flush <= write
-<= insert`. This protects both synchronous commits and the WAL-before-data
+PostgreSQL preserves `flush <= write <= insert`. Initialize progress at
+the validated `I` backed by `S`; every subsequent flush advance needs a
+matching barrier in this generation. A page's physical end cannot advance
+logical progress. This protects both synchronous commits and the WAL-before-data
 rule for dirty buffers. `synchronous_commit=off` retains PostgreSQL's usual
 loss window; an IPC enqueue is never a durable acknowledgement. Require
 `fsync=on` in external mode. Local `wal_sync_method` optimizations must
@@ -181,14 +224,41 @@ generation and request ID. Use one client per PostgreSQL process, not a
 connection inherited across `fork()`. Keep PostgreSQL APIs out of the
 protocol and storage engine. A later SPDK backend must pass the same tests.
 
-Persist WAL bytes before publishing a durable end. For example, sync
-append-only data and any new directory entries, then durably publish a
-checksummed manifest identifying the recoverable ranges. Protect the
-bytes of each durable range with an integrity check as well as its
-metadata, including any partial last page. Acknowledge the barrier only
-after both steps. An interrupted update must not damage a
-previously acknowledged prefix. On reopen, validate the manifest and data,
-ignore uncommitted suffixes and reject missing or corrupt durable ranges.
+### Crash-safe offset writes
+
+The prototype's single tail journal cannot protect arbitrary overwrites.
+Generalize it to an undo journal for changed blocks. Keep native names and
+fixed-size raw files; version the **manifest**, not the WAL format. Recovery
+reads only a reconciled snapshot and ends before live writes begin. Live
+reads see accepted writes. No other process may read the private store
+directly while it is active.
+
+1. `resume` adopts the recovery baseline `S` and protects bytes before `I`.
+   An overlapping write must match the protected portion byte-for-byte.
+   PG may replace an incomplete suffix only after [validating the stop](recovery.md#validating-the-end-of-wal).
+   Each successful barrier extends protection in the **current** generation.
+2. Before first modifying a published block since the last barrier, verify
+   and save its complete preimage, or a verified initialized-zero marker.
+   Protect at least the WAL page or storage write unit, whichever is larger.
+   Record new-file creation intents too. Bind the journal to the manifest
+   version, checksum it and sync entries and directory before changing the
+   affected files. Never replace a preimage with a later unflushed rewrite.
+3. At a barrier, sync all dirty segments and directory entries. Atomically
+   publish the next checksummed manifest with inventory, coverage, block
+   checksums and barrier receipt; sync its directory before acknowledging
+   or retiring the journal. A same-offset rewrite is dirty even if the
+   largest offset did not change. Never skip it based on LSN equality.
+4. On restart or ownership change, reconcile before granting any reads.
+   With the old manifest, restore protected blocks and undo only journaled
+   creations. Verify the reconstructed image and sync files and directories
+   before clearing undo state; repeating recovery must be safe. With the
+   new manifest, ignore the superseded journal. Reject ambiguous metadata,
+   missing or short published files and any unexplained checksum failure.
+   Never infer initialization from a filesystem hole.
+
+A crash must expose the old or new image, never a mixture across pages or
+segments. A lost reply may leave the new image durable. This is atomic
+barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
 
 ## Process initialization

@@ -32,10 +32,10 @@ is proposed, not enabled by today's `pg_wspd.bootstrap=on`.
 
 1. **Bind.** Verify and import native shutdown WAL once. Persist the binding
    and retire local segments before admitting any external writer.
-2. **Recover.** On every start, fence the old owner and pin the service's
-   durable range. [Read and replay](architecture/recovery.md#from-native-initialization-to-external-writes)
-   from that range only. Startup must validate and `resume` before insertion.
-3. **Write.** Every WAL producer appends through IPC. Publish durability
+2. **Recover.** Fence the old owner and pin the durable segment images.
+   PostgreSQL [reads and replays](architecture/recovery.md#from-native-initialization-to-external-writes)
+   them, chooses the insertion point and calls `resume` to acquire write access.
+3. **Write.** Every WAL producer writes at segment offsets over IPC. Publish durability
    only after the service barrier. Restart repeats step 2, never step 1.
 
 ### External mode admission
@@ -78,15 +78,15 @@ See [build modes and patch scope](architecture/postgresql-wal-api.md#build-modes
                                       iceoryx2 request/reply
                                                |
                                       WAL storage service
-                                      ordered writes, durable end,
-                                      segment index and reads
+                                      segment reads, offset writes,
+                                      ordered durability barriers
                                                |
                                       private POSIX store first
 ```
 
-PostgreSQL owns WAL format, LSN allocation, group commit, checkpoints,
-redo and transaction acknowledgement. The service checks byte ranges,
-integrity and recovery evidence; it never decides which records to replay.
+PostgreSQL owns WAL format, record validity, end-of-WAL detection, insertion,
+group commit and redo. The service implements [fixed-size segment I/O](architecture/wal-storage.md#external-segment-semantics),
+integrity and durability. It neither parses records nor enforces an append cursor.
 
 - The [external provider contract](architecture/postgresql-wal-api.md#initial-provider-contract)
   requires `start`, `write`, `flush`, `read` and `resume`.
@@ -103,11 +103,11 @@ The provider owns **WAL segment bytes and their inventory**. PostgreSQL
 decides which timeline, source and byte range a consumer may use. A segment
 is addressed by store, system identifier, timeline and segment number, not
 by pathname. Use the cluster's segment and WAL block sizes, and half-open
-byte ranges. A file's physical length is not a write or durability position.
+byte ranges. Neither file length nor the last flush LSN defines the end of WAL.
 
 | Resource | Owner in external mode |
 | --- | --- |
-| Active, completed and historical WAL segments, including partial tails | Service. Track valid ranges, durability and segment identity across restart. |
+| Active, completed and historical WAL segments | Service. Preserve offset writes, initialized zeros, integrity and durable versions across restart. |
 | WAL buffers, record validation, redo, timeline selection, replication feedback and retention policy | PostgreSQL. A buffer hit need not visit storage. |
 | `pg_control`, binding, timeline and backup history files, archive status, slot state and WAL summaries | PostgreSQL. Keep these local with their existing durability rules. Reconcile references to service segments on restart. |
 | Archive, backup and offline tool inputs | Explicit exports or streams of pinned bytes plus required metadata. These are not an alternate live store. |
@@ -127,7 +127,7 @@ turn `pg_wal` into a virtual filesystem.
 2. **Standalone service.** Test multiple clients, partial pages, segment
    switches, flush-only requests, capacity limits and stale generations.
    Crash between data sync, manifest publication and reply. Reopen and
-   compare recovered bytes with the acknowledged prefix.
+   compare the recovered segment images with the last published versions.
 3. **External primary.** Deliver [recovery and writing together](deferred.md#required-before-enabling-the-first-external-primary).
    Exercise concurrent commits, WAL buffer eviction,
    `pg_switch_wal()`, checkpoints, clean restart and crash redo with no

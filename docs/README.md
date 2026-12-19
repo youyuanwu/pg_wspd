@@ -17,7 +17,9 @@ The service assigns the staging store ID and fences stale postmaster
 generations. No manual store ID or generation is needed for staging.
 
 **Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
-uses the same service stream for live WAL and crash recovery. See the
+uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
+for live WAL and crash recovery, not the prototype's append-only API.
+PostgreSQL decides where writing resumes. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and
 [acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
 Do not remove native WAL or use a staged target for crash recovery.

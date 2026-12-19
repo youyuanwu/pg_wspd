@@ -170,6 +170,11 @@ does not permit replay from the staged snapshot or change native writes.
 
 ## Recovery evidence
 
+**Current bounded-snapshot helper.** Its two outcomes and exact-end
+checks apply to v3 staging and test fixtures. They cannot model a switch
+whose logical end exceeds the last flush. The [external reader](#external-dispatch-proposed)
+must use segment coverage and keep record evidence inside PostgreSQL.
+
 Inside `finish_recovery` only, a provider with an independently verified
 snapshot can call `WalStorageValidateRecovery(durable_end, reader, evidence)`.
 This is an additive v3 helper, not a callback table change. The reader has
@@ -229,11 +234,11 @@ timeline and pinned service incarnation (semantics, not a final C ABI):
 
 | Operation | Contract |
 | --- | --- |
-| `start(binding_or_bootstrap, expected_generation, owner)` | Conditionally acquire [exclusive ownership](recovery.md#binding-and-ownership) once per server generation. Return the new generation, retained range and fixed recovery durable end. Never evict a live owner. |
-| `write(tli, segno, offset, bytes)` | Accept the exact next range within one segment. Success means all bytes are owned by the service, not necessarily durable. |
-| `flush(tli, end_lsn)` | Make the contiguous stream through the exclusive end durable and recoverable, including segment metadata. Covers writes by all PostgreSQL processes. |
-| `read(tli, segno, offset, length)` | Return exact stored bytes, distinguishing the known end of WAL from a hole, corruption or I/O failure. |
-| `resume(tli, expected_durable_end, decision, evidence, ticket)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) once for the pinned recovery snapshot. Require both returned ends to equal `decision.insert_lsn`. This is not a general truncate operation. |
+| `start(binding_or_bootstrap, expected_generation, owner)` | Acquire [exclusive ownership](recovery.md#binding-and-ownership). Return generation, pinned segment snapshot `S`, last barrier receipt and startup ticket. Never evict a live owner. |
+| `write(tli, segno, offset, bytes, zero_suffix_len)` | Write at the given offset in one segment. Optionally zero the unused suffix of the final page explicitly. Overlaps are legal subject to [prefix protection](wal-storage.md#crash-safe-offset-writes). Acknowledge the actual range, not a new append cursor. |
+| `flush(tli, through_lsn)` | Make all preceding writes across clients and the associated metadata durable. Return the published version and covered PG flush position. |
+| `read(tli, segno, offset, length)` | Read exactly from the selected segment image, including initialized zeros. Return coverage separately. Distinguish an unallocated segment from an I/O or integrity error. |
+| `resume(tli, snapshot_id, protect_before, ticket)` | Once per generation, release the recovery read phase and grant write access. `protect_before` is PG's [validated insertion LSN](recovery.md#validating-the-end-of-wal). Do not change segment contents or publish a new flush position. |
 
 For [first start](recovery.md#first-start-bootstrap), `start` accepts an
 explicit bootstrap request with validated source metadata and an expectation
@@ -267,21 +272,21 @@ can silently skip I/O. Keep the v3 native delegation checks intact.
 | --- | --- |
 | Startup | Establish the [pinned snapshot](ipc.md#external-service-protocol-proposed) before user processes access WAL. Use `BaseInit()` only for process-local attachment. |
 | `XLogPageRead()` | Dispatch **before** `WaitForWALToBecomeAvailable()` or file selection. No `readFile`, `ws_file`, archive lookup or native retry. Initialize timeline-1 history and maintain page offset, reader timeline and read accounting. |
-| `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Require the [evidence check](#recovery-evidence) and synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
-| `XLogWrite()` | Derive the logical segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch only the valid slice, never call the native helper. |
+| `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
+| `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |
 | `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
 | Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
 
-For a page starting at `P` in `[base,D)`, request exactly
-`min(XLOG_BLCKSZ, D-P)` bytes. Initialize unused memory but report only
-real bytes. Nonblocking prefetch may return `XLREAD_WOULDBLOCK`; it is
-not a stop. A blocking request crossing `D` may report exhaustion only
-for sequential end discovery, never for a required checkpoint, redo
-start or final re-read. Preserve the attempted position through deferred
-prefetch errors. A hole, short response, changed range, invalid complete
-record or transport error is fatal. Check partial and split headers before
-the decoder consumes unavailable bytes. Never infer EOF from zeroes or a
-failed service request. The narrow v3 bootstrap reader is not this route.
+For an existing segment, request a full `XLOG_BLCKSZ` page at its
+file offset, even across the last flush LSN. The service returns the
+actual image. PG uses coverage to distinguish record bytes from unused
+space: do not let a split header or payload borrow zeros to appear complete.
+Preserve normal PG handling of switch padding. Nonblocking prefetch may
+return `XLREAD_WOULDBLOCK`; it is not a stop. Preserve the attempted
+position through deferred errors. Only sequential end discovery may stop
+at proven unused space or an unallocated next segment. Missing required
+WAL, short responses, changed snapshots and corrupt records are fatal.
+The narrow v3 bootstrap reader is not this route.
 
 ## Extending the contract
 
@@ -298,7 +303,7 @@ to the native provider for an externally bound cluster.
 | Read handles | Pin a segment generation and readable range, read by offset, release on close, error or client death. A handle is opaque, not an OS descriptor. |
 | Retention | Retire eligible identities, report actual removals and reclaim bytes only after pins drain. Allocation, preallocation and physical reuse are provider choices. |
 | Timeline branch | Atomically install a child timeline's inherited prefix at a fork LSN without mutating the parent. |
-| Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Do not turn ordinary primary writes into random overwrites. |
+| Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Offset-write authority on a primary does not authorize replacing segment history. |
 | Export | Stream a pinned range to a consumer or materialize a temporary standard segment for a path-only interface. Build on reads rather than requiring a second storage engine. |
 
 Open, close, create, copy, rename, truncate and unlink in the native path
