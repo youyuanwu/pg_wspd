@@ -1,12 +1,14 @@
 use iceoryx2::{
+    node::{Node, NodeState, NodeView},
     port::{BackpressureAction, server::Server as Port},
-    prelude::AllocationStrategy,
+    prelude::{AllocationStrategy, CallbackProgression, PayloadHeader},
 };
 
 use super::*;
 
 pub enum Operation<'a> {
-    Stage { stage: Stage, mode: StageMode },
+    Stage { start: Start, grant: &'a mut Grant },
+    Confirm { transition: u128 },
     Attach,
     Status,
     Write { lsn: u64, bytes: &'a [u8] },
@@ -17,6 +19,8 @@ pub enum Operation<'a> {
 pub struct Server {
     port: Port<ipc::Service, [u8], Request, [u8], Reply>,
     identity: Identity,
+    staging: Option<Config>,
+    pending: bool,
     uploader: Option<u128>,
     buffer: Vec<u8>,
 }
@@ -32,20 +36,8 @@ impl Server {
         Self::open(root, identity)
     }
 
-    pub fn bind_stage(root: impl AsRef<Path>, store_id: u64) -> io::Result<Self> {
-        if store_id == 0 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "invalid staging store ID",
-            ));
-        }
-        Self::open(
-            root,
-            Identity {
-                store_id,
-                ..Default::default()
-            },
-        )
+    pub fn bind_stage(root: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open(root, Identity::default())
     }
 
     fn open(root: impl AsRef<Path>, identity: Identity) -> io::Result<Self> {
@@ -60,6 +52,10 @@ impl Server {
             .map_err(ipc_error)?;
         Ok(Self {
             port,
+            staging: (identity.generation == 0)
+                .then(|| endpoint_config(root.as_ref()))
+                .transpose()?,
+            pending: false,
             identity,
             uploader: None,
             buffer: vec![0; MAX_PAYLOAD],
@@ -82,14 +78,13 @@ impl Server {
             );
             return Ok(true);
         }
-        let mut expected = self.identity;
-        if expected.generation == 0 && expected.system_id == 0 && request.operation == STAGE {
-            expected = Identity {
-                store_id: expected.store_id,
-                generation: 0,
-                ..request.identity
-            };
-        }
+        let expected = if self.staging.is_some() && request.operation == STAGE {
+            // Only the service can validate the durable previous generation.
+            request.identity
+        } else {
+            self.identity
+        };
+        let mut grant = Grant::default();
         let result = request
             .decode(
                 expected,
@@ -97,15 +92,41 @@ impl Server {
                 active.origin().value(),
                 active.payload(),
                 &mut self.buffer,
+                &mut grant,
             )
             .and_then(|op| {
-                if expected.generation == 0
-                    && matches!(op, Operation::Write { .. } | Operation::Flush { .. })
-                    && self.uploader != Some(request.client)
-                {
+                let admitted = match &op {
+                    Operation::Stage { start, .. } => {
+                        let mut pid = None;
+                        if let Some(config) = &self.staging {
+                            Node::<ipc::Service>::list(config, |node| {
+                                if let NodeState::Alive(node) = node
+                                    && *node.id() == active.header().node_id()
+                                {
+                                    pid = node
+                                        .details()
+                                        .as_ref()
+                                        .map(|d| d.process_id().value() as u32);
+                                    return CallbackProgression::Stop;
+                                }
+                                CallbackProgression::Continue
+                            })
+                            .map_err(ipc_error)?;
+                        }
+                        pid == Some(start.pid)
+                    }
+                    Operation::Confirm { .. } => {
+                        self.pending && self.uploader == Some(request.client)
+                    }
+                    Operation::Write { .. } | Operation::Flush { .. } if self.staging.is_some() => {
+                        !self.pending && self.uploader == Some(request.client)
+                    }
+                    _ => !self.pending,
+                };
+                if !admitted {
                     return Err(io::Error::new(
                         ErrorKind::NotConnected,
-                        "not the staging client",
+                        "WAL client not admitted for this generation",
                     ));
                 }
                 handle(op)
@@ -117,8 +138,16 @@ impl Server {
         let len = match result {
             Ok(progress) => {
                 if request.operation == STAGE {
-                    self.identity = expected;
+                    self.identity = Identity {
+                        store_id: grant.store_id,
+                        generation: grant.generation,
+                        ..expected
+                    };
+                    self.pending = true;
                     self.uploader = Some(request.client);
+                    reply.grant = grant;
+                } else if request.operation == CONFIRM {
+                    self.pending = false;
                 }
                 reply.progress = progress;
                 if request.operation == READ {
@@ -170,6 +199,7 @@ impl Request {
         client: u128,
         bytes: &'a [u8],
         buffer: &'a mut [u8],
+        grant: &'a mut Grant,
     ) -> io::Result<Operation<'a>> {
         if self.server != server || self.client != client || self.identity != identity {
             return Err(io::Error::new(
@@ -190,27 +220,19 @@ impl Request {
         }
         let lsn = self.lsn;
         match (self.operation, len, bytes.len()) {
-            (STAGE, 1..=1024, n) if n == len && identity.generation == 0 => {
-                let stage = Stage::decode(bytes)?;
-                if stage.identity != identity {
+            (STAGE, 1..=1024, n) if n == len && lsn == 0 => {
+                let start = Start::decode(bytes)?;
+                if start.binding.stage.identity != identity {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "wrong staging identity",
                     ));
                 }
-                let mode = match lsn {
-                    0 => StageMode::Create,
-                    1 => StageMode::Continue,
-                    2 => StageMode::Verify,
-                    _ => {
-                        return Err(io::Error::new(
-                            ErrorKind::InvalidInput,
-                            "invalid staging mode",
-                        ));
-                    }
-                };
-                Ok(Operation::Stage { stage, mode })
+                Ok(Operation::Stage { start, grant })
             }
+            (CONFIRM, 16, 16) if lsn == 0 => Ok(Operation::Confirm {
+                transition: u128::from_le_bytes(bytes.try_into().unwrap()),
+            }),
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (STATUS, 0, 0) if lsn == 0 => Ok(Operation::Status),
             (FLUSH, 0, 0) => Ok(Operation::Flush { through: lsn }),
@@ -268,7 +290,14 @@ fn reject_stale_or_malformed_requests_before_dispatch() {
     ] {
         assert!(
             request
-                .decode(valid.identity, 12, 13, b"x", &mut buffer)
+                .decode(
+                    valid.identity,
+                    12,
+                    13,
+                    b"x",
+                    &mut buffer,
+                    &mut Grant::default()
+                )
                 .is_err()
         );
     }

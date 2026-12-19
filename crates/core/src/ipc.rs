@@ -5,13 +5,13 @@ use std::{
     ffi::{CString, OsStr},
     io,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::SeqCst},
     time::Duration,
 };
 
-use super::{format_lsn, shared};
-use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS};
+use super::{bootstrap, format_lsn, shared};
+use pg_wspd_protocol::{Binding, Client, Identity, MAX_CLIENTS, Start, publish_record};
 use pgrx::{
     guc::{GucContext, GucFlags, GucRegistry, GucSetting},
     prelude::*,
@@ -64,7 +64,7 @@ pub(super) fn register_settings() {
         GucRegistry::define_string_guc(
             name,
             description,
-            c"Set directory and store ID for bootstrap; also set generation for the standalone probe.",
+            c"Bootstrap negotiates the store ID and generation. Set both only for a standalone probe.",
             setting,
             GucContext::Postmaster,
             GucFlags::default(),
@@ -79,25 +79,33 @@ fn directory() -> PathBuf {
     PathBuf::from(OsStr::from_bytes(path.as_bytes()))
 }
 
-fn id(setting: &GucSetting<Option<CString>>, name: &str) -> u64 {
+fn id<T: std::str::FromStr + Default + PartialEq>(
+    setting: &GucSetting<Option<CString>>,
+    name: &str,
+) -> T {
     setting
         .get()
         .and_then(|v| v.to_str().ok()?.parse().ok())
-        .filter(|&v| v != 0)
+        .filter(|v| *v != T::default())
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.{name} must be a nonzero unsigned integer"))
 }
 
 pub(super) fn init_probe() -> Option<Probe> {
-    let bootstrap = BOOTSTRAP.get();
-    if !bootstrap
+    let bound = [Binding::PENDING, Binding::COMPLETED].iter().any(|path| {
+        Path::new(path)
+            .try_exists()
+            .unwrap_or_else(|e| pg_sys::FATAL!("cannot inspect WAL binding: {e}"))
+    });
+    let staging = BOOTSTRAP.get() || bound;
+    if !staging
         && DIRECTORY.get().is_none()
         && STORE_ID.get().is_none()
         && GENERATION.get().is_none()
     {
         return None;
     }
-    if bootstrap && GENERATION.get().is_some() {
-        pg_sys::FATAL!("pg_wspd.generation cannot be set during bootstrap");
+    if staging && (GENERATION.get().is_some() || STORE_ID.get().is_some()) {
+        pg_sys::FATAL!("pg_wspd.store_id and pg_wspd.generation cannot be set for staging");
     }
     if !unsafe { pg_sys::IsPostmasterEnvironment } {
         pg_sys::FATAL!("pg_wspd IPC probe requires a postmaster");
@@ -107,9 +115,13 @@ pub(super) fn init_probe() -> Option<Probe> {
         pg_sys::FATAL!("pg_wspd IPC probe needs {slots} clients; service limit is {MAX_CLIENTS}");
     }
     let identity = Identity {
-        store_id: id(&STORE_ID, "store_id"),
+        store_id: if staging {
+            0
+        } else {
+            id(&STORE_ID, "store_id")
+        },
         system_id: unsafe { pg_sys::GetSystemIdentifier() },
-        generation: if bootstrap {
+        generation: if staging {
             0
         } else {
             id(&GENERATION, "generation")
@@ -118,9 +130,17 @@ pub(super) fn init_probe() -> Option<Probe> {
         segment_size: unsafe { pg_sys::wal_segment_size } as u32,
         block_size: pg_sys::XLOG_BLCKSZ,
     };
-    let client = if bootstrap {
-        super::bootstrap::stage(identity, |stage, mode| {
-            Client::stage(directory(), stage, mode, TIMEOUT, PIN.get(), wait)
+    let client = if staging {
+        bootstrap::stage(identity, BOOTSTRAP.get(), |binding, mode, path| {
+            let start = Start {
+                binding,
+                mode,
+                pid: std::process::id(),
+                reset: PIN.get().is_some(),
+            };
+            Client::stage(directory(), start, TIMEOUT, PIN.get(), wait, |next| {
+                publish_record(path, &next)
+            })
         })
         .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd bootstrap failed: {e}"))
     } else {
@@ -128,6 +148,7 @@ pub(super) fn init_probe() -> Option<Probe> {
             .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"))
     };
     let server = client.server_id();
+    let identity = client.identity();
     drop(client);
     PIN.set(Some(server));
     Some(Probe {

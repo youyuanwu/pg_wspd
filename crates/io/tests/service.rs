@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS, MAX_PAYLOAD};
+use pg_wspd_protocol::{
+    Binding, Client, Identity, MAX_CLIENTS, MAX_PAYLOAD, Stage, StageMode, Start, publish_record,
+};
 
 #[path = "service/postgres.rs"]
 mod postgres;
@@ -23,6 +25,106 @@ const ID: Identity = Identity {
 };
 const START: u64 = (2 << 20) - 3;
 const TIMEOUT: Duration = Duration::from_secs(2);
+
+#[test]
+fn competing_owners_and_lost_confirmation() {
+    use std::{env, io, os::unix::fs::MetadataExt};
+
+    // Each claimant needs its own PID and a common, isolated working directory.
+    const CHILD: &str = "PG_WSPD_TEST_CLAIMANT";
+    const TEST: &str = "competing_owners_and_lost_confirmation";
+    if let Ok(role) = env::var(CHILD) {
+        let pid = std::process::id();
+        let data = fs::metadata(".").unwrap();
+        let marker = Path::new("./pg_wspd.binding.pending");
+        let previous = Binding::load(marker).unwrap();
+        let binding = previous.unwrap_or(Binding {
+            stage: Stage {
+                identity: Identity {
+                    store_id: 0,
+                    generation: 0,
+                    ..ID
+                },
+                device: data.dev(),
+                inode: data.ino(),
+                token: 123,
+                checkpoint: START - 10,
+                end: START,
+                checksum: 42,
+            },
+            transition: 0,
+        });
+        fs::write("postmaster.pid", pid.to_string()).unwrap();
+        let start = Start {
+            binding,
+            mode: if previous.is_some() {
+                StageMode::Continue
+            } else {
+                StageMode::Create
+            },
+            pid,
+            reset: false,
+        };
+        let ipc = env::current_dir().unwrap().join("ipc");
+        let result = Client::stage(
+            &ipc,
+            start,
+            TIMEOUT,
+            None,
+            |_| {
+                thread::sleep(Duration::from_millis(1));
+                Ok(())
+            },
+            |next| {
+                publish_record(marker, &next)?;
+                if role == "interrupt" {
+                    return Err(io::Error::other("lost confirmation"));
+                }
+                Ok(())
+            },
+        );
+        match role.as_str() {
+            "interrupt" => {
+                assert!(matches!(result, Err(e) if e.to_string() == "lost confirmation"))
+            }
+            "compete" => {
+                assert!(matches!(result, Err(e) if e.to_string().contains("live postmaster")))
+            }
+            "own" => {
+                let (mut client, _, next) = result.unwrap();
+                assert_eq!(next.stage.identity.generation, 2);
+                assert!(
+                    Command::new(env::current_exe().unwrap())
+                        .args(["--exact", TEST])
+                        .env(CHILD, "compete")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert_eq!(Binding::load(marker).unwrap(), Some(next));
+                client.write(next.stage.start(), b"prefix").unwrap();
+                assert_eq!(client.status().unwrap().written_end, next.stage.start() + 6);
+            }
+            _ => panic!("unexpected claimant"),
+        }
+        return;
+    }
+
+    let root = Fixture::new();
+    fs::create_dir(root.path().join("target")).unwrap();
+    for role in ["interrupt", "own"] {
+        let _service = postgres::staging_service(root.path());
+        assert!(
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, role)
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
 
 struct Fixture(tempfile::TempDir);
 

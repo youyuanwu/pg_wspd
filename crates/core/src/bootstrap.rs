@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-use pg_wspd_protocol::{Client, Identity, MAX_PAYLOAD, Progress, Stage, StageMode};
+use pg_wspd_protocol::{Binding, Client, Identity, MAX_PAYLOAD, Progress, Stage, StageMode};
 use pgrx::pg_sys;
 
 fn invalid(message: &'static str) -> io::Error {
@@ -175,26 +175,41 @@ fn chunks(
 }
 
 pub(super) fn stage(
-    identity: Identity,
-    connect: impl FnOnce(Stage, StageMode) -> io::Result<(Client, Progress)>,
+    mut identity: Identity,
+    allow_create: bool,
+    connect: impl FnOnce(Binding, StageMode, &Path) -> io::Result<(Client, Progress, Binding)>,
 ) -> io::Result<Client> {
     check_profile()?;
     let data = fs::metadata(".")?;
-    let pending = Path::new("./pg_wspd.stage.pending");
-    let completed = Path::new("./pg_wspd.stage");
-    let saved = Stage::load(completed)?;
-    let interrupted = Stage::load(pending)?;
+    let data_dir = Path::new(".");
+    let pending = &data_dir.join(Binding::PENDING);
+    let completed = &data_dir.join(Binding::COMPLETED);
+    if Path::new("pg_wspd.stage").try_exists()?
+        || Path::new("pg_wspd.stage.pending").try_exists()?
+    {
+        return Err(invalid(
+            "legacy staging receipts cannot establish WAL ownership",
+        ));
+    }
+    let saved = Binding::load(completed)?;
+    let interrupted = Binding::load(pending)?;
     if saved.is_some() && interrupted.is_some() {
         return Err(invalid("conflicting bootstrap markers"));
     }
-    if let Some(plan) = saved.or(interrupted)
-        && (plan.identity != identity || plan.device != data.dev() || plan.inode != data.ino())
-    {
-        return Err(invalid("bootstrap marker does not match this cluster"));
+    if let Some(binding) = saved.or(interrupted) {
+        let plan = binding.stage;
+        identity.store_id = plan.identity.store_id;
+        identity.generation = plan.identity.generation;
+        if plan.identity != identity || plan.device != data.dev() || plan.inode != data.ino() {
+            return Err(invalid("WAL binding does not match this cluster"));
+        }
+    } else if !allow_create {
+        return Err(invalid("unbound WAL store requires pg_wspd.bootstrap=on"));
     }
-    if let Some(plan) = saved {
+    if let Some(binding) = saved {
         // Native WAL has moved on. Never compare with or reimport live files.
-        let (mut client, _) = connect(plan, StageMode::Verify)?;
+        let plan = binding.stage;
+        let (mut client, _, _) = connect(binding, StageMode::Verify, completed)?;
         let checksum = chunks(plan.start(), plan.end, |lsn, buf| client.read(lsn, buf))?;
         if checksum != plan.checksum {
             return Err(invalid("staged WAL checksum mismatch"));
@@ -218,22 +233,25 @@ pub(super) fn stage(
     };
     source.validate_inventory(plan)?;
     plan.checksum = chunks(plan.start(), end, |lsn, buf| source.read(lsn, buf))?;
-    let mode = if let Some(previous) = interrupted {
-        plan.token = previous.token;
-        if plan != previous {
+    let (binding, mode) = if let Some(previous) = interrupted {
+        plan.token = previous.stage.token;
+        if plan != previous.stage {
             return Err(invalid("bootstrap WAL changed during import"));
         }
-        StageMode::Continue
+        (previous, StageMode::Continue)
     } else {
         if !unsafe { pg_sys::pg_strong_random((&raw mut plan.token).cast(), size_of::<u128>()) } {
             return Err(io::Error::other("cannot generate bootstrap transition ID"));
         }
-        StageMode::Create
+        (
+            Binding {
+                stage: plan,
+                transition: 0,
+            },
+            StageMode::Create,
+        )
     };
-    let (mut client, progress) = connect(plan, mode)?;
-    if mode == StageMode::Create {
-        plan.save(pending)?;
-    }
+    let (mut client, progress, _) = connect(binding, mode, pending)?;
     let mut remote = vec![0; MAX_PAYLOAD];
     let mut compare = |client: &mut Client, pos, bytes: &[u8]| {
         let read = &mut remote[..bytes.len()];

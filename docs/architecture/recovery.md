@@ -26,7 +26,9 @@ There is no offline import command or test-only conversion path.
 ### Run the staging prototype
 
 After `just init`, rebuild the extension and service from the same checkout.
-Use a fresh, disposable directory and the repository-local PG19 binaries:
+Use Linux 5.3+ with pidfds, the same user and PID namespace, and `/proc`
+access to the postmaster's working directory. Use a fresh, disposable
+directory and the repository-local PG19 binaries:
 
 ```bash
 just install
@@ -36,13 +38,13 @@ work=$(mktemp -d)
 initdb -D "$work/data" --no-locale --wal-segsize=1
 mkdir -m 700 "$work/ipc" "$work/target"
 target/debug/pg_wspd_io stage "$work/target" --ipc-dir "$work/ipc" \
-    --store-id 41 --capacity-bytes 33554432
+    --capacity-bytes 33554432
 ```
 
 Leave the service running. In a second terminal, use the same `work`
 path and PG19 binaries. Append these settings to `postgresql.conf`,
-substituting the actual absolute paths. Do **not** set `pg_wspd.generation`
-or run `pg_wspd_io init` for this mode.
+substituting the actual absolute paths. Do **not** set `pg_wspd.store_id`
+or `pg_wspd.generation`, or run `pg_wspd_io init` for this mode.
 
 ```ini
 listen_addresses = ''
@@ -57,7 +59,6 @@ summarize_wal = off
 sync_replication_slots = off
 shared_preload_libraries = 'pg_wspd'
 pg_wspd.ipc_directory = '/absolute/path/to/work/ipc'
-pg_wspd.store_id = '41'
 pg_wspd.bootstrap = on
 ```
 
@@ -78,14 +79,18 @@ The snapshot starts at that segment's first byte and ends at the reader's
 aligned `EndRecPtr`. Recycled future files are not appended. The extension
 uploads bounded chunks, flushes, and compares every byte read back over IPC.
 
-The [staging service](../../crates/io/src/stage.rs) owns `target/claim`
-and `target/snapshot/`. PostgreSQL writes `pg_wspd.stage.pending` under
-`PGDATA` before upload, then renames it to `pg_wspd.stage` after verification.
-These are snapshot receipts, **not active cluster bindings**. Matching
-pending imports verify the existing prefix before continuing. One-sided or
-conflicting receipts fail closed. On restart with bootstrap enabled, reuse
-the same target and capacity; the extension verifies the original snapshot
-instead of copying current WAL. Missing or corrupt snapshots stop startup.
+The [staging service](../../crates/io/src/stage.rs) owns `target/owner`
+and `target/snapshot/`. PostgreSQL writes `pg_wspd.binding.pending` under
+`PGDATA` before upload, then renames it to `pg_wspd.binding` after verification.
+This [binding](#binding-and-ownership) covers staging only. It does **not**
+activate external WAL. Matching pending imports verify the existing prefix
+before continuing. One-sided or conflicting records fail closed. Legacy
+`pg_wspd.stage` receipts cannot establish ownership; use a fresh test pair.
+
+On restart, reuse the same service target and capacity. You may turn
+`pg_wspd.bootstrap` off: the preloaded extension detects the binding,
+acquires a new generation and verifies the original snapshot without
+copying current WAL. Missing or corrupt snapshots stop startup.
 
 No local segments are removed. Later PostgreSQL writes and recovery use
 native files only; the snapshot is neither a mirror nor a current backup.
@@ -169,7 +174,39 @@ for the later recovery paths.
 
 ## Binding and ownership
 
-The fork checks pending and active bindings even without the extension.
+### Implemented for staging
+
+The [ownership service](../../crates/io/src/ownership.rs) checks the IPC
+node's process ID, the physical `PGDATA` directory via `/proc/PID/cwd`,
+and `postmaster.pid`. It pins the owner with a Linux pidfd and records
+the boot ID, PID and process start ticks for restart checks. A lost port
+or a timeout does not release a live owner's claim. This is fencing for
+cooperating processes on one host, not authentication against other
+programs running as the database user.
+
+The [binding](../../crates/protocol/src/stage.rs) contains the cluster
+system ID, generated store ID, device and inode, WAL geometry, timeline,
+snapshot range and checksum, import token, generation and transition ID.
+The service additionally records the target directory identity. Both
+sides use CRC-protected records and sync the file, rename and directory.
+
+1. The service serializes requests and rejects stale bindings, copied
+   directories and competing owners before changing state. It fences
+   the old generation and durably records the previous and proposed
+   bindings before returning a grant.
+2. The postmaster publishes the grant locally and confirms it. The service
+   checks the on-disk binding and commits the matching transition before
+   admitting clients. A backend crash reset explicitly surrenders the
+   previous generation to the same service after old children exit.
+3. After owner death, a pending proposal with the old binding still on
+   disk can be reissued unchanged. If PostgreSQL already published the
+   proposal, advance from that generation rather than reusing it. Any
+   other mismatch blocks startup. A service restart requires a new
+   postmaster; existing clients cannot switch server ports.
+
+### Additional requirements before external activation
+
+The fork must check pending and active external bindings even without the extension.
 Only the matching provider may reconcile a pending bootstrap. Reject missing or
 mismatched provider, store, system identifier or WAL geometry. An active
 cluster must not contain `standby.signal`, `recovery.signal`, `backup_label`

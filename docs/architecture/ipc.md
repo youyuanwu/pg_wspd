@@ -92,17 +92,20 @@ or a service are running.
 
 Use [`pg_wspd_io stage`](recovery.md#run-the-staging-prototype) instead
 of `init` and `serve` to accept a single initial shutdown snapshot. The
-service locks an existing empty target directory. The first `Stage`
+service locks a target directory, initially empty. The first `Stage`
 request supplies the cluster identity and WAL geometry, directory device
-and inode, transition token, checkpoint, end and source checksum. The
-service checks the configured store ID and capacity before claiming it.
-Generation zero is reserved for staging; it is not an ownership lease.
-Normal services still require a nonzero generation and reject staging.
+and inode, import token, checkpoint, end and source checksum. Zero store
+ID and generation are valid only for a fresh claim. The service checks
+capacity, generates a random 128-bit store ID and proposes generation 1.
+Later requests supply the exact previous [binding](recovery.md#binding-and-ownership).
+`Confirm` must come from the proposing port after the postmaster persists
+the service's grant. No data requests are admitted during the handoff.
 
 Only the accepted upload port can append to the snapshot or request the
 final barrier. No append can pass the declared end. A matching continuation
 supersedes the old port. A completed snapshot supports status and read-back,
-not new WAL. The server checks the stored claim on subsequent handshakes.
+not new WAL. Every operation checks the pinned server and generation.
+The staging service also checks the owner's Linux pidfd before dispatch.
 
 ## PostgreSQL lifecycle probe
 
@@ -178,7 +181,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
 
 ## Protocol and failure boundaries
 
-- [Version 1](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
+- [Version 2](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
   request/response, fixed-layout integer headers and raw byte slices.
   This is a same-host interface for matching builds. No process-local
   pointers or Rust-owned containers cross the shared-memory boundary.
@@ -188,7 +191,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   within one segment. Reads may cross segment boundaries.
 - `connect` attaches to an existing owner. Every request targets the
   original server port and includes the store and system IDs, timeline,
-  geometry, operator-supplied generation, client port and request number.
+  geometry, generation, client port and request number.
   The [server](../../crates/protocol/src/server.rs) checks the target and
   request shape before dispatch. The client verifies reply origin, echoed
   request, progress and length before copying any returned WAL.
@@ -205,10 +208,11 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
   Do not retry it blindly. After controlled recovery, explicitly attach
   a new client and inspect the recovered positions. Storage I/O failures
   fence the store, including status and new attachments, until reopen.
-- The nonzero generation is a caller-provided check, not a persistent
-  ownership protocol. Even with the same generation a replacement server
-  has a different port ID. [Persistent postmaster ownership](recovery.md#binding-and-ownership)
-  and critical-section WAL transport are future work.
+- Only `stage` negotiates persistent postmaster ownership. Standalone
+  `init`/`serve` and the read-only probe keep their explicit IDs and
+  generation checks. A replacement service always has a different port ID.
+  Rebuild both ends together: the v2 IPC namespace and headers are not
+  compatible with v1.
 
 Run `just ipc-test` for the [service lifecycle tests](../../crates/io/tests/service.rs),
 [deadline test](../../crates/protocol/tests/deadline.rs) and request validation.

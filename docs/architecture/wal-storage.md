@@ -9,9 +9,9 @@ segments. A successful `write` transfers bytes to the service; a successful
 
 The [storage library](../../crates/storage/src/lib.rs) implements the byte
 store independently of PostgreSQL. A [separate IPC service](ipc.md)
-owns one instance of the library. Neither parses records or owns a
-postmaster binding. The current PostgreSQL extension still delegates
-to native files.
+owns one instance of the library. Neither parses records. The service
+manages [staging ownership](recovery.md#binding-and-ownership) separately
+from the storage engine. PostgreSQL still delegates to native files.
 
 `WalStore::create` requires a new directory on a local filesystem. The
 caller supplies a unique store ID, system identifier, timeline, PG19 WAL
@@ -29,7 +29,7 @@ private and stationary; the lock coordinates cooperating owners only.
 
 ### Native segment layout
 
-The [version 2 format](../../crates/storage/src/format.rs) stores raw WAL
+The [segment format](../../crates/storage/src/format.rs) stores raw WAL
 in a private `pg_wal` directory, separate from the server's `PGDATA`.
 For example, with 16 MiB segments on timeline 1:
 
@@ -63,8 +63,10 @@ stores. Reopen rejects the old format without modifying it.
    An aligned append still records the boundary for suffix cleanup.
 2. Sync completed segments before switching files. At the barrier sync
    the active segment and `pg_wal` directory before writing `manifest.next`.
-   The 68-byte little-endian manifest contains the version, configuration,
-   durable end, CRC32 of the raw retained prefix and its own CRC32.
+   The little-endian manifest contains the version, configuration, durable
+   end, CRC32 of the raw retained prefix and its own CRC32. Store IDs that
+   fit in 64 bits retain the 68-byte v2 format. The 76-byte v3 manifest
+   adds the upper 64 bits of a wider store ID before the manifest CRC.
 3. Sync the new manifest, rename it to `manifest` and sync the store
    directory before retiring the tail journal and acknowledging. An
    uncertain I/O failure fences the handle until reopen.
@@ -82,8 +84,8 @@ It assumes a local filesystem with directory locking, atomic rename,
 file/directory sync and no torn writes beyond the protected unit.
 The [crash tests](../../crates/storage/src/crash_tests.rs) cover process exit
 before and after publication, not power loss. PostgreSQL's validated
-[tail transition](recovery.md#validating-the-end-of-wal) and server
-generation fencing remain integration work.
+[tail transition](recovery.md#validating-the-end-of-wal) and applying
+generation fencing to live external WAL remain integration work.
 
 ## Write and commit path
 

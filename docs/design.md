@@ -6,7 +6,7 @@ uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
 PostgreSQL still uses `pg_wal`. The [standalone IPC service](architecture/ipc.md)
 owns a separate POSIX store. Optional [first-start staging](architecture/recovery.md#run-the-staging-prototype)
-copies and verifies bootstrap WAL once. It does not activate external storage.
+binds a store to one postmaster at a time. It does not activate external WAL.
 
 ## Decision
 

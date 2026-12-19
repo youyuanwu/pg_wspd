@@ -9,11 +9,13 @@ repository.workspace = true
 
 [dependencies]
 clap.workspace = true
+getrandom.workspace = true
+libc.workspace = true
 pg_wspd_protocol.workspace = true
 pg_wspd_storage.workspace = true
+serde.workspace = true
 signal-hook.workspace = true
 
 [dev-dependencies]
 iceoryx2.workspace = true
-libc.workspace = true
 tempfile.workspace = true

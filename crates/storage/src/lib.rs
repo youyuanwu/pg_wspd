@@ -13,7 +13,7 @@ mod recovery;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoreConfig {
-    pub store_id: u64,
+    pub store_id: u128,
     pub system_id: u64,
     pub timeline: u32,
     pub segment_size: u32,

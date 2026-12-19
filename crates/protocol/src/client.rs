@@ -65,28 +65,57 @@ impl Client {
         Ok(client)
     }
 
+    /// Publish the grant locally before confirming it on this same port.
     pub fn stage(
         root: impl AsRef<Path>,
-        stage: Stage,
-        mode: StageMode,
+        start: Start,
         timeout: Duration,
         expected_server: Option<u128>,
         wait: fn(Duration) -> io::Result<()>,
-    ) -> io::Result<(Self, Progress)> {
+        persist: impl FnOnce(Binding) -> io::Result<()>,
+    ) -> io::Result<(Self, Progress, Binding)> {
+        start.binding.validate(start.mode == StageMode::Create)?;
+        let stage = start.binding.stage;
         let mut client = Self::open(root, stage.identity, timeout, expected_server, wait)?;
-        let progress =
-            client.exchange(STAGE, mode as u64, &serde_json::to_vec(&stage)?, &mut [])?;
-        if progress.start_lsn != stage.start()
+        let (progress, grant) = client.exchange(STAGE, 0, &serde_json::to_vec(&start)?, &mut [])?;
+        if grant.store_id == 0
+            || grant.transition == 0
+            || grant.transition == start.binding.transition
+            || (stage.identity.store_id != 0 && stage.identity.store_id != grant.store_id)
+            || stage.identity.generation.checked_add(1) != Some(grant.generation)
+            || progress.start_lsn != stage.start()
             || progress.written_end > stage.end
-            || (mode == StageMode::Create && progress.written_end != stage.start())
-            || (mode == StageMode::Verify && progress.durable_end != stage.end)
+            || (start.mode == StageMode::Create && progress.written_end != stage.start())
+            || (start.mode == StageMode::Verify && progress.durable_end != stage.end)
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "wrong staged WAL range",
             ));
         }
-        Ok((client, progress))
+        client.identity.store_id = grant.store_id;
+        client.identity.generation = grant.generation;
+        let binding = Binding {
+            stage: Stage {
+                identity: client.identity,
+                ..stage
+            },
+            transition: grant.transition,
+        };
+        persist(binding)?;
+        let (confirmed, _) =
+            client.exchange(CONFIRM, 0, &grant.transition.to_le_bytes(), &mut [])?;
+        if confirmed != progress {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "WAL changed during ownership transfer",
+            ));
+        }
+        Ok((client, progress, binding))
+    }
+
+    pub fn identity(&self) -> Identity {
+        self.identity
     }
 
     fn open(
@@ -140,7 +169,7 @@ impl Client {
     }
 
     pub fn status(&mut self) -> io::Result<Progress> {
-        self.exchange(STATUS, 0, &[], &mut [])
+        Ok(self.exchange(STATUS, 0, &[], &mut [])?.0)
     }
 
     pub fn write(&mut self, lsn: u64, bytes: &[u8]) -> io::Result<()> {
@@ -148,7 +177,7 @@ impl Client {
     }
 
     pub fn flush(&mut self, through: u64) -> io::Result<u64> {
-        Ok(self.exchange(FLUSH, through, &[], &mut [])?.durable_end)
+        Ok(self.exchange(FLUSH, through, &[], &mut [])?.0.durable_end)
     }
 
     pub fn read(&mut self, lsn: u64, out: &mut [u8]) -> io::Result<()> {
@@ -161,7 +190,7 @@ impl Client {
         lsn: u64,
         bytes: &[u8],
         out: &mut [u8],
-    ) -> io::Result<Progress> {
+    ) -> io::Result<(Progress, Grant)> {
         if self.fenced {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
@@ -273,7 +302,7 @@ impl Client {
                 }
                 out.copy_from_slice(payload);
                 self.fenced = false;
-                return Ok(p);
+                return Ok((p, reply.grant));
             }
             if !connected {
                 return Err(io::Error::new(

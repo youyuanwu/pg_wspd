@@ -177,6 +177,29 @@ fn initialization_and_reopen_require_exclusive_matching_identity() {
 }
 
 #[test]
+fn manifest_checks_the_entire_128_bit_store_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut config = StoreConfig {
+        store_id: (1 << 127) | CONFIG.store_id,
+        ..CONFIG
+    };
+    let mut store = WalStore::create(&path, config).unwrap();
+    store.write(config.start_lsn, b"abc").unwrap();
+    store.flush(config.start_lsn + 3).unwrap();
+    drop(store);
+    let mut recovered = WalStore::open(&path, config).unwrap();
+    assert_eq!(bytes(&mut recovered, config.start_lsn, 3), b"abc");
+    drop(recovered);
+    config.store_id ^= 1 << 100;
+    for wrong in [config, CONFIG] {
+        assert!(
+            matches!(WalStore::open(&path, wrong), Err(e) if e.kind() == ErrorKind::InvalidData)
+        );
+    }
+}
+
+#[test]
 fn legacy_store_is_rejected_before_touching_its_data() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store");
