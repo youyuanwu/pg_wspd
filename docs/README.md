@@ -80,7 +80,8 @@ For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
 Do not preload the C test provider alongside it. Registration is
 cluster-wide; installing the SQL extension exposes diagnostics only.
-Rebuild both server and extension for the new bootstrap reader symbol,
+Rebuild both server and extension for the bootstrap reader and
+[recovery evidence](architecture/postgresql-wal-api.md#recovery-evidence) helpers,
 even when upgrading from an earlier version 3 build. Use a fresh
 test cluster or recreate the SQL extension to install the new diagnostic.
 

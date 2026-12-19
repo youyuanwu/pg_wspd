@@ -4,10 +4,9 @@
 supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
 Subsequent startup reads and crash redo still use local files.
 **Local WAL remains authoritative.** The external recovery protocol
-below is not yet enabled: it requires independent evidence of the durable
-end and the reason for a failed record read. The storage library can
-[publish a shorter tail](wal-storage.md#recovery-tail-publication) given
-such evidence, but neither IPC mode exposes that operation.
+below is not yet enabled. PG19 can [validate a recovery boundary](#validating-the-end-of-wal)
+and the storage library can [publish a shorter tail](wal-storage.md#recovery-tail-publication),
+but neither IPC mode exposes tail shortening.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
 disposable, single-timeline cluster. It uses three
@@ -139,8 +138,9 @@ read, service failure, changed range, wrong timeline or mismatch against
 the final page prefix against a CRC computed from the verified source:
 PostgreSQL reuses those bytes when it initializes its native write buffer.
 
-Before insertion, `finish_recovery` requires the original timeline, matching
-record and insertion ends, and no aborted record or missing continuation.
+Before insertion, `finish_recovery` requests [complete-prefix evidence](postgresql-wal-api.md#recovery-evidence)
+over IPC. It requires the original checkpoint and timeline, matching record
+and insertion ends, and no aborted record or missing continuation.
 The startup process redeems a [one-use ticket](ipc.md#bootstrap-staging-service)
 to confirm that exact end with the service. A changed range, integrity
 failure or lost reply stops startup. This `resume` is **non-mutating**:
@@ -297,12 +297,12 @@ alone cannot protect a store shared by two different directories.
 
 ## Validating the end of WAL
 
-The clean bootstrap implements the complete-prefix case only. The
-[storage boundary checks](../../crates/storage/src/resume.rs) also cover
-incomplete final records in isolation. External crash redo still needs
-the PG19 reader to report a definite missing byte separately from decoder,
-transport and integrity errors. Never use native redo results against a
-previously staged snapshot.
+The clean bootstrap implements the complete-prefix case only. For incomplete
+records the [PG19 tests](../../postgres/src/test/modules/test_wal_storage/t/001_provider.pl)
+use a disposable primary and an explicitly bounded page source. The
+[storage checks](../../crates/storage/src/resume.rs) still run separately.
+External crash redo must use the same pinned snapshot throughout replay
+and verification. Never use native redo results against an older snapshot.
 
 Let `D` be the exclusive durable end returned by `start`. It is a byte
 boundary, not necessarily a record boundary. Verify the service's range
@@ -310,6 +310,16 @@ integrity through `D` independently of PostgreSQL's record checks. Record
 the reason reading stopped, the first rejected record's start, its length
 when available, and the first unavailable byte. Preserve this evidence
 through `FinishWalRecovery()`; `EndOfLog` alone is not proof of a safe tail.
+
+The fork saves the failed decoder position when the prefetcher delivers
+the error, before the final re-read resets the reader. The
+[evidence helper](postgresql-wal-api.md#recovery-evidence) uses a separate
+PG19 reader to verify the last complete record's position, CRC, aligned
+end and insertion-page prefix against the snapshot. If bytes remain, it
+walks their page headers and continuation lengths from the rejected
+position through `D`. It checks available header fields, including split
+previous-record links, without allocating the declared payload or parsing
+error messages. A short provider response anywhere inside `D` is fatal.
 
 - **Complete prefix:** accept the normal PG19 insertion point when the
   validated stream accounts for all bytes through `D`, including record

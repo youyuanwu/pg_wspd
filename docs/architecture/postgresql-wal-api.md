@@ -39,9 +39,8 @@ the same macro. Keep executable selection, launch and service-specific
 policy in the extension, not in PostgreSQL core.
 
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
-must read external pages and preserve the reason replay stopped, with
-[xlogreader.c](../../postgres/src/backend/access/transam/xlogreader.c)
-reporting record failures. Keep [process initialization](wal-storage.md#process-initialization)
+preserves the failed decode position for [recovery evidence](#recovery-evidence).
+General external redo is still pending. Keep [process initialization](wal-storage.md#process-initialization)
 and primary write dispatch small. Aim for **fewer than 500 lines added
 plus deleted in existing PostgreSQL source files** for the first milestone,
 excluding new files and generated configuration. This is a review target,
@@ -169,6 +168,31 @@ provider uses `finish_recovery` to [confirm the exact end](recovery.md#fresh-che
 with the service before native insertion. This path
 does not permit replay from the staged snapshot or change native writes.
 
+## Recovery evidence
+
+Inside `finish_recovery` only, a provider with an independently verified
+snapshot can call `WalStorageValidateRecovery(durable_end, reader, evidence)`.
+This is an additive v3 helper, not a callback table change. The reader has
+the same exact-length contract as the bootstrap reader. The caller must
+pin the same timeline, generation and immutable byte range used for recovery.
+Do not supply the physical length of a native file as the durable end.
+
+The [helper](../../postgres/src/backend/access/transam/walstorage.c) returns
+`WalStorageEvidence` with the last complete record's start and either:
+
+- `WAL_STORAGE_COMPLETE`: the insertion and record ends both match the
+  durable end. The remaining evidence fields are zero.
+- `WAL_STORAGE_INCOMPLETE`: the rejected record's start, `total_len`
+  (zero only when fewer than four record bytes exist) and the first
+  unavailable LSN. Combine these with the original recovery result,
+  including its aborted-record and continuation positions.
+
+An inconsistent or unverifiable result is fatal. The helper does not
+choose a new insertion point, perform redo, or modify the snapshot. The
+Rust provider accepts **only complete** evidence for the fresh checkpoint.
+See [end validation](recovery.md#validating-the-end-of-wal) for the
+distinction between the PG19 tests and enabled IPC behavior.
+
 ## Testing the native provider
 
 From the superproject root, use a separate build directory for each
@@ -188,8 +212,9 @@ make -j2 -C src/test/modules/test_wal_storage check
 The [test module](../../postgres/src/test/modules/test_wal_storage)
 uses backend-local counters in a disposable cluster. It exercises
 registration errors, partial pages, segment completion, buffered writes,
-flush-only requests, checkpoint reads, crash recovery and missing or
-duplicate delegation. To test the
+flush-only requests, checkpoint reads, crash recovery, complete and
+interrupted snapshots, CRC failures and missing or duplicate delegation.
+To test the
 native path, run `make -j2 check MAX_CONNECTIONS=4` with and without
 the build flag. To run the same regressions with pass-through enabled,
 use the enabled build and set `TEMP_CONFIG` to the absolute path of a

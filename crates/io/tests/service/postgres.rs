@@ -424,7 +424,7 @@ fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
     let mut server = Server::bind_stage(path.join("ipc")).unwrap();
     let mut wal = Vec::new();
     let mut progress = Progress::default();
-    let mut read_last_page = false;
+    let mut last_page_reads = 0;
     let mut prepared = None;
     let mut resumed = false;
     std::thread::scope(|scope| {
@@ -464,7 +464,9 @@ fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
                             prepared = Some(ticket);
                         }
                         Operation::Resume { end, ticket } => {
-                            assert!(read_last_page);
+                            // Both startup and the independent recovery evidence
+                            // reader must see the final page before handoff.
+                            assert!(last_page_reads >= 2);
                             assert_eq!(prepared.take(), Some(ticket));
                             assert_eq!(end, progress.durable_end);
                             resumed = true;
@@ -491,7 +493,7 @@ fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
                                 if corrupt {
                                     out[0] ^= 1;
                                 }
-                                read_last_page = true;
+                                last_page_reads += 1;
                             }
                         }
                         _ => panic!("unexpected bootstrap operation"),
@@ -505,7 +507,7 @@ fn withheld_bootstrap(corrupt: bool, change_end: bool, expected: &str) {
         }
         startup.join().unwrap();
     });
-    assert!(read_last_page && !native.exists());
+    assert!(last_page_reads > 0 && !native.exists());
     assert_eq!(resumed, !corrupt);
     fs::rename(hidden, native).unwrap();
 }

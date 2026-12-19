@@ -190,12 +190,13 @@ impl Probe {
     pub(super) fn finish_recovery(&self, result: &pg_sys::WalStorageRecovery) {
         let Some(fresh) = &self.fresh else { return };
         let stage = &fresh.stage;
-        if unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_STARTUP
-            || result.tli != stage.identity.timeline
-            || result.record_end != stage.end
-            || result.insert_lsn != stage.end
-            || result.aborted_record != 0
-            || result.missing_continuation != 0
+        let mut evidence = pg_sys::WalStorageEvidence::default();
+        unsafe {
+            pg_sys::WalStorageValidateRecovery(stage.end, Some(read_bootstrap), &mut evidence);
+        }
+        if result.tli != stage.identity.timeline
+            || evidence.stop != pg_sys::WalStorageStop::WAL_STORAGE_COMPLETE
+            || evidence.previous_record != stage.checkpoint
         {
             pg_sys::FATAL!("pg_wspd recovery did not end at the fresh shutdown checkpoint");
         }

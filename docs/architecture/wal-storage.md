@@ -114,8 +114,9 @@ subsequent `OVERWRITE_CONTRECORD`.
    after publication selects the old or new prefix by manifest alone.
 
 Archives are not reclaimed or charged to the active WAL byte budget.
-Physical I/O failures fence the handle. The incomplete-record path is
-library-only until external recovery supplies trustworthy stop evidence.
+Physical I/O failures fence the handle. The PG19 [evidence helper](postgresql-wal-api.md#recovery-evidence)
+and incomplete-record publication are tested separately. No IPC mode
+accepts an incomplete-record transition yet.
 
 ## Write and commit path
 
