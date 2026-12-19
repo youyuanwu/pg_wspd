@@ -843,6 +843,8 @@ checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 name = "pg_wspd"
 version = "0.0.1"
 dependencies = [
+ "crc32fast",
+ "libc",
  "pg_wspd_protocol",
  "pgrx",
 ]
@@ -866,6 +868,8 @@ version = "0.0.1"
 dependencies = [
  "iceoryx2",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

@@ -19,8 +19,10 @@ use iceoryx2::{
 
 mod client;
 mod server;
+mod stage;
 pub use client::Client;
 pub use server::{Operation, Server};
+pub use stage::{Stage, StageMode};
 
 pub const MAX_PAYLOAD: usize = 64 * 1024;
 // Allow the default PG19 backend and auxiliary process slots on one service.
@@ -30,7 +32,9 @@ const VERSION: u32 = 1;
 
 // Only plain integer fields cross the shared-memory boundary. In particular,
 // untrusted operation and result tags are not Rust enum discriminants.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend, serde::Serialize, serde::Deserialize,
+)]
 #[repr(C)]
 pub struct Identity {
     pub store_id: u64,
@@ -54,6 +58,7 @@ const STATUS: u32 = 2;
 const WRITE: u32 = 3;
 const FLUSH: u32 = 4;
 const READ: u32 = 5;
+const STAGE: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
 #[repr(C)]

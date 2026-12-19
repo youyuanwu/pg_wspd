@@ -7,7 +7,9 @@ or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
 and [shared-memory service](architecture/ipc.md) run independently.
 The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-probe)
-checks attachment and reads service status without sending WAL.
+checks attachment and reads service status without sending WAL. Alternatively,
+[first-start staging](architecture/recovery.md#run-the-staging-prototype)
+imports and verifies the initial shutdown WAL once, without activating it.
 
 | Question | Document |
 | --- | --- |
@@ -61,8 +63,10 @@ segment into the store, compares the raw files byte for byte and runs
 The latter installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete
 cross-segment record in a disposable cluster. It also runs the
-[IPC lifecycle test](../crates/io/tests/service/postgres.rs) with a
-separate service and a private, Unix-socket-only PostgreSQL cluster.
+[IPC lifecycle and staging tests](../crates/io/tests/service/postgres.rs)
+with separate services and private, Unix-socket-only PostgreSQL clusters.
+These cover 1 and 16 MiB WAL segments, interrupted imports, invalid
+checkpoints, occupied targets, service loss and native crash recovery.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.

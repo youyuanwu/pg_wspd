@@ -14,11 +14,23 @@ use pg_wspd_protocol::{Identity, Operation, Progress, Server};
 use pg_wspd_storage::{StoreConfig, WalStore};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
+mod stage;
+
 #[derive(Parser)]
 #[command(about = "Single-writer WAL storage service")]
 enum Command {
     /// Create a new store; never overwrite or open an existing one.
     Init(Options),
+    /// Accept a one-time snapshot of a fresh PostgreSQL cluster's bootstrap WAL.
+    Stage {
+        target: PathBuf,
+        #[arg(long)]
+        ipc_dir: PathBuf,
+        #[arg(long)]
+        store_id: u64,
+        #[arg(long)]
+        capacity_bytes: u64,
+    },
     /// Recover the store and serve clients in a private IPC directory.
     Serve {
         #[command(flatten)]
@@ -68,19 +80,23 @@ fn main() -> io::Result<()> {
         Command::Init(options) => {
             return WalStore::create(&options.store, options.config()).map(drop);
         }
+        Command::Stage {
+            target,
+            ipc_dir,
+            store_id,
+            capacity_bytes,
+        } => {
+            return stage::run(target, ipc_dir, store_id, capacity_bytes);
+        }
         Command::Serve {
             options,
             ipc_dir,
             generation,
         } => (options, ipc_dir, generation),
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM] {
-        signal_hook::flag::register(signal, Arc::clone(&stop))?;
-    }
     let config = options.config();
     let mut store = WalStore::open(&options.store, config)?;
-    let mut server = Server::bind(
+    let server = Server::bind(
         root,
         Identity {
             store_id: config.store_id,
@@ -91,32 +107,50 @@ fn main() -> io::Result<()> {
             generation,
         },
     )?;
+    serve(server, |request| {
+        dispatch(&mut store, config.start_lsn, request)
+    })
+}
+
+fn serve(
+    mut server: Server,
+    mut handle: impl FnMut(Operation<'_>) -> io::Result<Progress>,
+) -> io::Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
     while !stop.load(Ordering::Relaxed) {
-        let handled = server.serve_one(|request| {
-            store.check_live()?;
-            let result = match request {
-                Operation::Attach | Operation::Status => Ok(()),
-                Operation::Write { lsn, bytes } => store.write(lsn, bytes),
-                Operation::Flush { through } => store.flush(through).map(|_| ()),
-                Operation::Read { lsn, out } => store.read(lsn, out),
-            };
-            if let Err(error) = result {
-                // Physical ENOSPC may have mutated the store, unlike a
-                // preflight rejection of the logical byte budget.
-                store
-                    .check_live()
-                    .map_err(|fence| io::Error::other(format!("{fence}: {error}")))?;
-                return Err(error);
-            }
-            Ok(Progress {
-                start_lsn: config.start_lsn,
-                written_end: store.written_end(),
-                durable_end: store.durable_end(),
-            })
-        })?;
-        if !handled {
+        if !server.serve_one(&mut handle)? {
             thread::sleep(Duration::from_micros(100));
         }
     }
     Ok(())
+}
+
+fn dispatch(store: &mut WalStore, start_lsn: u64, request: Operation<'_>) -> io::Result<Progress> {
+    store.check_live()?;
+    let result = match request {
+        Operation::Stage { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a staging target",
+        )),
+        Operation::Attach | Operation::Status => Ok(()),
+        Operation::Write { lsn, bytes } => store.write(lsn, bytes),
+        Operation::Flush { through } => store.flush(through).map(|_| ()),
+        Operation::Read { lsn, out } => store.read(lsn, out),
+    };
+    if let Err(error) = result {
+        // Physical ENOSPC may have mutated the store, unlike a
+        // preflight rejection of the logical byte budget.
+        store
+            .check_live()
+            .map_err(|fence| io::Error::other(format!("{fence}: {error}")))?;
+        return Err(error);
+    }
+    Ok(Progress {
+        start_lsn,
+        written_end: store.written_end(),
+        durable_end: store.durable_end(),
+    })
 }

@@ -16,5 +16,7 @@ pg19 = ["pgrx/pg19"]
 pg_test = []
 
 [dependencies]
+crc32fast.workspace = true
+libc.workspace = true
 pg_wspd_protocol.workspace = true
 pgrx.workspace = true

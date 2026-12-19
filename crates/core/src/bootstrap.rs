@@ -1,0 +1,267 @@
+//! Postmaster-only snapshot staging. Nothing here changes the native WAL path.
+
+use std::{
+    collections::BTreeMap,
+    ffi::CStr,
+    fs::{self, File},
+    io::{self, ErrorKind},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+use pg_wspd_protocol::{Client, Identity, MAX_PAYLOAD, Progress, Stage, StageMode};
+use pgrx::pg_sys;
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+fn check_profile() -> io::Result<()> {
+    for (name, expected) in [
+        (c"fsync", c"on"),
+        (c"wal_level", c"minimal"),
+        (c"max_wal_senders", c"0"),
+        (c"max_replication_slots", c"0"),
+        (c"max_prepared_transactions", c"0"),
+        (c"archive_mode", c"off"),
+        (c"summarize_wal", c"off"),
+        (c"sync_replication_slots", c"off"),
+    ] {
+        let actual =
+            unsafe { CStr::from_ptr(pg_sys::GetConfigOption(name.as_ptr(), false, false)) };
+        if actual != expected {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "bootstrap requires {}={}",
+                    name.to_string_lossy(),
+                    expected.to_string_lossy()
+                ),
+            ));
+        }
+    }
+    for file in [
+        "standby.signal",
+        "recovery.signal",
+        "backup_label",
+        "tablespace_map",
+    ] {
+        if Path::new(file).try_exists()? {
+            return Err(invalid("cannot bootstrap a standby or restored cluster"));
+        }
+    }
+    Ok(())
+}
+
+struct Source {
+    segments: BTreeMap<u64, File>,
+    size: u64,
+}
+
+impl Source {
+    fn open(identity: Identity) -> io::Result<Self> {
+        let size = u64::from(identity.segment_size);
+        let mut segments = BTreeMap::new();
+        if !fs::symlink_metadata("pg_wal")?.is_dir() {
+            return Err(invalid("bootstrap requires a local pg_wal directory"));
+        }
+        for entry in fs::read_dir("pg_wal")? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("invalid WAL filename"))?;
+            if matches!(name, "archive_status" | "summaries") && entry.file_type()?.is_dir() {
+                continue;
+            }
+            if name.len() != 24
+                || !name.starts_with("00000001")
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+                || !entry.file_type()?.is_file()
+            {
+                return Err(invalid("unexpected bootstrap WAL file"));
+            }
+            let high = u64::from_str_radix(&name[8..16], 16).unwrap();
+            let index = u64::from_str_radix(&name[16..], 16).unwrap();
+            let file = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(entry.path())?;
+            if index * size > u64::from(u32::MAX) || file.metadata()?.len() != size {
+                return Err(invalid("invalid bootstrap segment number or size"));
+            }
+            segments.insert((high << 32) + index * size, file);
+        }
+        Ok(Self { segments, size })
+    }
+
+    fn validate_inventory(&self, stage: Stage) -> io::Result<()> {
+        for (&lsn, file) in &self.segments {
+            if lsn < stage.start() {
+                return Err(invalid(
+                    "unexpected segment before bootstrap checkpoint segment",
+                ));
+            }
+            if lsn < stage.end {
+                continue;
+            }
+            // initdb can recycle old segments under future names. They are not WAL
+            // at those LSNs. Only allow unused or identifiable recycled files.
+            let mut bytes = [0; size_of::<pg_sys::XLogLongPageHeaderData>()];
+            file.read_exact_at(&mut bytes, 0)?;
+            if bytes.iter().all(|&b| b == 0) {
+                continue;
+            }
+            // Long headers contain only integers; use PG19's generated layout.
+            let header = unsafe {
+                bytes
+                    .as_ptr()
+                    .cast::<pg_sys::XLogLongPageHeaderData>()
+                    .read_unaligned()
+            };
+            if u32::from(header.std.xlp_magic) != pg_sys::XLOG_PAGE_MAGIC
+                || u32::from(header.std.xlp_info) & pg_sys::XLP_LONG_HEADER == 0
+                || header.std.xlp_tli != stage.identity.timeline
+                || header.std.xlp_pageaddr >= stage.start()
+                || !header.std.xlp_pageaddr.is_multiple_of(self.size)
+                || header.xlp_sysid != stage.identity.system_id
+                || header.xlp_seg_size != stage.identity.segment_size
+                || header.xlp_xlog_blcksz != stage.identity.block_size
+            {
+                return Err(invalid("unexpected WAL after bootstrap checkpoint"));
+            }
+        }
+        let segment_end = stage
+            .end
+            .checked_next_multiple_of(self.size)
+            .ok_or_else(|| invalid("invalid shutdown segment end"))?;
+        chunks(stage.end, segment_end, |pos, suffix| {
+            self.read(pos, suffix)?;
+            if suffix.iter().any(|&b| b != 0) {
+                return Err(invalid("unexpected data after shutdown checkpoint"));
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn read(&self, lsn: u64, buf: &mut [u8]) -> io::Result<()> {
+        let offset = lsn % self.size;
+        self.segments
+            .get(&(lsn - offset))
+            .ok_or_else(|| invalid("missing bootstrap WAL segment"))?
+            .read_exact_at(buf, offset)
+    }
+}
+
+fn chunks(
+    start: u64,
+    end: u64,
+    mut visit: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<u32> {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = vec![0; MAX_PAYLOAD];
+    let mut pos = start;
+    while pos < end {
+        let len = (end - pos).min(MAX_PAYLOAD as u64 - pos % MAX_PAYLOAD as u64) as usize;
+        let bytes = &mut buf[..len];
+        visit(pos, bytes)?;
+        hasher.update(bytes);
+        pos += len as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+pub(super) fn stage(
+    identity: Identity,
+    connect: impl FnOnce(Stage, StageMode) -> io::Result<(Client, Progress)>,
+) -> io::Result<Client> {
+    check_profile()?;
+    let data = fs::metadata(".")?;
+    let pending = Path::new("./pg_wspd.stage.pending");
+    let completed = Path::new("./pg_wspd.stage");
+    let saved = Stage::load(completed)?;
+    let interrupted = Stage::load(pending)?;
+    if saved.is_some() && interrupted.is_some() {
+        return Err(invalid("conflicting bootstrap markers"));
+    }
+    if let Some(plan) = saved.or(interrupted)
+        && (plan.identity != identity || plan.device != data.dev() || plan.inode != data.ino())
+    {
+        return Err(invalid("bootstrap marker does not match this cluster"));
+    }
+    if let Some(plan) = saved {
+        // Native WAL has moved on. Never compare with or reimport live files.
+        let (mut client, _) = connect(plan, StageMode::Verify)?;
+        let checksum = chunks(plan.start(), plan.end, |lsn, buf| client.read(lsn, buf))?;
+        if checksum != plan.checksum {
+            return Err(invalid("staged WAL checksum mismatch"));
+        }
+        return Ok(client);
+    }
+    if Path::new("postmaster.opts").try_exists()? {
+        return Err(invalid("bootstrap requires a fresh initdb cluster"));
+    }
+    let source = Source::open(identity)?;
+    let mut checkpoint = 0;
+    let end = unsafe { pg_sys::WalStorageBootstrapEnd(&mut checkpoint) };
+    let mut plan = Stage {
+        identity,
+        device: data.dev(),
+        inode: data.ino(),
+        checkpoint,
+        end,
+        token: 0,
+        checksum: 0,
+    };
+    source.validate_inventory(plan)?;
+    plan.checksum = chunks(plan.start(), end, |lsn, buf| source.read(lsn, buf))?;
+    let mode = if let Some(previous) = interrupted {
+        plan.token = previous.token;
+        if plan != previous {
+            return Err(invalid("bootstrap WAL changed during import"));
+        }
+        StageMode::Continue
+    } else {
+        if !unsafe { pg_sys::pg_strong_random((&raw mut plan.token).cast(), size_of::<u128>()) } {
+            return Err(io::Error::other("cannot generate bootstrap transition ID"));
+        }
+        StageMode::Create
+    };
+    let (mut client, progress) = connect(plan, mode)?;
+    if mode == StageMode::Create {
+        plan.save(pending)?;
+    }
+    let mut remote = vec![0; MAX_PAYLOAD];
+    let mut compare = |client: &mut Client, pos, bytes: &[u8]| {
+        let read = &mut remote[..bytes.len()];
+        client.read(pos, read)?;
+        if read != bytes {
+            return Err(invalid("staged WAL differs from source"));
+        }
+        Ok(())
+    };
+    chunks(plan.start(), progress.written_end, |pos, bytes| {
+        source.read(pos, bytes)?;
+        compare(&mut client, pos, bytes)
+    })?;
+    chunks(progress.written_end, end, |pos, bytes| {
+        source.read(pos, bytes)?;
+        client.write(pos, bytes)
+    })?;
+    if client.flush(end)? != end {
+        return Err(invalid("wrong bootstrap WAL flush position"));
+    }
+    let checksum = chunks(plan.start(), end, |pos, bytes| {
+        source.read(pos, bytes)?;
+        compare(&mut client, pos, bytes)
+    })?;
+    if checksum != plan.checksum {
+        return Err(invalid("bootstrap WAL changed during verification"));
+    }
+    fs::rename(pending, completed)?;
+    File::open(".")?.sync_all()?;
+    Ok(client)
+}

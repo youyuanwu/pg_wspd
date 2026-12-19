@@ -24,7 +24,7 @@ pub struct StoreConfig {
 }
 
 impl StoreConfig {
-    fn validate(self) -> io::Result<()> {
+    pub fn validate(self) -> io::Result<()> {
         if self.store_id == 0 || self.system_id == 0 || self.timeline == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,

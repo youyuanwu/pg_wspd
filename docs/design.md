@@ -5,8 +5,8 @@ uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 [Version 3](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches primary
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
 PostgreSQL still uses `pg_wal`. The [standalone IPC service](architecture/ipc.md)
-owns a separate POSIX store. An opt-in [lifecycle probe](architecture/ipc.md#postgresql-lifecycle-probe)
-checks service identity and status. It does not bind the cluster or transfer WAL.
+owns a separate POSIX store. Optional [first-start staging](architecture/recovery.md#run-the-staging-prototype)
+copies and verifies bootstrap WAL once. It does not activate external storage.
 
 ## Decision
 

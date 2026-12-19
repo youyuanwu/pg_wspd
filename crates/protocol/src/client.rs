@@ -60,6 +60,42 @@ impl Client {
         expected_server: Option<u128>,
         wait: fn(Duration) -> io::Result<()>,
     ) -> io::Result<Self> {
+        let mut client = Self::open(root, identity, timeout, expected_server, wait)?;
+        client.exchange(ATTACH, 0, &[], &mut [])?;
+        Ok(client)
+    }
+
+    pub fn stage(
+        root: impl AsRef<Path>,
+        stage: Stage,
+        mode: StageMode,
+        timeout: Duration,
+        expected_server: Option<u128>,
+        wait: fn(Duration) -> io::Result<()>,
+    ) -> io::Result<(Self, Progress)> {
+        let mut client = Self::open(root, stage.identity, timeout, expected_server, wait)?;
+        let progress =
+            client.exchange(STAGE, mode as u64, &serde_json::to_vec(&stage)?, &mut [])?;
+        if progress.start_lsn != stage.start()
+            || progress.written_end > stage.end
+            || (mode == StageMode::Create && progress.written_end != stage.start())
+            || (mode == StageMode::Verify && progress.durable_end != stage.end)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "wrong staged WAL range",
+            ));
+        }
+        Ok((client, progress))
+    }
+
+    fn open(
+        root: impl AsRef<Path>,
+        identity: Identity,
+        timeout: Duration,
+        expected_server: Option<u128>,
+        wait: fn(Duration) -> io::Result<()>,
+    ) -> io::Result<Self> {
         if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -87,7 +123,7 @@ impl Client {
                 }
                 other => ipc_error(other),
             })?;
-        let mut client = Self {
+        Ok(Self {
             port,
             service,
             identity,
@@ -96,9 +132,7 @@ impl Client {
             wait,
             sequence: 0,
             fenced: false,
-        };
-        client.exchange(ATTACH, 0, &[], &mut [])?;
-        Ok(client)
+        })
     }
 
     pub fn server_id(&self) -> u128 {

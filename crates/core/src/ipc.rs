@@ -18,6 +18,7 @@ use pgrx::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+static BOOTSTRAP: GucSetting<bool> = GucSetting::<bool>::new(false);
 static DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static STORE_ID: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static GENERATION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -35,6 +36,14 @@ thread_local! {
 }
 
 pub(super) fn register_settings() {
+    GucRegistry::define_bool_guc(
+        c"pg_wspd.bootstrap",
+        c"Stage and verify a fresh cluster's shutdown WAL before startup.",
+        c"Requires a staging service. PostgreSQL continues to use native WAL.",
+        &BOOTSTRAP,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
     for (name, description, setting) in [
         (
             c"pg_wspd.ipc_directory",
@@ -55,7 +64,7 @@ pub(super) fn register_settings() {
         GucRegistry::define_string_guc(
             name,
             description,
-            c"Set all three IPC probe settings or none. WAL remains local.",
+            c"Set directory and store ID for bootstrap; also set generation for the standalone probe.",
             setting,
             GucContext::Postmaster,
             GucFlags::default(),
@@ -79,8 +88,16 @@ fn id(setting: &GucSetting<Option<CString>>, name: &str) -> u64 {
 }
 
 pub(super) fn init_probe() -> Option<Probe> {
-    if DIRECTORY.get().is_none() && STORE_ID.get().is_none() && GENERATION.get().is_none() {
+    let bootstrap = BOOTSTRAP.get();
+    if !bootstrap
+        && DIRECTORY.get().is_none()
+        && STORE_ID.get().is_none()
+        && GENERATION.get().is_none()
+    {
         return None;
+    }
+    if bootstrap && GENERATION.get().is_some() {
+        pg_sys::FATAL!("pg_wspd.generation cannot be set during bootstrap");
     }
     if !unsafe { pg_sys::IsPostmasterEnvironment } {
         pg_sys::FATAL!("pg_wspd IPC probe requires a postmaster");
@@ -92,13 +109,24 @@ pub(super) fn init_probe() -> Option<Probe> {
     let identity = Identity {
         store_id: id(&STORE_ID, "store_id"),
         system_id: unsafe { pg_sys::GetSystemIdentifier() },
-        generation: id(&GENERATION, "generation"),
+        generation: if bootstrap {
+            0
+        } else {
+            id(&GENERATION, "generation")
+        },
         timeline: unsafe { pg_sys::WalStorageCheckpointTimeLine() },
         segment_size: unsafe { pg_sys::wal_segment_size } as u32,
         block_size: pg_sys::XLOG_BLCKSZ,
     };
-    let client = Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
-        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"));
+    let client = if bootstrap {
+        super::bootstrap::stage(identity, |stage, mode| {
+            Client::stage(directory(), stage, mode, TIMEOUT, PIN.get(), wait)
+        })
+        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd bootstrap failed: {e}"))
+    } else {
+        Client::connect_with_wait(directory(), identity, TIMEOUT, PIN.get(), wait)
+            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd IPC startup failed: {e}"))
+    };
     let server = client.server_id();
     drop(client);
     PIN.set(Some(server));

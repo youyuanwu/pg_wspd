@@ -2,7 +2,8 @@
 
 **Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
 delegates startup page reads to PostgreSQL and reports its recovery
-positions. Local WAL remains authoritative. The external recovery protocol
+positions. It can stage a snapshot of the shutdown WAL on first startup.
+**Local WAL remains authoritative.** The external recovery protocol
 below is not yet enabled: it requires independent evidence of the durable
 end and the reason for a failed record read.
 
@@ -20,15 +21,76 @@ with an explicitly provisioned empty target, then start PostgreSQL.
 Use this same sequence in the [test fixture](../../crates/io/tests/service/postgres.rs).
 There is no offline import command or test-only conversion path.
 
-Proposed settings in addition to the external profile (not available in
-the [current probe](ipc.md#postgresql-lifecycle-probe)):
+### Run the staging prototype
+
+After `just init`, rebuild the extension and service from the same checkout.
+Use a fresh, disposable directory and the repository-local PG19 binaries:
+
+```bash
+just install
+cargo build --locked -p pg_wspd_io
+export PATH="$PWD/.pgrx/pg19/bin:$PATH"
+work=$(mktemp -d)
+initdb -D "$work/data" --no-locale --wal-segsize=1
+mkdir -m 700 "$work/ipc" "$work/target"
+target/debug/pg_wspd_io stage "$work/target" --ipc-dir "$work/ipc" \
+    --store-id 41 --capacity-bytes 33554432
+```
+
+Leave the service running. In a second terminal, use the same `work`
+path and PG19 binaries. Append these settings to `postgresql.conf`,
+substituting the actual absolute paths. Do **not** set `pg_wspd.generation`
+or run `pg_wspd_io init` for this mode.
 
 ```ini
+listen_addresses = ''
+unix_socket_directories = '/absolute/path/to/work'
+fsync = on
+wal_level = minimal
+max_wal_senders = 0
+max_replication_slots = 0
+max_prepared_transactions = 0
+archive_mode = off
+summarize_wal = off
+sync_replication_slots = off
 shared_preload_libraries = 'pg_wspd'
-pg_wspd.ipc_directory = '/absolute/private/path/to/ipc'
+pg_wspd.ipc_directory = '/absolute/path/to/work/ipc'
 pg_wspd.store_id = '41'
 pg_wspd.bootstrap = on
 ```
+
+```bash
+pg_ctl -D "$work/data" -l "$work/postgres.log" start
+psql -h "$work" -d postgres -c 'CREATE EXTENSION pg_wspd' \
+    -c 'SELECT * FROM pg_wspd_ipc_status()'
+pg_ctl -D "$work/data" stop
+```
+
+The [extension](../../crates/core/src/bootstrap.rs) requires a clean
+timeline-1 primary without `postmaster.opts` on first import. That file
+is a guard against accidental reuse, not proof of freshness. PG19's
+[native reader](../../postgres/src/backend/access/transam/walstorage.c)
+validates complete records from the checkpoint segment through the
+shutdown checkpoint, including any continuation on the next segment.
+The snapshot starts at that segment's first byte and ends at the reader's
+aligned `EndRecPtr`. Recycled future files are not appended. The extension
+uploads bounded chunks, flushes, and compares every byte read back over IPC.
+
+The [staging service](../../crates/io/src/stage.rs) owns `target/claim`
+and `target/snapshot/`. PostgreSQL writes `pg_wspd.stage.pending` under
+`PGDATA` before upload, then renames it to `pg_wspd.stage` after verification.
+These are snapshot receipts, **not active cluster bindings**. Matching
+pending imports verify the existing prefix before continuing. One-sided or
+conflicting receipts fail closed. On restart with bootstrap enabled, reuse
+the same target and capacity; the extension verifies the original snapshot
+instead of copying current WAL. Missing or corrupt snapshots stop startup.
+
+No local segments are removed. Later PostgreSQL writes and recovery use
+native files only; the snapshot is neither a mirror nor a current backup.
+`CREATE EXTENSION` is for diagnostics only. Stop the service with Ctrl-C
+after PostgreSQL stops. `just test` runs this workflow automatically.
+
+### External activation design (future)
 
 `pg_wspd.bootstrap` is a postmaster-only authorization, **off by default**.
 It authorizes one fresh import, not migration of an existing database.

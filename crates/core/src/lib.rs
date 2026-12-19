@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 
 use pgrx::{PgMemoryContexts, prelude::*};
 
+mod bootstrap;
 mod ipc;
 
 pgrx::pg_module_magic!(name, version);

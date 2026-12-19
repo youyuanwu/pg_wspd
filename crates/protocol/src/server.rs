@@ -6,6 +6,7 @@ use iceoryx2::{
 use super::*;
 
 pub enum Operation<'a> {
+    Stage { stage: Stage, mode: StageMode },
     Attach,
     Status,
     Write { lsn: u64, bytes: &'a [u8] },
@@ -16,6 +17,7 @@ pub enum Operation<'a> {
 pub struct Server {
     port: Port<ipc::Service, [u8], Request, [u8], Reply>,
     identity: Identity,
+    uploader: Option<u128>,
     buffer: Vec<u8>,
 }
 
@@ -27,6 +29,26 @@ impl Server {
                 "generation must be nonzero",
             ));
         }
+        Self::open(root, identity)
+    }
+
+    pub fn bind_stage(root: impl AsRef<Path>, store_id: u64) -> io::Result<Self> {
+        if store_id == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid staging store ID",
+            ));
+        }
+        Self::open(
+            root,
+            Identity {
+                store_id,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn open(root: impl AsRef<Path>, identity: Identity) -> io::Result<Self> {
         let port = factory(root.as_ref(), true)?
             .server_builder()
             .initial_max_slice_len(MAX_PAYLOAD)
@@ -39,6 +61,7 @@ impl Server {
         Ok(Self {
             port,
             identity,
+            uploader: None,
             buffer: vec![0; MAX_PAYLOAD],
         })
     }
@@ -59,21 +82,44 @@ impl Server {
             );
             return Ok(true);
         }
+        let mut expected = self.identity;
+        if expected.generation == 0 && expected.system_id == 0 && request.operation == STAGE {
+            expected = Identity {
+                store_id: expected.store_id,
+                generation: 0,
+                ..request.identity
+            };
+        }
         let result = request
             .decode(
-                self.identity,
+                expected,
                 self.port.id().value(),
                 active.origin().value(),
                 active.payload(),
                 &mut self.buffer,
             )
-            .and_then(handle);
+            .and_then(|op| {
+                if expected.generation == 0
+                    && matches!(op, Operation::Write { .. } | Operation::Flush { .. })
+                    && self.uploader != Some(request.client)
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::NotConnected,
+                        "not the staging client",
+                    ));
+                }
+                handle(op)
+            });
         let mut reply = Reply {
             request,
             ..Default::default()
         };
         let len = match result {
             Ok(progress) => {
+                if request.operation == STAGE {
+                    self.identity = expected;
+                    self.uploader = Some(request.client);
+                }
                 reply.progress = progress;
                 if request.operation == READ {
                     request.len as usize
@@ -144,6 +190,27 @@ impl Request {
         }
         let lsn = self.lsn;
         match (self.operation, len, bytes.len()) {
+            (STAGE, 1..=1024, n) if n == len && identity.generation == 0 => {
+                let stage = Stage::decode(bytes)?;
+                if stage.identity != identity {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "wrong staging identity",
+                    ));
+                }
+                let mode = match lsn {
+                    0 => StageMode::Create,
+                    1 => StageMode::Continue,
+                    2 => StageMode::Verify,
+                    _ => {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            "invalid staging mode",
+                        ));
+                    }
+                };
+                Ok(Operation::Stage { stage, mode })
+            }
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (STATUS, 0, 0) if lsn == 0 => Ok(Operation::Status),
             (FLUSH, 0, 0) => Ok(Operation::Flush { through: lsn }),

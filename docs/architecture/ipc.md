@@ -33,6 +33,22 @@ iceoryx2's domain-specific node cleanup; its small global management
 segment can outlive the ports. Do not remove IPC resources while clients
 or a service are running.
 
+## Bootstrap staging service
+
+Use [`pg_wspd_io stage`](recovery.md#run-the-staging-prototype) instead
+of `init` and `serve` to accept a single initial shutdown snapshot. The
+service locks an existing empty target directory. The first `Stage`
+request supplies the cluster identity and WAL geometry, directory device
+and inode, transition token, checkpoint, end and source checksum. The
+service checks the configured store ID and capacity before claiming it.
+Generation zero is reserved for staging; it is not an ownership lease.
+Normal services still require a nonzero generation and reject staging.
+
+Only the accepted upload port can append to the snapshot or request the
+final barrier. No append can pass the declared end. A matching continuation
+supersedes the old port. A completed snapshot supports status and read-back,
+not new WAL. The server checks the stored claim on subsequent handshakes.
+
 ## PostgreSQL lifecycle probe
 
 This is an opt-in, read-only connectivity check, **not external WAL**.

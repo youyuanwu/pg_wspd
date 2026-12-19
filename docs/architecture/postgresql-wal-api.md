@@ -66,7 +66,11 @@ caller before `InitXLogInsert()`, not in the postmaster. The postmaster
 can use PG19's existing shared-memory initialization callback to publish
 the service identity. Only there, before concurrent users exist, can the
 provider read the control-file checkpoint timeline with
-`WalStorageCheckpointTimeLine()`.
+`WalStorageCheckpointTimeLine()`. With matching headers and binaries,
+`WalStorageBootstrapEnd()` validates native shutdown WAL and returns its
+exclusive end for [snapshot staging](recovery.md#run-the-staging-prototype).
+This postmaster-only helper does not change the callback table, select
+external recovery or authorize removing local files.
 
 Primary writes and flushes:
 
