@@ -184,6 +184,32 @@ impl Client {
         self.exchange(READ, lsn, &[], out).map(|_| ())
     }
 
+    /// Unlike live reads, a completed staging snapshot must not move.
+    pub fn read_staged(&mut self, stage: &Stage, lsn: u64, out: &mut [u8]) -> io::Result<()> {
+        if self.identity != stage.identity
+            || stage.identity.segment_size == 0
+            || lsn < stage.start()
+            || out.len() as u64 > stage.end.saturating_sub(lsn)
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "read outside bound WAL snapshot",
+            ));
+        }
+        let (progress, _) = self.exchange(READ, lsn, &[], out)?;
+        if progress.start_lsn != stage.start()
+            || progress.written_end != stage.end
+            || progress.durable_end != stage.end
+        {
+            self.fenced = true;
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "staged WAL range changed during read",
+            ));
+        }
+        Ok(())
+    }
+
     fn exchange(
         &mut self,
         operation: u32,

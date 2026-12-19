@@ -305,10 +305,7 @@ fn stages_initdb_once_and_keeps_native_wal() {
     pg.start_with("pg_wspd.bootstrap=off", Some("pg_wspd.store_id"));
     assert!(!marker.exists() && !path.join("target/owner").exists());
     pg.start_with(bootstrap, None);
-    run(pg.psql().args([
-        "-c",
-        "CREATE EXTENSION pg_wspd; CREATE TABLE committed AS SELECT 42 AS i;",
-    ]));
+    run(pg.psql().args(["-c", "CREATE EXTENSION pg_wspd"]));
     let first = Binding::load(&marker).unwrap().unwrap();
     let plan = first.stage;
     assert_ne!(plan.identity.store_id, 0);
@@ -328,10 +325,25 @@ fn stages_initdb_once_and_keeps_native_wal() {
     ]));
     assert!(dump.contains("CHECKPOINT_SHUTDOWN"), "{dump}");
     assert_eq!(run(pg.psql().args(["-c", "SELECT record_end::pg_lsn = durable_end::pg_lsn FROM pg_wspd_recovery_stats(), pg_wspd_ipc_status()"])), "t");
+    let decoded = format!(
+        "staged WAL records over IPC through shutdown checkpoint 0/{:08X} ending at 0/{:08X}",
+        plan.checkpoint, plan.end
+    );
+    let log = path.join("postgres.log");
+    assert!(fs::read_to_string(&log).unwrap().contains(&decoded));
+    // Let PostgreSQL recycle the original segment. The bound reader must
+    // still decode that checkpoint, not the newer native recovery checkpoint.
+    run(pg.psql().args(["-c", "SELECT pg_switch_wal(); CHECKPOINT"]));
+    assert!(!native.exists());
+    run(pg
+        .psql()
+        .args(["-c", "CREATE TABLE committed AS SELECT 42 AS i"]));
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     drop(service);
     let service = staging_service(path);
+    let offset = fs::metadata(&log).unwrap().len() as usize;
     pg.start_with("pg_wspd.bootstrap=off", None);
+    assert!(fs::read_to_string(&log).unwrap()[offset..].contains(&decoded));
     assert_eq!(run(pg.psql().args(["-c", "TABLE committed"])), "42");
     let second = Binding::load(&marker).unwrap().unwrap();
     assert_eq!(second.stage.identity.store_id, plan.identity.store_id);
@@ -349,6 +361,104 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let _empty = staging_service(path);
     pg.start_with(bootstrap, Some("missing or mismatched bootstrap claim"));
     assert!(fs::read_dir(path.join("target")).unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn staged_reader_rejects_invalid_ipc_pages() {
+    enum Fault {
+        Checksum,
+        Read,
+        DurableEnd,
+    }
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let pg = Postgres(path);
+    let service = staging_service(path);
+    pg.start_with("pg_wspd.bootstrap=on", None);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    drop(service);
+
+    let marker = path.join("data/pg_wspd.binding");
+    let directory = path.join("target/snapshot/pg_wal");
+    let segment = fs::read_dir(directory).unwrap().next().unwrap().unwrap();
+    let bytes = fs::read(segment.path()).unwrap();
+    let mut server = Server::bind_stage(path.join("ipc")).unwrap();
+    for (fault, expected) in [
+        (Fault::Checksum, "incorrect resource manager data checksum"),
+        (Fault::Read, "injected staged page failure"),
+        (Fault::DurableEnd, "staged WAL range changed during read"),
+    ] {
+        let binding = Binding::load(&marker).unwrap().unwrap();
+        let stage = binding.stage;
+        let progress = Progress {
+            start_lsn: stage.start(),
+            written_end: stage.end,
+            durable_end: stage.end,
+        };
+        // Supply the original bytes to the independent range checksum pass.
+        // Only the decoder's second pass sees the fault.
+        let mut checksum_done = false;
+        let mut injected = false;
+        std::thread::scope(|scope| {
+            let startup = scope.spawn(|| pg.start_with("pg_wspd.bootstrap=off", Some(expected)));
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !startup.is_finished() {
+                assert!(Instant::now() < deadline);
+                if !server
+                    .serve_one(|request| {
+                        match request {
+                            Operation::Stage { start, grant } => {
+                                assert_eq!(start.mode, StageMode::Verify);
+                                assert_eq!(start.binding, binding);
+                                *grant = Grant {
+                                    store_id: stage.identity.store_id,
+                                    generation: stage.identity.generation + 1,
+                                    transition: binding.transition.checked_add(1).unwrap_or(1),
+                                };
+                            }
+                            Operation::Confirm { .. } => (),
+                            Operation::Read { lsn, out } => {
+                                let end = lsn + out.len() as u64;
+                                assert!(lsn >= stage.start() && end <= stage.end);
+                                let offset = (lsn - stage.start()) as usize;
+                                out.copy_from_slice(&bytes[offset..offset + out.len()]);
+                                if checksum_done && (lsn..end).contains(&stage.checkpoint) {
+                                    injected = true;
+                                    match fault {
+                                        Fault::Read => {
+                                            return Err(std::io::Error::other(
+                                                "injected staged page failure",
+                                            ));
+                                        }
+                                        Fault::DurableEnd => {
+                                            return Ok(Progress {
+                                                durable_end: stage.end - 1,
+                                                ..progress
+                                            });
+                                        }
+                                        Fault::Checksum => {
+                                            // Change the transaction ID without updating the record CRC.
+                                            out[(stage.checkpoint - lsn) as usize + 4] ^= 1;
+                                        }
+                                    }
+                                }
+                                checksum_done |= end == stage.end;
+                            }
+                            _ => panic!("unexpected operation during read-only validation"),
+                        }
+                        Ok(progress)
+                    })
+                    .unwrap()
+                {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
+            startup.join().unwrap();
+        });
+        assert!(injected);
+    }
 }
 
 impl Postgres<'_> {

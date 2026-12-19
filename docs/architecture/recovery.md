@@ -97,6 +97,29 @@ native files only; the snapshot is neither a mirror nor a current backup.
 `CREATE EXTENSION` is for diagnostics only. Stop the service with Ctrl-C
 after PostgreSQL stops. `just test` runs this workflow automatically.
 
+### IPC record validation
+
+After the byte comparison on import, and after the snapshot checksum
+check on each restart, the postmaster runs a separate read-only
+[PG19 WAL reader](../../crates/core/src/reader.rs). Its only page source
+is the pinned IPC client. It never opens a local WAL segment, runs redo
+or moves the service tail. A failed first validation leaves the bootstrap
+binding pending, not complete.
+
+`XLogFindNextRecord` skips any leading continuation from a recycled segment.
+`XLogReadRecord` then checks WAL page headers, record links and CRCs up to
+the original shutdown checkpoint. The callback checks the timeline and
+reports only real bytes from the final partial page. Every reply must
+still describe the bound range and durable end. A failed read, short
+page, invalid record or mismatched checkpoint stops startup.
+
+On success the server log reports the decoded record count, checkpoint
+LSN and aligned end. These match the **staged** snapshot even if native
+WAL has advanced. They are not a recovery decision or authorization to
+resume writes. The [integration tests](../../crates/io/tests/service/postgres.rs)
+exercise recycling of the original native segment and inject a bad record
+CRC, a service read failure and a changed durable end.
+
 ### External activation design (future)
 
 `pg_wspd.bootstrap` is a postmaster-only authorization, **off by default**.

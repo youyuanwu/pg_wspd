@@ -106,6 +106,10 @@ final barrier. No append can pass the declared end. A matching continuation
 supersedes the old port. A completed snapshot supports status and read-back,
 not new WAL. Every operation checks the pinned server and generation.
 The staging service also checks the owner's Linux pidfd before dispatch.
+The [staged record reader](recovery.md#ipc-record-validation) checks each
+page reply against the snapshot's exact start, written and durable ends.
+Unlike an ordinary live read, it rejects a changed range even when the
+requested bytes are still available.
 
 ## PostgreSQL lifecycle probe
 

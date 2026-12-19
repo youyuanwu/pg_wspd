@@ -209,11 +209,14 @@ pub(super) fn stage(
     if let Some(binding) = saved {
         // Native WAL has moved on. Never compare with or reimport live files.
         let plan = binding.stage;
-        let (mut client, _, _) = connect(binding, StageMode::Verify, completed)?;
-        let checksum = chunks(plan.start(), plan.end, |lsn, buf| client.read(lsn, buf))?;
+        let (mut client, _, current) = connect(binding, StageMode::Verify, completed)?;
+        let checksum = chunks(plan.start(), plan.end, |lsn, buf| {
+            client.read_staged(&current.stage, lsn, buf)
+        })?;
         if checksum != plan.checksum {
             return Err(invalid("staged WAL checksum mismatch"));
         }
+        super::reader::validate(&mut client, current.stage)?;
         return Ok(client);
     }
     if Path::new("postmaster.opts").try_exists()? {
@@ -251,7 +254,7 @@ pub(super) fn stage(
             StageMode::Create,
         )
     };
-    let (mut client, progress, _) = connect(binding, mode, pending)?;
+    let (mut client, progress, current) = connect(binding, mode, pending)?;
     let mut remote = vec![0; MAX_PAYLOAD];
     let mut compare = |client: &mut Client, pos, bytes: &[u8]| {
         let read = &mut remote[..bytes.len()];
@@ -279,6 +282,7 @@ pub(super) fn stage(
     if checksum != plan.checksum {
         return Err(invalid("bootstrap WAL changed during verification"));
     }
+    super::reader::validate(&mut client, current.stage)?;
     fs::rename(pending, completed)?;
     File::open(".")?.sync_all()?;
     Ok(client)

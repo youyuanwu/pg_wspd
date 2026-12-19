@@ -10,6 +10,8 @@ The optional [PostgreSQL IPC probe](architecture/ipc.md#postgresql-lifecycle-pro
 checks attachment and reads service status without sending WAL. Alternatively,
 [first-start staging](architecture/recovery.md#run-the-staging-prototype)
 imports and verifies the initial shutdown WAL once, without activating it.
+PG19 also [decodes the staged records over IPC](architecture/recovery.md#ipc-record-validation)
+at bootstrap and on restart, independently of native recovery.
 The service assigns the staging store ID and fences stale postmaster
 generations. No manual store ID or generation is needed for staging.
 
@@ -69,7 +71,8 @@ cross-segment record in a disposable cluster. It also runs the
 with separate services and private, Unix-socket-only PostgreSQL clusters.
 These cover 1 and 16 MiB WAL segments, interrupted imports, invalid
 checkpoints, occupied targets, service loss, copied data directories,
-interrupted ownership transfers and native crash recovery.
+interrupted ownership transfers, native crash recovery and validation
+after PostgreSQL has recycled the original checkpoint segment.
 
 For a disposable cluster using this build, run `just install`, set
 `shared_preload_libraries = 'pg_wspd'` in `postgresql.conf` and restart.
