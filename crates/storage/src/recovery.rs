@@ -1,17 +1,13 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, ErrorKind, Read, Write},
-    os::unix::fs::OpenOptionsExt,
 };
 
 use super::{WalStore, format, open_file, remove_if_present};
 
 impl WalStore {
     pub(super) fn wal_directory(&self) -> io::Result<File> {
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(self.root.join("pg_wal"))
+        super::open_directory(&self.root.join("pg_wal"))
     }
 
     pub(super) fn tail_len(&self, end: u64) -> usize {

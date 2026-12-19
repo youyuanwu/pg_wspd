@@ -882,6 +882,8 @@ version = "0.0.1"
 dependencies = [
  "crc32fast",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

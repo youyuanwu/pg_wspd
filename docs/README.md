@@ -21,8 +21,9 @@ The fork recognizes `pg_wspd` as a selector but [refuses external startup](archi
 until an external provider is available. Selecting it does not convert a cluster.
 
 **Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
-uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
-for live WAL and crash recovery, not the prototype's append-only API.
+will use the new [segment engine](architecture/wal-storage.md#external-segment-semantics)
+for live WAL and crash recovery. It is available as a storage library only;
+the current service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and
@@ -43,11 +44,12 @@ Do not remove native WAL or use a staged target for crash recovery.
 Run `just storage-test` (or `cargo test --locked -p pg_wspd_storage`) with
 the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
 is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
-not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
-directories to exercise native segment layout and integrity. Separate
-[crash tests](../crates/storage/src/crash_tests.rs) interrupt append and
-[resume publication](architecture/wal-storage.md#recovery-tail-publication)
-and simulate a torn partial-page append.
+not a daemon. Its [tests](../crates/storage/tests/store.rs) cover both
+`WalStore` (staging) and `SegmentStore` (offset writes). Separate tests
+interrupt [append and resume publication](../crates/storage/src/crash_tests.rs)
+and [multi-segment barriers and undo](../crates/storage/src/segments/crash_tests.rs).
+Run `just storage-pg-test` with the local PG19 installation to check both
+formats against `pg_waldump`.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
 for the difference between accepting writes and publishing a durable prefix.

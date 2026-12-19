@@ -128,9 +128,10 @@ accepts an incomplete-record transition yet.
 
 ## External segment semantics
 
-**Proposed.** Expose the effects of PostgreSQL segment files, not a byte
-queue or a general filesystem. The service owns file descriptors. PostgreSQL
-chooses `(timeline, segment number, offset)` and interprets the bytes.
+**Implemented in the [SegmentStore library](../../crates/storage/src/segments.rs),
+not yet connected to IPC or PostgreSQL.** A handle is scoped to one
+timeline. Callers select a segment number and byte offset; PostgreSQL
+will interpret the bytes. The staging store cannot be opened as this format.
 
 | File operation | Service behavior |
 | --- | --- |
@@ -138,7 +139,25 @@ chooses `(timeline, segment number, offset)` and interprets the bytes.
 | Read | Return the exact in-segment range, including initialized zeros beyond the last write. A read never creates a file. Distinguish an unallocated next segment from damage to an existing one. |
 | Write | Replace bytes at the specified offset, preserving the rest. Allow overlaps, page rewrites and nonadjacent offsets; reject out-of-bounds requests, stale owners and changes to protected bytes. |
 | Sync | Publish a crash-consistent version of all earlier dirty ranges and segment metadata across clients. An acknowledgement covers the requested PG flush position, not an inference from the largest offset touched. |
-| Remove | Retire the oldest segment only on PostgreSQL's explicit request. Reclaim or recycle the physical allocation without exposing stale bytes under a new identity. |
+| Remove (future) | Retire the oldest segment only on PostgreSQL's explicit request. Reclaim or recycle the physical allocation without exposing stale bytes under a new identity. |
+
+`SegmentStore::create` requires a new directory, a segment-aligned starting
+LSN and capacity for at least one whole file. Charge the full segment size
+even for sparse allocations; reserve additional disk space for metadata
+and undo. Allocate segment identities consecutively, but allow nonadjacent
+offsets within them. `read` returns written spans clipped to the requested
+range in segment offsets. `NotFound` identifies the unallocated next
+segment, never a missing file inside the inventory.
+
+`create`, `open` and `recover` return the store to read-only state. After
+revoking the previous writer, a surviving service can call `recover` without
+dropping the directory lock. `resume(snapshot_id, protect_before)` permits
+one write handoff; only the caller can attest to generation, ticket and
+record validity. `write` compares and skips any protected prefix. A nonzero
+zero-suffix length must reach exactly the end of the final WAL page.
+`flush(through)` publishes all dirty images, not just the bytes before
+`through`. It protects bytes before the requested position; it does not
+prove the caller supplied every intervening WAL record.
 
 Keep three quantities separate:
 
@@ -229,9 +248,13 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 
 ### Crash-safe offset writes
 
-The prototype's single tail journal cannot protect arbitrary overwrites.
-Generalize it to an undo journal for changed blocks. Keep native names and
-fixed-size raw files; version the **manifest**, not the WAL format. Recovery
+The [offset engine's journal](../../crates/storage/src/segments/journal.rs)
+uses a `segments` manifest (`WSPDSEG1`, JSON, CRC32) separate from the
+append-store manifest. It records file device and inode, one checksum per
+`max(wal_block_size, 4096)` bytes and sorted written spans. The prototype
+limits the serialized manifest to 64 MiB. Each `undo/` record is named by
+absolute block LSN and contains store ID, base snapshot ID, LSN, a full
+block (empty for a creation intent) and CRC32. Recovery
 reads only a reconciled snapshot and ends before live writes begin. Live
 reads see accepted writes. No other process may read the private store
 directly while it is active.
@@ -241,7 +264,7 @@ directly while it is active.
    PG may replace an incomplete suffix only after [validating the stop](recovery.md#validating-the-end-of-wal).
    Each successful barrier extends protection in the **current** generation.
 2. Before first modifying a published block since the last barrier, verify
-   and save its complete preimage, or a verified initialized-zero marker.
+   and save its complete preimage, including for initialized-zero blocks.
    Protect at least the WAL page or storage write unit, whichever is larger.
    Record new-file creation intents too. Bind the journal to the manifest
    version, checksum it and sync entries and directory before changing the
@@ -263,6 +286,9 @@ A crash must expose the old or new image, never a mixture across pages or
 segments. A lost reply may leave the new image durable. This is atomic
 barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
+The prototype syncs individual undo records and scans all retained images
+on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
+exercise process death and interrupted rollback, not hardware power loss.
 
 ### Durable segment removal
 

@@ -1,6 +1,6 @@
 use std::{fs, process::Command};
 
-use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, SegmentStore, Stop, StoreConfig, WalStore};
 
 fn run(command: &mut Command) -> String {
     let result = command.env("LC_ALL", "C").output().unwrap();
@@ -70,6 +70,21 @@ fn postgres_reads_the_raw_checkpoint_segment() {
         end += 24;
     }
     let retained = (end - start) as usize;
+    let images = work.path().join("images");
+    let mut store = SegmentStore::create(&images, config).unwrap();
+    store.resume(store.snapshot().unwrap().id, start).unwrap();
+    store
+        .write(start / size, 0, &original[..retained], 0)
+        .unwrap();
+    store.flush(end).unwrap();
+    drop(store);
+    drop(SegmentStore::open(&images, config).unwrap());
+    let external = run(Command::new("pg_waldump")
+        .arg("-p")
+        .arg(&images)
+        .args(["-s", checkpoint, "-n", "1", filename]));
+    assert_eq!(external, dump);
+
     let root = work.path().join("interrupted");
     let mut store = WalStore::create(&root, config).unwrap();
     store.write(start, &original[..retained]).unwrap();

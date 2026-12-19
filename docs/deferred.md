@@ -87,17 +87,19 @@ staging snapshot or restoring local segments is not an intermediate step.
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
   not disrupt the current writer.
-- [ ] Exercise [file semantics](architecture/wal-storage.md#external-segment-semantics)
+- [x] Exercise [library file semantics](architecture/wal-storage.md#external-segment-semantics)
   against a native fixed-size file. Write at nonadjacent offsets, read the
   zero-filled space between them and rewrite a partial page at its original
   offset. Reject a changed protected prefix and out-of-segment access.
   Confirm an unwritten range is readable but a missing published file,
   truncated segment or damaged block is never reported as zeros.
-- [ ] Crash between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
+- [x] Crash the storage engine between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
   Check old-or-new images across multiple segments, including a same-offset
   rewrite that does not increase the high-water mark. Crash again while
   restoring the undo journal. Confirm `resume` alone changes no file
   bytes, snapshot ID or durable flush receipt.
+- [ ] Repeat offset I/O, coverage and crash checks through the external
+  IPC service, including a lost barrier reply and ownership change.
 - [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
   a complete switch record but inside the padding, then crash before the
   switch finishes. PG must resume at the next segment, write a committed

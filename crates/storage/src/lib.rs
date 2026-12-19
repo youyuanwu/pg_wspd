@@ -11,10 +11,13 @@ use std::{
 mod format;
 mod recovery;
 mod resume;
+mod segments;
 
 pub use resume::{Recovery, Stop};
+pub use segments::{SegmentSnapshot, SegmentStore};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreConfig {
     pub store_id: u128,
     pub system_id: u64,
@@ -22,7 +25,7 @@ pub struct StoreConfig {
     pub segment_size: u32,
     pub block_size: u32,
     pub start_lsn: u64,
-    /// Maximum retained WAL payload, excluding unused segment space and metadata.
+    /// Retained byte budget: payload for WalStore, whole files for SegmentStore.
     pub capacity_bytes: u64,
 }
 
@@ -72,11 +75,7 @@ impl WalStore {
         config.validate()?;
         DirBuilder::new().mode(0o700).create(path.as_ref())?;
         let store = Self::acquire(path.as_ref(), config)?;
-        DirBuilder::new()
-            .mode(0o700)
-            .create(store.root.join("pg_wal"))?;
-        File::open(store.root.parent().expect("new directory has a parent"))?.sync_all()?;
-        store.directory.sync_all()?;
+        init_wal_directory(&store.root, &store.directory)?;
         store.publish()?;
         Ok(store)
     }
@@ -107,9 +106,7 @@ impl WalStore {
     }
 
     fn acquire(path: &Path, config: StoreConfig) -> io::Result<Self> {
-        let root = path.canonicalize()?;
-        let directory = File::open(&root)?;
-        directory.try_lock()?;
+        let (root, directory) = lock_directory(path)?;
         Ok(Self {
             config,
             root,
@@ -322,6 +319,26 @@ impl WalStore {
         self.fenced = false;
         Ok(())
     }
+}
+
+fn lock_directory(path: &Path) -> io::Result<(PathBuf, File)> {
+    let root = path.canonicalize()?;
+    let directory = File::open(&root)?;
+    directory.try_lock()?;
+    Ok((root, directory))
+}
+
+fn init_wal_directory(root: &Path, directory: &File) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(root.join("pg_wal"))?;
+    File::open(root.parent().expect("new directory has a parent"))?.sync_all()?;
+    directory.sync_all()
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
