@@ -17,7 +17,7 @@ the only authoritative copy of WAL in external mode.** It does not mirror
 default provider continues to use ordinary local WAL without a service.
 
 Follow [pg_spd](https://github.com/youyuanwu/pg_spd)'s split: a versioned
-fork API, a Rust/pgrx adapter and a separate Rust service. In proposed
+fork API, a Rust/pgrx adapter and a separate Rust service. In opt-in
 [managed mode](architecture/ipc.md#managed-service-lifecycle), the extension
 launches the service and watches it through a postmaster child-exit hook.
 **Unexpected service exit stops PostgreSQL without automatic restart.**

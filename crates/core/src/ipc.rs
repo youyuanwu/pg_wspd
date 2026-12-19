@@ -13,11 +13,21 @@ use std::{
 use super::{format_lsn, shared};
 use pg_wspd_protocol::{Client, Identity, MAX_CLIENTS};
 use pgrx::{
-    guc::{GucContext, GucFlags, GucRegistry, GucSetting},
+    guc::{GucContext, GucFlags, GucRegistry, GucSetting, PostgresGucEnum},
     prelude::*,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+#[derive(Copy, Clone, Eq, PartialEq, PostgresGucEnum)]
+enum ServiceMode {
+    External,
+    Managed,
+}
+
+static SERVICE_MODE: GucSetting<ServiceMode> =
+    GucSetting::<ServiceMode>::new(ServiceMode::External);
+static STORAGE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static CAPACITY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static BOOTSTRAP: GucSetting<bool> = GucSetting::<bool>::new(false);
 static DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static STORE_ID: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -36,6 +46,14 @@ thread_local! {
 }
 
 pub(super) fn register_settings() {
+    GucRegistry::define_enum_guc(
+        c"pg_wspd.service_mode",
+        c"Who launches the WAL service.",
+        c"Managed mode starts a required child for bootstrap staging.",
+        &SERVICE_MODE,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
     GucRegistry::define_bool_guc(
         c"pg_wspd.bootstrap",
         c"Stage and verify a fresh cluster's shutdown WAL before startup.",
@@ -45,6 +63,16 @@ pub(super) fn register_settings() {
         GucFlags::default(),
     );
     for (name, description, setting) in [
+        (
+            c"pg_wspd.storage_directory",
+            c"Absolute path to the managed staging target.",
+            &STORAGE,
+        ),
+        (
+            c"pg_wspd.capacity_bytes",
+            c"Managed staging target capacity in bytes.",
+            &CAPACITY,
+        ),
         (
             c"pg_wspd.ipc_directory",
             c"Private directory for the WAL IPC probe.",
@@ -64,11 +92,19 @@ pub(super) fn register_settings() {
         GucRegistry::define_string_guc(
             name,
             description,
-            c"Set directory and store ID for bootstrap; also set generation for the standalone probe.",
+            c"Managed bootstrap requires storage directory and capacity instead of a generation.",
             setting,
             GucContext::Postmaster,
             GucFlags::default(),
         );
+    }
+    if SERVICE_MODE.get() == ServiceMode::Managed {
+        if !BOOTSTRAP.get() {
+            pg_sys::FATAL!("pg_wspd.service_mode=managed requires pg_wspd.bootstrap=on");
+        }
+        super::managed::register();
+    } else if STORAGE.get().is_some() || CAPACITY.get().is_some() {
+        pg_sys::FATAL!("pg_wspd.storage_directory and pg_wspd.capacity_bytes require managed mode");
     }
 }
 
@@ -118,6 +154,20 @@ pub(super) fn init_probe() -> Option<Probe> {
         segment_size: unsafe { pg_sys::wal_segment_size } as u32,
         block_size: pg_sys::XLOG_BLCKSZ,
     };
+    if SERVICE_MODE.get() == ServiceMode::Managed && PIN.get().is_none() {
+        let target = STORAGE
+            .get()
+            .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.storage_directory is required"));
+        let server = super::managed::launch(
+            OsStr::from_bytes(target.as_bytes()).as_ref(),
+            &directory(),
+            identity.store_id,
+            id(&CAPACITY, "capacity_bytes"),
+            TIMEOUT,
+        )
+        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd managed service startup failed: {e}"));
+        PIN.set(Some(server));
+    }
     let client = if bootstrap {
         super::bootstrap::stage(identity, |stage, mode| {
             Client::stage(directory(), stage, mode, TIMEOUT, PIN.get(), wait)
@@ -160,6 +210,10 @@ fn wait(remaining: Duration) -> io::Result<()> {
 }
 
 impl Probe {
+    pub(super) fn fence(&self) {
+        self.fenced.store(true, SeqCst);
+    }
+
     fn check(&self) {
         if self.fenced.load(SeqCst) {
             pg_sys::FATAL!("pg_wspd IPC probe is fenced");
@@ -167,7 +221,7 @@ impl Probe {
     }
 
     fn fail(&self, error: io::Error) -> ! {
-        self.fenced.store(true, SeqCst);
+        self.fence();
         pg_sys::FATAL!("pg_wspd IPC probe failed: {error}");
     }
 }

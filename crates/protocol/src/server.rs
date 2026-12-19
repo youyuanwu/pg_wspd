@@ -22,6 +22,10 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn server_id(&self) -> u128 {
+        self.port.id().value()
+    }
+
     pub fn bind(root: impl AsRef<Path>, identity: Identity) -> io::Result<Self> {
         if identity.generation == 0 {
             return Err(io::Error::new(

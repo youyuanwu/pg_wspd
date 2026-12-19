@@ -1,5 +1,6 @@
 use std::{
-    io,
+    io::{self, Write},
+    os::fd::AsFd,
     path::PathBuf,
     sync::{
         Arc,
@@ -30,6 +31,9 @@ enum Command {
         store_id: u64,
         #[arg(long)]
         capacity_bytes: u64,
+        /// Report readiness over the private postmaster socket on stdin.
+        #[arg(long, hide = true)]
+        managed: bool,
     },
     /// Recover the store and serve clients in a private IPC directory.
     Serve {
@@ -85,8 +89,9 @@ fn main() -> io::Result<()> {
             ipc_dir,
             store_id,
             capacity_bytes,
+            managed,
         } => {
-            return stage::run(target, ipc_dir, store_id, capacity_bytes);
+            return stage::run(target, ipc_dir, store_id, capacity_bytes, managed);
         }
         Command::Serve {
             options,
@@ -107,18 +112,24 @@ fn main() -> io::Result<()> {
             generation,
         },
     )?;
-    serve(server, |request| {
+    serve(server, false, |request| {
         dispatch(&mut store, config.start_lsn, request)
     })
 }
 
 fn serve(
     mut server: Server,
+    managed: bool,
     mut handle: impl FnMut(Operation<'_>) -> io::Result<Progress>,
 ) -> io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
+    }
+    if managed {
+        let mut ready =
+            std::os::unix::net::UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+        ready.write_all(&server.server_id().to_le_bytes())?;
     }
     while !stop.load(Ordering::Relaxed) {
         if !server.serve_one(&mut handle)? {

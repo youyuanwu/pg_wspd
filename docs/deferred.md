@@ -12,19 +12,12 @@ Recheck them when updating the PostgreSQL pin.
   handles a matching PID exactly once, even on immediate exit before
   readiness. Test multiple exits per `SIGCHLD`, unrelated children and
   no subscribers. Preserve core's own child handling and untracked fallback.
-- [ ] Verify [managed startup](architecture/ipc.md#managed-service-lifecycle)
-  launches one direct child before bootstrap. Reject launch failure,
-  readiness timeout and an unrelated endpoint without leaking a process.
-  Verify a backend crash reset preserves the same healthy child.
-- [ ] Force service exits with status 0, status 1 and `SIGKILL`, including
-  while idle, during recovery and before the shutdown checkpoint completes.
-  With `restart_after_crash=on`, verify all sessions terminate, the
-  postmaster exits nonzero and neither process restarts automatically.
-- [ ] Verify orderly shutdown keeps the service through the last flush,
-  then reaps it. An exit pending before the stop request must not count
-  as a clean stop. Test immediate shutdown, a stuck service and abrupt
-  postmaster death. Check for orphan processes and retained store locks.
-  Confirm externally launched services are not signalled by PostgreSQL.
+- [ ] Extend the [managed lifecycle tests](../crates/io/tests/service/postgres.rs)
+  with a missing executable, a readiness timeout and an unrelated live
+  endpoint serving a different directory.
+- [ ] Force status 1 during normal operation and service loss during
+  recovery or before the shutdown checkpoint completes. Verify a pending
+  exit before the stop request cannot count as a clean stop.
 
 ## Required before enabling the first external primary
 

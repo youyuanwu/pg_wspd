@@ -131,6 +131,239 @@ fn init_bootstrap(root: &Path, size: u32) {
     .unwrap();
 }
 
+fn crash_backend(pg: &Postgres<'_>, expected: &str) {
+    let mut victim = pg.session(expected);
+    writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
+    let mut pid = String::new();
+    BufReader::new(victim.stdout.as_mut().unwrap())
+        .read_line(&mut pid)
+        .unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+    assert!(pid > 1);
+    let log = pg.0.join("postgres.log");
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    victim.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        if text[offset..].contains("database system is ready to accept connections") {
+            assert!(text[offset..].contains("all server processes terminated; reinitializing"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{text}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// Launch directly, not via pg_ctl, so we can assert the postmaster exit code.
+fn start_managed(pg: &Postgres<'_>) -> (Child, i32) {
+    let log = pg.0.join("postgres.log");
+    let mut postmaster = Command::new("postgres")
+        .env("LC_ALL", "C")
+        .arg("-D")
+        .arg(pg.0.join("data"))
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(
+            postmaster.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{text}"
+        );
+        if text.contains("database system is ready to accept connections") {
+            let pid: i32 = text
+                .split_once("pg_wspd started managed storage service (PID ")
+                .unwrap()
+                .1
+                .split_once(')')
+                .unwrap()
+                .0
+                .parse()
+                .unwrap();
+            assert!(pid > 1);
+            let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+            assert!(
+                status
+                    .lines()
+                    .any(|line| line == format!("PPid:\t{}", postmaster.id()))
+            );
+            return (postmaster, pid);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_exit(pg: &Postgres<'_>, mut postmaster: Child, service: i32, expected: i32) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let log = pg.0.join("postgres.log");
+    while postmaster.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        postmaster.wait().unwrap().code(),
+        Some(expected),
+        "{}",
+        fs::read_to_string(log).unwrap()
+    );
+    assert!(!Path::new(&format!("/proc/{service}")).exists());
+    assert!(!pg.0.join("data/postmaster.pid").exists());
+    fs::File::open(pg.0.join("target"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+fn init_managed(path: &Path) -> Postgres<'_> {
+    init_bootstrap(path, 1);
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path.join("data/postgresql.conf"))
+            .unwrap(),
+        "pg_wspd.bootstrap = on
+         pg_wspd.service_mode = managed
+         pg_wspd.storage_directory = '{}/target'
+         pg_wspd.capacity_bytes = '33554432'
+         restart_after_crash = on",
+        path.display()
+    )
+    .unwrap();
+    Postgres(path)
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn managed_service_is_required_until_final_shutdown() {
+    let root = Fixture::new();
+    let path = root.path();
+    let pg = init_managed(path);
+
+    let mut external = staging_service(path);
+    pg.start_with("fsync=on", Some("pg_wspd managed service startup failed"));
+    assert!(external.child.try_wait().unwrap().is_none());
+    drop(external);
+
+    // A startup error after launch must release the target for the next start.
+    pg.start_with("fsync=off", Some("bootstrap requires fsync=on"));
+    fs::File::open(path.join("target"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+    let (postmaster, pid) = start_managed(&pg);
+    run(pg.psql().args([
+        "-c",
+        "CREATE EXTENSION pg_wspd; CREATE TABLE durable AS SELECT 42 AS i;",
+    ]));
+    let expected = run(pg.psql().args(["-c", STATUS]));
+    crash_backend(&pg, &expected);
+    assert_eq!(run(pg.psql().args(["-c", STATUS])), expected);
+    assert_eq!(
+        fs::read_to_string(path.join("postgres.log"))
+            .unwrap()
+            .matches("started managed storage service")
+            .count(),
+        1
+    );
+
+    // The daemon handles SIGTERM and returns 0. No client request should be
+    // needed to discover its exit, even with restart_after_crash enabled.
+    let mut session = pg.session(&expected);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    wait_for_exit(&pg, postmaster, pid, 1);
+    session.wait().unwrap();
+    let text = fs::read_to_string(path.join("postgres.log")).unwrap();
+    assert!(
+        text.contains(&format!(
+            "required extension child (PID {pid}) exited with exit code 0"
+        )),
+        "{text}"
+    );
+
+    let (postmaster, pid) = start_managed(&pg);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    wait_for_exit(&pg, postmaster, pid, 1);
+
+    let (postmaster, pid) = start_managed(&pg);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    run(pg.ctl().args(["-m", "immediate", "-W", "stop"]));
+    wait_for_exit(&pg, postmaster, pid, 1);
+    assert!(
+        fs::read_to_string(path.join("postgres.log"))
+            .unwrap()
+            .contains("forcing shutdown of extension child")
+    );
+
+    let (postmaster, pid) = start_managed(&pg);
+    assert_eq!(run(pg.psql().args(["-c", "TABLE durable"])), "42");
+    run(pg.ctl().args(["-m", "fast", "-W", "stop"]));
+    wait_for_exit(&pg, postmaster, pid, 0);
+    let control = run(Command::new("pg_controldata")
+        .env("LC_ALL", "C")
+        .arg(path.join("data")));
+    assert!(
+        control
+            .lines()
+            .any(|line| line.starts_with("Database cluster state:") && line.ends_with("shut down"))
+    );
+}
+
+#[test]
+#[ignore = "requires the installed PG19 extension; run just test"]
+fn postmaster_loss_releases_managed_store() {
+    let root = Fixture::new();
+    let pg = init_managed(root.path());
+    let (mut postmaster, pid) = start_managed(&pg);
+    // PG19's postmaster.pid line 7 contains the SysV key and segment ID.
+    let shmid = fs::read_to_string(root.path().join("data/postmaster.pid"))
+        .unwrap()
+        .lines()
+        .nth(6)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    postmaster.kill().unwrap();
+    assert!(!postmaster.wait().unwrap().success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // Restart the isolated cluster to recover both PostgreSQL and IPC resources.
+    // Descriptor cleanup can finish after /proc/PID/exe disappears, and the
+    // other children can take longer than the service to detect parent death.
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::shmid_ds>::uninit();
+        assert_eq!(
+            unsafe { libc::shmctl(shmid, libc::IPC_STAT, info.as_mut_ptr()) },
+            0
+        );
+        if unsafe { info.assume_init() }.shm_nattch == 0
+            && !Path::new(&format!("/proc/{pid}/exe")).exists()
+            && fs::File::open(root.path().join("target"))
+                .unwrap()
+                .try_lock()
+                .is_ok()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "orphaned managed service or PostgreSQL children still attached"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let (postmaster, pid) = start_managed(&pg);
+    run(pg.ctl().args(["-m", "immediate", "-W", "stop"]));
+    wait_for_exit(&pg, postmaster, pid, 0);
+}
+
 #[test]
 #[ignore = "requires the installed PG19 extension; run just test"]
 fn rejects_invalid_bootstrap_sources_and_populated_targets() {
@@ -405,29 +638,7 @@ fn pins_service_across_backends_and_fences_on_failure() {
         .arg("CREATE EXTENSION pg_wspd; CHECKPOINT;"));
     let expected = format!("{}|{START}|{START}", service.client().server_id());
 
-    // Force a shared-memory reset without restarting the postmaster.
-    let mut victim = pg.session(&expected);
-    writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
-    let mut pid = String::new();
-    BufReader::new(victim.stdout.as_mut().unwrap())
-        .read_line(&mut pid)
-        .unwrap();
-    let pid: i32 = pid.trim().parse().unwrap();
-    assert!(pid > 1);
-    let log = path.join("postgres.log");
-    let offset = fs::metadata(&log).unwrap().len() as usize;
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    victim.wait().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let text = fs::read_to_string(&log).unwrap();
-        if text[offset..].contains("database system is ready to accept connections") {
-            assert!(text[offset..].contains("all server processes terminated; reinitializing"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "{text}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crash_backend(&pg, &expected);
     let session = pg.session(&expected);
     assert_eq!(run(pg.psql().arg("-c").arg(STATUS)), expected);
 

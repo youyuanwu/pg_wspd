@@ -33,7 +33,7 @@ functions. Preserve WAL formats, locking and group commit. Avoid changing
 existing shared structure layouts. Keep Rust, IPC and SPDK dependencies
 out of PostgreSQL core.
 
-Gate the proposed [postmaster child hooks](#postmaster-child-hooks) under
+Gate the [postmaster child hooks](#postmaster-child-hooks) under
 the same macro. Keep executable selection, launch and service-specific
 policy in the extension, not in PostgreSQL core.
 
@@ -49,9 +49,10 @@ fork changes in separate commits to simplify rebasing onto PG19 updates.
 
 ## Postmaster child hooks
 
-For [managed mode](ipc.md#managed-service-lifecycle), add two generic
-preload-only hooks separate from the WAL I/O callback table. This requires
-a small fork change; PG19 has no extension subscription to child exits.
+For [managed mode](ipc.md#managed-service-lifecycle), the fork provides
+[`RegisterPostmasterChildHooks`](../../postgres/src/include/postmaster/postmaster.h)
+on Unix. These two preload-only hooks are [implemented separately](../../postgres/src/backend/postmaster/childhooks.c)
+from the WAL I/O callback table. Stock PG19 has no such subscription.
 
 - **Child exit:** reuse the existing `SIGCHLD` latch and `waitpid()` loop in
   [process_pm_child_exit](../../postgres/src/backend/postmaster/postmaster.c).
@@ -61,9 +62,10 @@ a small fork change; PG19 has no extension subscription to child exits.
   the next subscriber or the original fallback. `handled` consumes an
   expected exit. `terminate` consumes the event and requires nonzero
   postmaster shutdown, not ordinary crash restart. Stop at the first claim.
-- **Shutdown:** on final postmaster shutdown, after WAL users exit, ask
-  each subscriber which child, if any, to stop. Do not invoke this hook
-  for a shared-memory reset. Core checks for an already exited child before
+- **PID lookup and shutdown:** `child_pid(false)` identifies the direct
+  child for a startup or crash-reset liveness check. `child_pid(true)`
+  returns the child to stop on final exit, after WAL users have exited.
+  Return zero for no child. Core checks for an already exited child before
   initiating the stop and delivers any pending exit as unexpected. Set
   `stop_requested` only for the specific child targeted by the shutdown
   hook, never merely because PostgreSQL is shutting down. Wait for
