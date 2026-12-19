@@ -3,8 +3,8 @@
 **Status: experimental, native pass-through only.** The [PostgreSQL submodule](../postgres)
 uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 [Version 1](architecture/postgresql-wal-api.md#native-pass-through-api) dispatches
-primary writes and flushes. WAL still lives in `pg_wal`. External storage,
-cluster bindings and the Rust adapter below are design targets, not implemented.
+primary writes and flushes through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
+WAL still lives in `pg_wal`. External storage and cluster bindings are not implemented.
 
 ## Decision
 

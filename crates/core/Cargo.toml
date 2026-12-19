@@ -1,0 +1,19 @@
+[package]
+name = "pg_wspd"
+description = "Experimental PostgreSQL 19 WAL storage provider."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg19"]
+pg19 = ["pgrx/pg19"]
+pg_test = []
+
+[dependencies]
+pgrx.workspace = true

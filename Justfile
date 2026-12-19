@@ -1,0 +1,37 @@
+set shell := ["bash", "-cu"]
+
+export PGRX_HOME := env_var_or_default("PGRX_HOME", justfile_directory() / ".pgrx")
+export CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "2")
+pg_config := PGRX_HOME / "pg19/bin/pg_config"
+
+default:
+    @just --list
+
+init:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    src="{{justfile_directory()}}/postgres"
+    build="$PGRX_HOME/build/pg19"
+    mkdir -p "$build"
+    cd "$build"
+    "$src/configure" --prefix="$PGRX_HOME/pg19" \
+        --enable-wal-storage-manager --enable-cassert --enable-depend \
+        --enable-tap-tests --without-icu --without-readline
+    make -j "$CARGO_BUILD_JOBS"
+    make install
+    cargo pgrx init --pg19 "{{pg_config}}"
+
+install:
+    cargo pgrx install --package pg_wspd --pg-config "{{pg_config}}" --cargo=--locked
+
+test: install
+    PATH="$PGRX_HOME/pg19/bin:$PATH" \
+    PG_REGRESS="$PGRX_HOME/build/pg19/src/test/regress/pg_regress" \
+    TESTDATADIR="$PGRX_HOME/tmp_check" \
+    TESTLOGDIR="$PGRX_HOME/tmp_check/log" \
+    prove -I postgres/src/test/perl crates/core/t/*.pl
+
+check:
+    cargo fmt --check
+    cargo clippy --locked --all-targets -- -D warnings
+    just test

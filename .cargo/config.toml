@@ -1,0 +1,5 @@
+[build]
+jobs = 2
+
+[env]
+PGRX_HOME = { value = ".pgrx", relative = true }

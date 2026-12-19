@@ -72,6 +72,12 @@ without native delegation or delegating twice triggers `PANIC` before
 core can publish progress. File lifecycle, recovery, standby writes and
 archive handling are unchanged. This API cannot replace local storage.
 
+The [Rust provider](../../crates/core/src/lib.rs) uses the bindings that
+pgrx generates via [xlog.h](../../postgres/src/include/access/xlog.h).
+It passes the original arguments to the native functions, then updates
+atomic counters in PG19 shared memory without inspecting WAL page data.
+See [setup and diagnostics](../README.md#rust-pass-through-provider).
+
 ## Testing the native provider
 
 From the superproject root, use a separate build directory for each
