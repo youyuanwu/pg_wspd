@@ -12,19 +12,80 @@ disposable, single-timeline cluster. It uses three
 (`start`, `read` and `resume`) to recover from the service's
 [durable end](wal-storage.md#service-and-persistence).
 
+## First-start bootstrap
+
+Run native `initdb`, configure the preloaded provider and the
+[external profile](../design.md#external-mode-admission), start the service
+with an explicitly provisioned empty target, then start PostgreSQL.
+Use this same sequence in the [test fixture](../../crates/io/tests/service/postgres.rs).
+There is no offline import command or test-only conversion path.
+
+Proposed settings in addition to the external profile (not available in
+the [current probe](ipc.md#postgresql-lifecycle-probe)):
+
+```ini
+shared_preload_libraries = 'pg_wspd'
+pg_wspd.ipc_directory = '/absolute/private/path/to/ipc'
+pg_wspd.store_id = '41'
+pg_wspd.bootstrap = on
+```
+
+`pg_wspd.bootstrap` is a postmaster-only authorization, **off by default**.
+It authorizes one fresh import, not migration of an existing database.
+Neither a clean shutdown nor the presence of `pg_wal` proves that a cluster
+is new. Never infer permission from files, missing metadata or service
+unavailability. Native and pass-through startup remain unchanged.
+
+After the postmaster locks `PGDATA` and loads `pg_control`, the extension
+coordinates bootstrap during [shared-memory initialization](wal-storage.md#process-initialization),
+before any WAL users launch. Check admission and resolve the local and
+service states **before** considering the bootstrap flag:
+
+| External startup state | Action |
+| --- | --- |
+| Unbound, valid fresh `initdb` WAL, empty unclaimed target | Import only with explicit authorization; otherwise refuse startup. |
+| Unbound, populated or already claimed target | Refuse; never adopt or overwrite it. |
+| Matching pending transition | Reconcile only that transition, never start a new import. |
+| Bound, matching initialized store, no local segments | Acquire ownership and recover normally, even if the flag remains on. |
+| Missing service, lost store, unexpected segments, inconsistent or unverifiable state | Refuse startup without fallback or automatic cleanup. |
+
+### Import and activation
+
+1. PostgreSQL checks the clean shutdown state and validates the checkpoint,
+   required WAL range and shutdown record using PG19 WAL rules. Reject gaps,
+   corruption, `.partial` files and unexplained WAL. Derive the exclusive
+   end from the validated record and alignment, not the preallocated segment
+   length. The extension supplies the system identifier, checkpoint timeline,
+   WAL geometry and physical directory identity; the service supplies the
+   initial generation, not an operator setting.
+2. As part of `start`, exclusively reserve the empty target and durably
+   record a unique pending transition in the store and `PGDATA` before
+   copying bytes. Bind it to the owner, directory, store, cluster, geometry,
+   source segment inventory and validated range. Block native startup,
+   other claimants and ordinary writes during conversion.
+3. The service imports the specified raw byte range into its private store
+   and flushes data and metadata. Verify the durable range byte-for-byte
+   against the source and recheck the checkpoint through the service.
+   Keep local WAL intact until verification succeeds.
+4. Persist the verified binding as pending activation. Retire only the
+   recorded local segments from the active path and sync the affected
+   directories. Preserve `pg_control`, `pg_wal` and its required subdirectories.
+   Commit the matching ownership transition and mark the binding active
+   before launching children. The service is now the only WAL source.
+
+After interruption, verify both transition records and the recorded phase
+under [exclusive ownership](#binding-and-ownership). Recheck already copied
+bytes before continuing; after retirement begins, require the verified
+durable copy and account for every remaining source file. Never replay an
+ambiguous request blindly. A one-sided or conflicting transition blocks
+startup until resolved. A crash reset must not reimport an active store.
+
 ## From native initialization to external writes
 
-1. Run native `initdb`. With PostgreSQL stopped cleanly, use an offline
-   tool to import the bootstrap WAL through the validated shutdown end,
-   not the length of a preallocated segment. Verify the checkpoint and
-   durable bytes before activation. Persist a cluster-to-store binding in
-   `PGDATA` and remove local segment files from the active path. An
-   interrupted conversion must block startup until resolved.
-2. Check [admission](../design.md#external-mode-admission) and acquire
-   [ownership](#binding-and-ownership) before launching WAL users. Keep
-   `pg_control` and required `pg_wal` directory scaffolding local. Attach
-   before `StartupXLOG()` needs its first checkpoint read, without relying
-   on a database connection or `CREATE EXTENSION`.
+1. Resolve [bootstrap or the existing binding](#first-start-bootstrap) and
+   acquire [ownership](#binding-and-ownership) before launching WAL users.
+2. Attach the startup process before `StartupXLOG()` needs its first checkpoint
+   read, without relying on a database connection or `CREATE EXTENSION`.
 3. In [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c),
    replace the local segment lookup, open/read/close assumptions in
    `XLogFileReadAnyTLI()` and `XLogPageRead()` for external mode. Read a
@@ -44,14 +105,15 @@ for the later recovery paths.
 
 ## Binding and ownership
 
-The fork checks the binding even without the extension. Reject missing or
-mismatched provider, store, system identifier or WAL geometry. A bound
+The fork checks pending and active bindings even without the extension.
+Only the matching provider may reconcile a pending bootstrap. Reject missing or
+mismatched provider, store, system identifier or WAL geometry. An active
 cluster must not contain `standby.signal`, `recovery.signal`, `backup_label`
 or local WAL segment files, including `.partial` files. Fail before
 recovery; never import unexpected files or delete them automatically.
 The fork's `pg_resetwal`, `pg_rewind` and `pg_upgrade` must refuse to
-mutate a bound cluster even when the server is stopped. Unmodified tools
-cannot enforce this rule.
+mutate a pending or active cluster even when the server is stopped.
+Unmodified tools cannot enforce this rule.
 
 For the same-host prototype, register the physical data directory
 (filesystem and directory identity) with the store at import. A copied

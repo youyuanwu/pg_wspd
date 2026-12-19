@@ -27,10 +27,12 @@ routing. Relation storage stays unchanged.
 
 **Design for all WAL access, implement one path at a time.** The target is
 a WAL storage manager, not a hook on the primary's write system call.
-The first external milestone is a fresh, disposable, single-timeline primary
-with normal writes, checkpoints, clean restart and crash recovery. It uses
-native `initdb` plus offline import and retains all WAL. Replication,
-archiving, online backup and optional online WAL readers are disabled.
+The first external primary is fresh, disposable and single-timeline. It
+retains all WAL and supports writes, checkpoints, restart and crash recovery.
+Tests use the same [first-start bootstrap](architecture/recovery.md#first-start-bootstrap):
+run native `initdb`, start the service with an empty target, then start
+PostgreSQL with `pg_wspd.bootstrap=on`. Disable replication, archiving,
+online backup and optional online WAL readers.
 
 ### External mode admission
 
@@ -41,13 +43,12 @@ at startup and reject incompatible reloads. `minimal` deliberately limits
 WAL generation; this milestone does not demonstrate `replica` behavior.
 
 Reject standby, archive recovery, backup restore and single-user startup
-for a bound cluster. Refuse unsupported runtime consumers before they
-allocate state or access files, including slot creation, concurrent repack,
+for bootstrap and bound clusters. Reject unsupported consumers before
+they allocate state or access files, including slot creation, concurrent repack,
 online backup and `pg_walinspect` reads. Keep a guard on generic local
 WAL readers even when PostgreSQL already rejects a feature by configuration.
 Apply the [binding and offline tool checks](architecture/recovery.md#binding-and-ownership)
 before any mutation. Native clusters retain PostgreSQL's defaults.
-The [checklist](deferred.md) tracks these restrictions.
 
 ### Fork isolation
 

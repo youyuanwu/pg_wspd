@@ -140,7 +140,9 @@ hook for the [optional IPC probe](ipc.md#postgresql-lifecycle-probe).
 This validates connections only. In future external mode, on initial
 startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
-the bounded `start` handshake before launching WAL users. The checkpointer
+the bounded `start` handshake before launching WAL users. On an authorized
+[first start](recovery.md#first-start-bootstrap) this includes import and
+activation; a shared-memory reset is not permission to import again. The checkpointer
 can start before the startup process. Publish the generation and recovery
 snapshot in shared memory, not an open IPC client. Close all temporary
 transport resources before forking.

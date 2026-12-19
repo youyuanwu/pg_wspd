@@ -4,7 +4,7 @@
 
 | Access path | Provider interaction |
 | --- | --- |
-| Native `initdb` and offline import | [Bind the cluster](recovery.md) to a verified store before external startup. |
+| Native `initdb` and first postmaster start | [Bootstrap once](recovery.md#first-start-bootstrap) with explicit authorization, before launching WAL users. |
 | Startup and crash redo | `start` establishes ownership, `read` supplies WAL and `resume` sets the validated insertion point. |
 | Backend commit, WAL writer, buffer eviction and segment switch | [Write and flush](wal-storage.md#write-and-commit-path) through `XLogWrite()`, including flush-only requests. |
 | Checkpoint and shutdown | Use the same durability barrier. Retain every external segment; do not scan local files to decide what to remove. |

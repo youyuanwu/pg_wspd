@@ -11,6 +11,16 @@ Recheck them when updating the PostgreSQL pin.
 Feature support can wait; preventing silent access to stale or absent WAL
 cannot. These checks apply only to external mode.
 
+- [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
+  with native `initdb` and the same startup path as the external primary.
+  Verify the imported bytes through the shutdown end, not segment EOF,
+  and the first external checkpoint read. Reject disabled bootstrap,
+  invalid source WAL and a populated target. Leave the flag on across
+  restarts and prove there is no reimport, including after store loss.
+- [ ] Interrupt reservation, import, flush, binding publication, segment
+  retirement and activation. Verify local WAL survives until the external
+  copy is durable and verified. Only a matching pending transition can
+  continue; native builds and mutating tools must refuse pending clusters.
 - [ ] Audit backend segment opens, reads, writes, syncs and directory scans.
   Route every path reachable in the supported configuration through the
   provider or reject the operation before it touches local segments.

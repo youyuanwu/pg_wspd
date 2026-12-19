@@ -18,12 +18,13 @@ installed headers and extension build.
 | Disabled (default) | Native | Compile out registration, provider dispatch and external recovery. |
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
-| Enabled | External (future) | Require the preloaded provider and matching cluster binding before accessing WAL. |
+| Enabled | External (future) | Require the preloaded provider and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Before enabling external WAL, add the [binding guard](recovery.md#binding-and-ownership) outside the
 macro in the fork's server and mutating tools. Reject an external request
-on an unsupported build, a bound cluster in native mode, or an incomplete
-conversion in any mode. The guard must not depend on the provider library.
+on an unsupported build or a bound cluster in native mode. A pending
+conversion blocks all startup except verified reconciliation by the
+matching provider. The guard must not depend on the provider library.
 
 Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
 and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
@@ -143,11 +144,17 @@ Only these five operations are needed for the first external milestone
 
 | Operation | Contract |
 | --- | --- |
-| `start(binding, expected_generation, owner)` | Conditionally acquire [exclusive ownership](recovery.md#binding-and-ownership) once per server generation. Return the new generation, retained range and fixed recovery durable end. Never evict a live owner. |
+| `start(binding_or_bootstrap, expected_generation, owner)` | Conditionally acquire [exclusive ownership](recovery.md#binding-and-ownership) once per server generation. Return the new generation, retained range and fixed recovery durable end. Never evict a live owner. |
 | `write(tli, segno, offset, bytes)` | Accept the exact next range within one segment. Success means all bytes are owned by the service, not necessarily durable. |
 | `flush(tli, end_lsn)` | Make the contiguous stream through the exclusive end durable and recoverable, including segment metadata. Covers writes by all PostgreSQL processes. |
 | `read(tli, segno, offset, length)` | Return exact stored bytes, distinguishing the known end of WAL from a hole, corruption or I/O failure. |
 | `resume(tli, expected_durable_end, end_lsn, stop_reason)` | Atomically activate the [validated insertion point](recovery.md#validating-the-end-of-wal) for the current generation and recovery snapshot. Reject stale or unexplained tail changes. This is not a general truncate operation. |
+
+For [first start](recovery.md#first-start-bootstrap), `start` accepts an
+explicit bootstrap request with validated source metadata and an expectation
+of an unclaimed target, not a wildcard generation. Import and verification
+are phases of this operation, not normal WAL writes or a sixth callback.
+An existing binding always requires its recorded generation.
 
 `start` is not a client connection. The fork also invokes a
 [process initialization hook](wal-storage.md#process-initialization) for
