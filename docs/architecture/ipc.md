@@ -145,12 +145,12 @@ The service serializes these transitions with data requests:
 | Importing | Matching postmaster only: bounded import, flush, verification and activation. No ordinary writers. |
 | Bound, no writer | Verify binding, prior owner exit or surrender, then acquire the next generation. Never reopen writable based on disk state alone. |
 | Recovering | Attach, status and immutable startup reads. One startup port can present the generation's resume ticket. |
-| Writable | Ordered writes and cross-client flushes for the confirmed generation. No recovery read handles or further resume. |
+| Writable | Ordered writes, cross-client flushes and checkpointer-only removal for the confirmed generation. No recovery read handles or further resume. |
 | Fenced | Reject ordinary requests. Require verified recovery under a new generation; uncertain storage I/O requires reopening the engine. |
 
 1. **Pin.** Drain earlier I/O and revoke old ports, including after a
    PostgreSQL-only crash. Under the target lock reconcile the journal
-   and validate the published manifest. Return the immutable snapshot ID,
+   and validate the manifest and retention record. Return the immutable snapshot ID,
    retained segment bounds, last barrier receipt, generation, timeline,
    service incarnation and a fresh one-use startup ticket. Publish these
    in shared memory, never a live connection.
@@ -172,6 +172,15 @@ The service serializes these transitions with data requests:
    including all earlier writes, even rewrites by another port. Validate
    the barrier receipt separately from write lengths. A disconnect is not
    cancellation: fence on ambiguous completion, never retry on a new port.
+5. **Remove.** Only the confirmed generation's checkpointer may request
+   [retirement](wal-storage.md#durable-segment-removal). Check owner,
+   incarnation, generation, timeline and exact segment number. Reject
+   attempts to skip the oldest segment, remove the active one or mutate
+   a recovery snapshot. A busy segment stays retained; defer cleanup to
+   a later checkpoint. Confirm the retired identity and new lower bound
+   only after durable publication. An already retired identity must not
+   advance the bound again. On a lost reply, fence the uncertain client
+   and reconcile the bound at the next `start`, never blindly replay.
 
 Writable permission is volatile. Service restart, owner death or surrender
 invalidates it. On detected service failure, fence all PostgreSQL clients;

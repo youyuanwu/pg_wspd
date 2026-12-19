@@ -32,7 +32,7 @@ Feature support can wait; preventing silent access to stale or absent WAL
 cannot. These checks apply only to external mode.
 
 **Delivery order:** implement the binding guard and external protocol,
-then snapshot-based startup/redo and resume, then live write/flush and maintenance
+then snapshot-based startup/redo and resume, then live write/flush and removal
 dispatch. Test each behind the gate. Enable first-start cutover only once
 the combined path passes below. A dual-write mode, importing an existing
 staging snapshot or restoring local segments is not an intermediate step.
@@ -65,8 +65,22 @@ staging snapshot or restoring local segments is not an intermediate step.
   and [pg_walinspect](../postgres/contrib/pg_walinspect/pg_walinspect.c) too.
 - [ ] Enforce the [external mode profile](design.md#external-mode-admission).
   Exercise each rejection and verify native clusters remain unaffected.
-  Retain all external segments until safe removal is implemented; test that
-  capacity exhaustion fails explicitly without evicting required WAL.
+  Test that genuine capacity exhaustion fails explicitly without evicting
+  required WAL.
+- [ ] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+  across online, end-of-recovery and shutdown checkpoints. Generate more
+  WAL than the target can hold cumulatively, with space for the live set
+  and checkpoint overhead. Verify obsolete files are reclaimed, the redo
+  segment survives and `wal_keep_size` can move the cutoff earlier. Restart
+  after the bootstrap segment is gone. Replay alone must never remove WAL.
+- [ ] Interrupt cleanup before and after `pg_control` publication, during
+  [retirement](architecture/wal-storage.md#durable-segment-removal), after
+  commit but before reply, and during unlink. Check that replay still works,
+  pending cleanup finishes, and no removal publishes unrelated dirty bytes.
+  Reject stale generations, wrong timelines, skipped identities, active
+  segments and ordinary backend requests. A duplicate must not remove the
+  next segment. Verify recovery pins block deletion and recycled storage
+  exposes no prior bytes.
 - [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
@@ -124,13 +138,10 @@ staging snapshot or restoring local segments is not an intermediate step.
 
 ## Segment lifecycle and readers
 
-- [ ] **Retention and recycling.** Adapt `RemoveOldXlogFiles`,
-  `PreallocXlogFiles` and `XLogGetOldestSegno` in
-  [xlog.c](../postgres/src/backend/access/transam/xlog.c). Let PostgreSQL
-  determine the safe cutoff, accounting for redo, slots, WAL keep settings
-  and archiving as those features are enabled. Test concurrent readers,
-  crash during removal and restart at the oldest retained segment. Physical
-  file reuse and preallocation need not be required of every provider.
+- [ ] **Extended retention.** Apply slot, summarization, archive and backup
+  constraints as those features are enabled. Test multiple timelines,
+  concurrent pinned readers and delayed physical reuse. Single-timeline
+  removal is required above; recycling and preallocation remain optional.
 - [ ] **Online WAL readers.** Support cross-segment reads without a kernel
   file descriptor. Test prepared transaction commit and rollback before
   and after checkpoint and restart, concurrent repack, and inspection at

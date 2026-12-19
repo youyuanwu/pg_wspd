@@ -19,7 +19,8 @@ generations. No manual store ID or generation is needed for staging.
 **Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
 uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
 for live WAL and crash recovery, not the prototype's append-only API.
-PostgreSQL decides where writing resumes. See the
+PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+after a checkpoint. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and
 [acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
 Do not remove native WAL or use a staged target for crash recovery.

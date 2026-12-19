@@ -24,7 +24,7 @@ is a separate proposal, not a prerequisite or part of this WAL patch.
 ## Initial scope
 
 The first external primary is fresh, disposable and single-timeline.
-Retain all WAL. Use native `initdb`, an empty target and explicit first-start
+Use native `initdb`, an empty target and explicit first-start
 authorization. [External mode](architecture/recovery.md#external-activation-design-future)
 is proposed, not enabled by today's `pg_wspd.bootstrap=on`.
 
@@ -37,6 +37,8 @@ is proposed, not enabled by today's `pg_wspd.bootstrap=on`.
    them, chooses the insertion point and calls `resume` to acquire write access.
 3. **Write.** Every WAL producer writes at segment offsets over IPC. Publish durability
    only after the service barrier. Restart repeats step 2, never step 1.
+4. **Reclaim.** After a durable checkpoint, [PostgreSQL selects obsolete segments](architecture/wal-access-paths.md#checkpoints-retention-and-recycling).
+   The service removes them and may reuse their storage. Replay alone never authorizes deletion.
 
 ### External mode admission
 
@@ -89,7 +91,7 @@ group commit and redo. The service implements [fixed-size segment I/O](architect
 integrity and durability. It neither parses records nor enforces an append cursor.
 
 - The [external provider contract](architecture/postgresql-wal-api.md#initial-provider-contract)
-  requires `start`, `write`, `flush`, `read` and `resume`.
+  requires `start`, `write`, `flush`, `read`, `resume` and `remove`.
 - [WAL storage and durability](architecture/wal-storage.md) distinguishes
   accepting bytes from making them recoverable across a crash.
 - [Bootstrap and recovery](architecture/recovery.md) explains how the
@@ -129,7 +131,7 @@ turn `pg_wal` into a virtual filesystem.
    Crash between data sync, manifest publication and reply. Reopen and
    compare the recovered segment images with the last published versions.
 3. **External primary.** Deliver [recovery and writing together](deferred.md#required-before-enabling-the-first-external-primary).
-   Exercise concurrent commits, WAL buffer eviction,
+   Exercise concurrent commits, WAL buffer eviction, segment removal,
    `pg_switch_wal()`, checkpoints, clean restart and crash redo with no
    local WAL segments. Record successful synchronous commits outside the
    cluster and verify every one after killing PostgreSQL, the service or
@@ -141,7 +143,7 @@ turn `pg_wal` into a virtual filesystem.
    flush and recovery costs at equal durability before pipelining or SPDK.
    Process-kill tests alone do not establish power-loss durability.
 
-After the baseline, add online reads and inventory before reclamation.
+After the baseline, extend retention to pinned online readers and multiple timelines.
 Build streaming and timeline transitions before promotion, and export
 and restore before PITR. Enable each consumer independently only when its
 [deferred acceptance checks](deferred.md) pass; do not make the initial

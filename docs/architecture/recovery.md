@@ -235,10 +235,12 @@ WAL users     write segment offsets; flush before publishing durable progress
 next startup  new generation, latest published images; no native segment lookup
 ```
 
-1. **Freeze the files.** Revoke and drain the prior generation, undo
-   unpublished writes and verify the durable manifest even if the service
-   survived PostgreSQL. Pin snapshot `S` and the service incarnation in
-   shared memory. The binding identifies the store, not the end of WAL.
+1. **Freeze the files.** Revoke and drain the prior generation, reconcile
+   [durable removals](wal-storage.md#durable-segment-removal), undo unpublished
+   writes and verify the retained images even if the service survived
+   PostgreSQL. Pin snapshot `S` and the service incarnation in shared
+   memory. Do not require the original bootstrap segment after retirement.
+   The binding identifies the store, not the end of WAL.
    Only startup may redeem the ticket. Early auxiliary processes may
    attach but cannot write.
 2. **Locate the checkpoint.** In [InitWalRecovery](../../postgres/src/backend/access/transam/xlogrecovery.c),
@@ -275,7 +277,10 @@ pin the published images and replay again. Until the first post-recovery
 barrier publishes a successor, the same fragments must lead PG to the
 same missing page. Never reuse the old ticket. A crash after durable WAL
 but before a local checkpoint update replays from the older valid
-checkpoint; the service retains its WAL.
+checkpoint; the service retains its WAL. After the control-file update,
+interrupted cleanup can leave extra old segments. Rebuild removal accounting
+from confirmed retirements, not the last checkpoint's proposed cutoff.
+Never remove a segment just because replay passed it.
 
 Route required server reads through the provider and explicitly reject
 [unsupported consumers](../deferred.md) rather than letting them see empty

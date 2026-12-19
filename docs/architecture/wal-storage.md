@@ -138,10 +138,11 @@ chooses `(timeline, segment number, offset)` and interprets the bytes.
 | Read | Return the exact in-segment range, including initialized zeros beyond the last write. A read never creates a file. Distinguish an unallocated next segment from damage to an existing one. |
 | Write | Replace bytes at the specified offset, preserving the rest. Allow overlaps, page rewrites and nonadjacent offsets; reject out-of-bounds requests, stale owners and changes to protected bytes. |
 | Sync | Publish a crash-consistent version of all earlier dirty ranges and segment metadata across clients. An acknowledgement covers the requested PG flush position, not an inference from the largest offset touched. |
+| Remove | Retire the oldest segment only on PostgreSQL's explicit request. Reclaim or recycle the physical allocation without exposing stale bytes under a new identity. |
 
 Keep three quantities separate:
 
-- `S` is a durable snapshot: segment identities, versions, checksums and
+- `S` is a durable snapshot: retained bounds, segment identities, versions, checksums and
   coverage distinguishing bytes written by PG from initialized zero space.
   Both are readable. A stored zero byte is not evidence of unused space.
 - `F` is the logical LSN covered by a successful PostgreSQL flush barrier
@@ -203,14 +204,16 @@ Keep PG19's data-page sync and checkpoint algorithm. A dirty buffer cannot
 reach disk ahead of the required service barrier. Flush the checkpoint
 record through its actual end before publishing its pointer and copy in
 local `pg_control`. A crash before publication therefore leaves an older
-usable redo point, not a pointer into unflushed WAL. Keep all segments,
-including the one containing that earlier redo point. Segment switches
-still trigger native checkpoint scheduling, not local file allocation.
+usable redo point, not a pointer into unflushed WAL. Retain everything
+needed by that earlier checkpoint until the new one is durable. Then apply
+[PG19's retention cutoff](wal-access-paths.md#checkpoints-retention-and-recycling).
+Segment switches trigger checkpoint scheduling, not permission to delete.
 
 On smart or fast shutdown, retain the service and clients through the
-shutdown checkpoint barrier and durable `DB_SHUTDOWNED` update. Only then
-release ownership. Immediate shutdown, service loss and process crashes
-do not publish a clean shutdown or implicitly flush a pending tail.
+shutdown checkpoint barrier, durable `DB_SHUTDOWNED` update and any
+post-checkpoint removals. Only then release ownership. Immediate shutdown,
+service loss and process crashes do not publish a clean shutdown or
+implicitly flush a pending tail.
 The next [generation](ipc.md#external-service-protocol-proposed) recovers
 from the manifest, not the last in-memory write acknowledgement.
 
@@ -233,7 +236,7 @@ reads only a reconciled snapshot and ends before live writes begin. Live
 reads see accepted writes. No other process may read the private store
 directly while it is active.
 
-1. `resume` adopts the recovery baseline `S` and protects bytes before `I`.
+1. `resume` adopts the recovery baseline `S` and protects retained bytes before `I`.
    An overlapping write must match the protected portion byte-for-byte.
    PG may replace an incomplete suffix only after [validating the stop](recovery.md#validating-the-end-of-wal).
    Each successful barrier extends protection in the **current** generation.
@@ -260,6 +263,40 @@ A crash must expose the old or new image, never a mixture across pages or
 segments. A lost reply may leave the new image durable. This is atomic
 barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
+
+### Durable segment removal
+
+Separate **logical retirement** from physical unlink. On one timeline,
+persist the first imported segment and a monotonically advancing oldest
+retained segment `L`. Initialize `L` at import. Bind this checksummed
+retention record to the store and timeline. Keep it independent of the
+data manifest so cleanup cannot commit concurrent unflushed writes or
+invalidate their undo journal. The manifest and retention record together
+define the recovery snapshot.
+
+1. Serialize `remove(tli, L)` with writes, barriers and ownership changes.
+   Require a published, unpinned segment whose end is at or before the
+   protected write boundary. Never retire a dirty segment, the current
+   writable segment or one needed by undo.
+2. Atomically publish `L + 1` by syncing the replacement record, renaming
+   and syncing its directory. Only now acknowledge logical retirement.
+   Reads below the new bound report removal; writes cannot resurrect a
+   retired identity. Later manifests can omit retired entries.
+3. Unlink the retired file and sync the segment directory, or privately
+   recycle it. Count space as reusable only after reclamation. Before
+   publishing a recycled allocation under a new identity, reset its bytes,
+   coverage and checksums as for a new zero-initialized segment.
+4. Before a new `start`, reconcile both records under the target lock.
+   With the old bound the file must still exist. With the new bound finish
+   any pending reclamation, even if the old manifest still lists the file.
+   Only identities in `[first_imported, L)` count as retired. Missing
+   metadata or a missing retained segment is an error.
+
+Cleanup failure after retirement can leave extra files, not permission
+to reuse them unsafely. Report and retry physical cleanup without moving
+`L` backwards. Reclamation limits growth but does not guarantee free
+space: allow headroom for checkpoint, recovery and journal writes.
+Never evict required WAL to satisfy a capacity limit.
 
 ## Process initialization
 

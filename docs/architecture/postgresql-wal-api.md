@@ -228,7 +228,7 @@ pass `EXTRA_INSTALL=src/test/modules/test_wal_storage` to `make check`.
 
 ## Initial provider contract
 
-Only these five logical operations are needed for the first external
+These six logical operations are required for the first external
 milestone. All calls after `start` are scoped to its store, generation,
 timeline and pinned service incarnation (semantics, not a final C ABI):
 
@@ -239,11 +239,12 @@ timeline and pinned service incarnation (semantics, not a final C ABI):
 | `flush(tli, through_lsn)` | Make all preceding writes across clients and the associated metadata durable. Return the published version and covered PG flush position. |
 | `read(tli, segno, offset, length)` | Read exactly from the selected segment image, including initialized zeros. Return coverage separately. Distinguish an unallocated segment from an I/O or integrity error. |
 | `resume(tli, snapshot_id, protect_before, ticket)` | Once per generation, release the recovery read phase and grant write access. `protect_before` is PG's [validated insertion LSN](recovery.md#validating-the-end-of-wal). Do not change segment contents or publish a new flush position. |
+| `remove(tli, segno)` | Durably retire one [PG-selected obsolete segment](wal-access-paths.md#checkpoints-retention-and-recycling). Confirm its identity and the new oldest retained segment. Physical reuse is private to the service. |
 
 For [first start](recovery.md#first-start-bootstrap), `start` accepts an
 explicit bootstrap request with validated source metadata and an expectation
 of an unclaimed target, not a wildcard generation. Import and verification
-are phases of this operation, not normal WAL writes or a sixth callback.
+are phases of this operation, not normal WAL writes or extra callbacks.
 An existing binding always requires its recorded generation.
 
 `start` is not a client connection. The fork also invokes a
@@ -256,8 +257,8 @@ Core retains segment arithmetic, switch records, checkpoint triggers, WAL
 statistics and publication of shared write/flush positions. Move file
 creation, preallocation, close, recycling and directory scans behind the
 native path where applicable. The external store creates segments on first
-write and initially retains all of them. Do not infer retention from an
-empty `pg_wal`. The service must never evict WAL autonomously to free space.
+write and retains them until an explicit `remove`. Do not infer retention
+from an empty `pg_wal`. The service must never evict WAL autonomously.
 
 ### External dispatch (proposed)
 
@@ -275,6 +276,7 @@ can silently skip I/O. Keep the v3 native delegation checks intact.
 | `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
 | `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |
 | `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
+| `RemoveOldXlogFiles()` | Keep PG's cutoff calculation. Replace the local scan and unlink/recycle loop with ordered `remove` calls from the provider's oldest retained segment. Update removal accounting only on durable confirmation. |
 | Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
 
 For an existing segment, request a full `XLOG_BLCKSZ` page at its
@@ -301,7 +303,7 @@ to the native provider for an externally bound cluster.
 | --- | --- |
 | Inventory | Look up a segment or enumerate a consistent range by timeline, including valid length, completion state and oldest retained segment. |
 | Read handles | Pin a segment generation and readable range, read by offset, release on close, error or client death. A handle is opaque, not an OS descriptor. |
-| Retention | Retire eligible identities, report actual removals and reclaim bytes only after pins drain. Allocation, preallocation and physical reuse are provider choices. |
+| Multi-timeline retention | Extend single-timeline removal to timeline-specific horizons, archive completion and concurrent reader pins. |
 | Timeline branch | Atomically install a child timeline's inherited prefix at a fork LSN without mutating the parent. |
 | Receive and restore | Resume a received stream or stage, validate and atomically install a named segment. Offset-write authority on a primary does not authorize replacing segment history. |
 | Export | Stream a pinned range to a consumer or materialize a temporary standard segment for a path-only interface. Build on reads rather than requiring a second storage engine. |
