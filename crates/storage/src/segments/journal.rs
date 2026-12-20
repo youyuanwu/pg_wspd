@@ -17,11 +17,13 @@ const UNDO_HEADER: usize = 32;
 fn publish_record(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let next = dir.join("next");
     let mut file = open_file(&next, true)?;
-    file.write_all(bytes)?;
-    file.write_all(&crc32fast::hash(bytes).to_le_bytes())?;
-    file.sync_all()?;
-    fs::rename(next, dir.join(name))?;
-    open_directory(dir)?.sync_all()
+    wal_io!("file.write", {
+        file.write_all(bytes)?;
+        file.write_all(&crc32fast::hash(bytes).to_le_bytes())
+    })?;
+    wal_io!("file.sync", file.sync_all())?;
+    wal_io!("file.rename", fs::rename(next, dir.join(name)))?;
+    wal_io!("directory.sync", open_directory(dir)?.sync_all())
 }
 
 fn record(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -128,6 +130,10 @@ impl SegmentStore {
         Ok(())
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.publish_manifest", skip_all)
+    )]
     pub(super) fn publish(&self) -> io::Result<()> {
         let mut bytes = MAGIC.to_vec();
         serde_json::to_writer(&mut bytes, &self.manifest)?;
@@ -142,6 +148,10 @@ impl SegmentStore {
 
     // One immutable record per published unit. Empty payloads are creation
     // intents for new segments; they never stand for missing preimages.
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.save_undo", skip_all)
+    )]
     pub(super) fn save_undo(&self, lsn: u64, block: &[u8]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(UNDO_HEADER + block.len());
         bytes.extend_from_slice(&self.manifest.config.store_id.to_le_bytes());
@@ -151,12 +161,16 @@ impl SegmentStore {
         publish_record(&self.root.join("undo"), &format!("{lsn:016X}"), &bytes)
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.clear_undo", skip_all)
+    )]
     pub(super) fn clear_undo(&self) -> io::Result<()> {
         let dir = self.root.join("undo");
         for entry in fs::read_dir(&dir)? {
             fs::remove_file(entry?.path())?;
         }
-        open_directory(&dir)?.sync_all()
+        wal_io!("directory.sync", open_directory(&dir)?.sync_all())
     }
 
     pub(super) fn restore(&self, path: &Path) -> io::Result<()> {

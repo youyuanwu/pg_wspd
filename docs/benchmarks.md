@@ -43,6 +43,7 @@ target/release/pg_wspd_bench compare --pg-bin .pgrx/bench/bin --root /path/to/di
 | --- | --- | ---: | ---: | ---: | ---: |
 | `smoke` | 1, 4 | 4 | 16 | 1 | 12 |
 | `compare` | 1, 2, 4 | 128 | 3,072 | 3 | 54 |
+| `diagnose` | 1 | 128 | 3,072 | 1 | 1 (POSIX insert only) |
 
 Counts are **total transactions**, divided evenly among clients. Smoke
 numbers are not performance results. Comparison requires a release runner
@@ -109,3 +110,149 @@ enabled. Write and fsync milliseconds are cumulative PostgreSQL-side times,
 including external callback waits. `tx_per_fsync` is a ratio, not a direct
 group-commit count. These counters do not isolate lock waits, IPC round
 trips or device syncs. This experiment does not establish power-loss safety.
+
+## Optimized baseline: 2026-12-20
+
+The POSIX service delivered **5.2-6.4% of native throughput** across the six
+workload/client combinations. The pass-through adapter delivered 96.5-100.4%.
+These are ratios of median TPS on this host, not estimates for other storage.
+
+Run `run-sQdOFb` used a clean `pg_wspd` checkout at `342606f`, PostgreSQL fork
+`b94cc30` (19.0, `-O2`, no assertions), release Rust binaries and the `compare`
+profile above. PostgreSQL, pgbench and the service shared two ARM Neoverse-N2
+vCPUs on Linux 7.0.0-1024-azure with 7.7 GiB RAM. Data and WAL shared a 32 GiB
+ext4 virtual disk. The host was not isolated. All 54 cases passed, with
+165,888 measured transactions, zero failures and successful restart checks.
+
+Each row shows medians over three fresh clusters, except the observed TPS
+range. Latencies are transaction times in ms. CPU is total server CPU seconds
+per 3,072 measured transactions, including the service where applicable.
+
+| Workload | Clients | Mode | TPS | TPS range | p50 | p95 | p99 | CPU s | Checkpoint ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| insert | 1 | native | 899.6 | 884.2-925.9 | 1.06 | 1.29 | 1.65 | 0.39 | 25.1 |
+| insert | 1 | native-adapter | 868.0 | 756.1-926.1 | 1.10 | 1.34 | 2.21 | 0.40 | 22.5 |
+| insert | 1 | posix-service | 53.3 | 52.3-55.3 | 18.24 | 21.44 | 24.60 | 3.24 | 38.2 |
+| insert | 2 | native | 940.5 | 881.4-946.7 | 2.07 | 2.47 | 3.64 | 0.48 | 23.2 |
+| insert | 2 | native-adapter | 939.9 | 927.8-945.9 | 2.07 | 2.42 | 4.00 | 0.49 | 22.5 |
+| insert | 2 | posix-service | 54.1 | 51.4-54.3 | 36.33 | 41.57 | 44.77 | 3.38 | 38.6 |
+| insert | 4 | native | 1832.1 | 1795.6-1879.6 | 2.11 | 2.57 | 3.42 | 0.36 | 23.6 |
+| insert | 4 | native-adapter | 1798.9 | 1736.4-1853.5 | 2.14 | 2.59 | 4.12 | 0.36 | 21.8 |
+| insert | 4 | posix-service | 105.4 | 104.0-110.0 | 37.34 | 42.65 | 45.91 | 1.91 | 42.0 |
+| update | 1 | native | 691.8 | 665.3-720.5 | 1.38 | 1.69 | 2.32 | 0.78 | 135.9 |
+| update | 1 | native-adapter | 694.8 | 691.9-719.5 | 1.36 | 1.67 | 2.56 | 0.78 | 135.8 |
+| update | 1 | posix-service | 44.5 | 42.4-45.6 | 21.72 | 30.18 | 32.43 | 4.69 | 155.0 |
+| update | 2 | native | 832.5 | 832.3-833.6 | 2.25 | 2.75 | 4.24 | 0.87 | 132.6 |
+| update | 2 | native-adapter | 833.3 | 827.7-836.1 | 2.28 | 2.77 | 4.06 | 0.87 | 134.2 |
+| update | 2 | posix-service | 44.5 | 44.2-46.3 | 43.73 | 57.50 | 62.89 | 4.63 | 160.7 |
+| update | 4 | native | 1545.3 | 1466.2-1570.5 | 2.37 | 2.94 | 4.81 | 0.74 | 133.4 |
+| update | 4 | native-adapter | 1543.2 | 1504.7-1552.3 | 2.37 | 3.01 | 4.64 | 0.75 | 132.2 |
+| update | 4 | posix-service | 79.7 | 75.3-80.4 | 47.98 | 72.08 | 81.13 | 2.87 | 158.5 |
+
+### Where the time went
+
+- **Single-client inserts:** all modes generated 302,643 WAL bytes and made
+  3,072 writes and 3,072 flushes. Median per-run mean write/flush times were
+  0.012/1.020 ms natively and 6.537/12.097 ms externally. External WAL write
+  and flush times summed to 99.2% of pgbench wall time (98.2% for updates).
+  The counters include IPC and service work; they cannot identify which
+  service operations or waits account for that time.
+- **Concurrency:** going from one to two clients barely changed external
+  TPS and roughly doubled p50. At four clients, both native and external
+  inserts had a median 1,533 WAL fsyncs, about two transactions per fsync.
+  The service still handled only 105.4 TPS versus 1,832.1 natively. No case
+  reported full WAL buffers.
+- **Clean restart:** median launch-to-ready times ranged from 31 to 41 ms
+  for the native paths and 2.31 to 2.32 s externally. Across all 18 external
+  restarts, the interval between the startup log messages for snapshot pin
+  and resume was 2.205-2.217 s. This is not a measurement of crash redo.
+
+## OpenTelemetry diagnostics
+
+`just bench-diagnose` builds the optimized service with its optional
+`telemetry` feature. It runs the single-client POSIX insert case with the
+same durability settings as `compare`. Neither `smoke` nor `compare` passes
+telemetry settings to its children. For a standalone `external` service,
+build `cargo build --release --locked -p pg_wspd_io --features telemetry`.
+Without `OTEL_EXPORTER_OTLP_ENDPOINT`, or with `OTEL_SDK_DISABLED=true`,
+the service starts no SDK. The PostgreSQL adapter and wire protocol are
+unchanged; the segment store only emits `tracing` spans.
+
+After `just bench-init`, start a local OpenTelemetry Collector in a new
+private output directory. The [configuration](../crates/bench/otelcol.yaml)
+uses OTLP/HTTP protobuf on loopback and writes `traces.jsonl` and
+`metrics.jsonl` in its working directory (tested with `otelcol` 0.167.0).
+Use a fresh directory for each Collector start to avoid overwriting results.
+
+```sh
+# Terminal 1, from the repository root
+config="$PWD/crates/bench/otelcol.yaml"
+mkdir -p target/wal-bench
+cd "$(mktemp -d target/wal-bench/otel-XXXXXXXX)" && pwd && otelcol --config "$config"
+```
+
+```sh
+# Terminal 2, from the repository root
+OTEL_SDK_DISABLED=true just bench-diagnose
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_METRIC_EXPORT_INTERVAL=10000 OTEL_BSP_SCHEDULE_DELAY=500
+OTEL_TRACES_SAMPLER=parentbased_traceidratio OTEL_TRACES_SAMPLER_ARG=0.01 just bench-diagnose
+OTEL_TRACES_SAMPLER=always_on just bench-diagnose
+OTEL_TRACES_SAMPLER=always_off just bench-diagnose
+```
+
+Stop the Collector after the service shuts down. The diagnostic runner
+forwards only the six settings above, only to the service, and records them
+in `manifest.json`. Use a numeric loopback HTTP address with a port. The
+default sampler selects approximately 1% of root requests and follows the
+parent decision for child spans. `always_off` keeps metrics but disables
+traces. Export runs on SDK background threads, not as a durability barrier.
+Check `service.log` for exporter errors; a passed workload does not prove
+delivery. Bounded queues can drop spans, and crashes can lose telemetry.
+
+- **Metrics** cover the service lifetime, including startup and restart.
+  `pg_wspd.storage.requests`, `pg_wspd.storage.errors` and
+  `pg_wspd.storage.duration` (histogram in seconds) are grouped only by
+  `operation`. They measure decoded handler calls before the IPC reply, not
+  delivery or client waiting. A read of the first unallocated segment is
+  normal end-of-WAL, not a service error.
+- **Traces** have a `storage.request` root and nested WAL and file operations.
+  No payloads, paths, identifiers or error strings are recorded by the spans.
+  Filter roots by `startTimeUnixNano` in the half-open interval
+  `[pgbench_start_unix_ns, pgbench_end_unix_ns)` from `01/result.json`.
+  Join child spans by trace and parent span IDs, even across export batches.
+  Use integer nanoseconds. Do not add parent and child durations together.
+
+### Single-client trace results
+
+On the baseline host, one run per setting produced the following results
+with the same telemetry-enabled service binary. All 12,288 measured transactions
+passed, including verification after restart. These individual runs do
+not establish a stable overhead; CPU excludes the local Collector.
+
+| SDK / sampling | TPS | p99 ms | Server CPU s | Measured write / flush traces |
+| --- | ---: | ---: | ---: | ---: |
+| Disabled | 52.44 | 24.57 | 3.23 | - |
+| Metrics only | 52.67 | 24.69 | 3.39 | 0 / 0 |
+| 1% | 52.78 | 24.63 | 3.74 | 36 / 23 |
+| 100% | 52.25 | 24.67 | 4.03 | 3,072 / 3,072 |
+
+In the full trace, cumulative request counts matched the exported root
+spans by operation. These are disjoint stages inside the measured writes
+and flushes, summed across each stage and divided by 3,072 transactions:
+
+| Stage | Calls | ms/transaction |
+| --- | ---: | ---: |
+| Save undo | 3,109 | 5.81 |
+| Write segment block | 3,109 | 0.03 |
+| Verify and sync dirty segments | 3,072 | 3.10 |
+| Publish manifest | 3,072 | 6.21 |
+| Clear undo | 3,072 | 2.38 |
+
+The **21,578 nested file and directory sync spans** accounted for 17.06 ms
+per transaction, or **89.1% of the 58.83 s pgbench wall time**. Directory
+spans include opening the directory. These are elapsed service times, not
+physical device timings. Undo publication, manifest publication and undo
+cleanup together took 14.40 ms per transaction, including their syncs.
+Investigate the number of durable metadata publications before tuning IPC;
+preserve the crash-recovery guarantees and rerun the uninstrumented comparison.

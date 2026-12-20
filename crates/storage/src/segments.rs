@@ -18,6 +18,14 @@ use super::{
     init_wal_directory, lock_directory, open_directory, open_file,
 };
 
+macro_rules! wal_io {
+    ($name:literal, $operation:expr) => {{
+        #[cfg(feature = "telemetry")]
+        let _span = tracing::info_span!($name).entered();
+        $operation
+    }};
+}
+
 #[cfg(test)]
 mod crash_tests;
 mod journal;
@@ -201,6 +209,10 @@ impl SegmentStore {
         Ok(file)
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.read_block", skip_all)
+    )]
     fn block(&self, file: &File, index: usize, offset: u32, buf: &mut [u8]) -> io::Result<()> {
         read_exact(file, offset.into(), buf)?;
         let image = &self.manifest.segments[index];
@@ -317,6 +329,10 @@ impl SegmentStore {
 
     /// Replace the stable page image, optionally clearing the rest of its
     /// final WAL page. Never turn protected initialized space into written WAL.
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.write", skip_all)
+    )]
     pub fn write(
         &mut self,
         segno: u64,
@@ -375,7 +391,7 @@ impl SegmentStore {
             part[..n].copy_from_slice(&bytes[..n]);
             bytes = &bytes[n..];
             part[n..].fill(0);
-            file.write_all_at(part, from.into())?;
+            wal_io!("wal.write_block", file.write_all_at(part, from.into()))?;
             self.manifest.segments[index].checksums[(pos / unit) as usize] = crc32fast::hash(&buf);
         }
         self.manifest.segments[index].replace(offset, end, clear_end);
@@ -412,6 +428,10 @@ impl SegmentStore {
     }
 
     /// Publish all dirty images, including rewrites at an unchanged receipt.
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.flush", skip_all)
+    )]
     pub fn flush(&mut self, through: u64) -> io::Result<SegmentSnapshot> {
         let protect = self.writable()?;
         if self.manifest.segments.is_empty() || !(protect..=self.write_end).contains(&through) {
@@ -439,6 +459,10 @@ impl SegmentStore {
         self.snapshot()
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.sync_dirty", skip_all)
+    )]
     fn sync_dirty(&self) -> io::Result<()> {
         let mut buf = vec![0; self.unit() as usize];
         let mut iter = self.dirty.iter().copied().peekable();
@@ -449,9 +473,12 @@ impl SegmentStore {
             while let Some(pos) = iter.next_if(|&pos| pos / self.size() == segno) {
                 self.block(&file, index, (pos % self.size()) as u32, &mut buf)?;
             }
-            file.sync_all()?;
+            wal_io!("file.sync", file.sync_all())?;
         }
-        open_directory(&self.root.join("pg_wal"))?.sync_all()
+        wal_io!(
+            "directory.sync",
+            open_directory(&self.root.join("pg_wal"))?.sync_all()
+        )
     }
 
     fn advance(&mut self, through: u64) -> io::Result<()> {

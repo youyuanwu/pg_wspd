@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
@@ -90,6 +91,7 @@ impl<'a> Fixture<'a> {
         mode: Mode,
         bin: &'a Path,
         processes: &'a Processes,
+        otel: &BTreeMap<String, String>,
     ) -> Result<Self> {
         let library = std::env::current_exe()?.with_file_name("libpg_wspd.so");
         let mut f = Self {
@@ -129,7 +131,8 @@ impl<'a> Fixture<'a> {
                 ipc.display()
             ));
             let mut cmd = f.command("pg_wspd_io");
-            cmd.args(["external", "store", "--ipc-dir"])
+            cmd.envs(otel)
+                .args(["external", "store", "--ipc-dir"])
                 .arg(&ipc)
                 .args(["--capacity-bytes", "268435456"]);
             let mut service = processes.start(&mut cmd, &dir.join("service.log"), false)?;

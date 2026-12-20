@@ -1,8 +1,9 @@
 use std::{
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Parser, ValueEnum};
@@ -30,11 +31,13 @@ struct Args {
     root: PathBuf,
 }
 
-#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[derive(Clone, Copy, PartialEq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Profile {
     Smoke,
     Compare,
+    /// One release POSIX insert case. Only this profile forwards OTLP settings.
+    Diagnose,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -148,6 +151,8 @@ struct Measurement {
     tps: f64,
     latency: Latency,
     pgbench_s: f64,
+    pgbench_start_unix_ns: u64,
+    pgbench_end_unix_ns: u64,
     checkpoint_s: f64,
     restart_s: f64,
     postgres_cpu_s: f64,
@@ -158,8 +163,14 @@ struct Measurement {
     verified: String,
 }
 
-fn measure(case: Case, dir: &Path, bin: &Path, processes: &Processes) -> Result<Measurement> {
-    let mut f = Fixture::create(dir, case.mode, bin, processes)?;
+fn measure(
+    case: Case,
+    dir: &Path,
+    bin: &Path,
+    processes: &Processes,
+    otel: &BTreeMap<String, String>,
+) -> Result<Measurement> {
+    let mut f = Fixture::create(dir, case.mode, bin, processes, otel)?;
     case.prepare(&f)?;
     case.run(&f, true)?;
     // Warm catalog lookups (especially adapter_stats) before the FPI boundary.
@@ -167,9 +178,17 @@ fn measure(case: Case, dir: &Path, bin: &Path, processes: &Processes) -> Result<
     f.sql("CHECKPOINT")?;
     let before = Counters::read(&f)?;
     let start_cpu = Cpu::read(&f, None)?;
+    let pgbench_start_unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?;
     let start = Instant::now();
     let tps = case.run(&f, false)?;
     let pgbench_s = start.elapsed().as_secs_f64();
+    let pgbench_end_unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?;
     let (postgres_cpu_s, service_cpu_s) = Cpu::read(&f, Some(&start_cpu))?.seconds(&start_cpu)?;
     let after = Counters::read(&f)?;
     let wal_delta = after.delta(&before)?;
@@ -186,6 +205,8 @@ fn measure(case: Case, dir: &Path, bin: &Path, processes: &Processes) -> Result<
         tps,
         latency,
         pgbench_s,
+        pgbench_start_unix_ns,
+        pgbench_end_unix_ns,
         checkpoint_s,
         restart_s,
         postgres_cpu_s,
@@ -223,6 +244,33 @@ fn preflight(root: &Path) -> Result<String> {
     Ok(fs.to_owned())
 }
 
+fn diagnostic_env() -> Result<BTreeMap<String, String>> {
+    let mut settings = BTreeMap::new();
+    for key in [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_SDK_DISABLED",
+        "OTEL_TRACES_SAMPLER",
+        "OTEL_TRACES_SAMPLER_ARG",
+        "OTEL_BSP_SCHEDULE_DELAY",
+        "OTEL_METRIC_EXPORT_INTERVAL",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            let value = value.into_string().map_err(|_| format!("invalid {key}"))?;
+            if key == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+                let addr: std::net::SocketAddr = value
+                    .strip_prefix("http://")
+                    .ok_or("expected a loopback HTTP collector")?
+                    .parse()?;
+                if !addr.ip().is_loopback() {
+                    return Err("diagnostics require a loopback collector".into());
+                }
+            }
+            settings.insert(key.to_owned(), value);
+        }
+    }
+    Ok(settings)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let processes = Processes::new()?;
@@ -230,16 +278,26 @@ fn main() -> Result<()> {
     let exe = env::current_exe()?;
     let configure = output(Command::new(bin.join("pg_config")).arg("--configure"))?;
     let flags = output(Command::new(bin.join("pg_config")).arg("--cflags"))?;
+    let mut modes = vec![Mode::Native, Mode::NativeAdapter, Mode::PosixService];
+    let mut workloads = [Workload::Insert, Workload::Update].as_slice();
+    let mut otel = BTreeMap::new();
     let (clients, repetitions, transactions, warmup): (&[usize], _, _, _) = match args.profile {
         Profile::Smoke => (&[1, 4], 1, 16, 4),
-        Profile::Compare => {
+        Profile::Compare | Profile::Diagnose => {
             if cfg!(debug_assertions)
                 || configure.contains("--enable-cassert")
                 || !flags.split_whitespace().any(|s| matches!(s, "-O2" | "-O3"))
             {
-                return Err("compare requires optimized Rust and PostgreSQL builds; run just bench-init and just bench-compare".into());
+                return Err("compare and diagnose require optimized Rust and PostgreSQL builds; run just bench-init first".into());
             }
-            (&[1, 2, 4], 3, 3072, 128)
+            if args.profile == Profile::Diagnose {
+                modes = vec![Mode::PosixService];
+                workloads = &[Workload::Insert];
+                otel = diagnostic_env()?;
+                (&[1], 1, 3072, 128)
+            } else {
+                (&[1, 2, 4], 3, 3072, 128)
+            }
         }
     };
     fs::create_dir_all(&args.root)?;
@@ -267,6 +325,7 @@ fn main() -> Result<()> {
         hashes.arg(bin.join(name));
     }
     let manifest = json!({
+        "service_otel": otel,
         "profile": args.profile, "transactions": transactions, "warmup": warmup,
         "clients": clients, "repetitions": repetitions, "seeds": [41,42],
         "postgres": output(Command::new(bin.join("postgres")).arg("--version"))?,
@@ -285,12 +344,11 @@ fn main() -> Result<()> {
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     let mut report = results::Report::new(&run)?;
-    let mut modes = [Mode::Native, Mode::NativeAdapter, Mode::PosixService];
     let mut index = 0;
     for repetition in 1..=repetitions {
-        for workload in [Workload::Insert, Workload::Update] {
+        for &workload in workloads {
             for &clients in clients {
-                for mode in modes {
+                for &mode in &modes {
                     processes.check()?;
                     preflight(&run)?;
                     index += 1;
@@ -306,7 +364,7 @@ fn main() -> Result<()> {
                     };
                     println!("{index:02}: {}", serde_json::to_string(&case)?);
                     fs::write(dir.join("case.json"), serde_json::to_vec_pretty(&case)?)?;
-                    let measured = measure(case, &dir, &bin, &processes);
+                    let measured = measure(case, &dir, &bin, &processes, &otel);
                     if let Err(e) = fixture::cleanup_ipc(&dir) {
                         eprintln!("IPC cleanup failed: {e}");
                         measured?;

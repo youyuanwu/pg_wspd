@@ -17,6 +17,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 mod external;
 mod ownership;
 mod stage;
+#[cfg(feature = "telemetry")]
+mod telemetry;
 
 #[derive(Parser)]
 #[command(about = "Single-writer WAL storage service")]

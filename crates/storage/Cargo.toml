@@ -7,11 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+telemetry = ["dep:tracing"]
+
 [dependencies]
 crc32fast.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

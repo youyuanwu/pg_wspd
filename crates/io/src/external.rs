@@ -586,33 +586,42 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
     if populated && (!target.join(Binding::RECORD).is_file() || !target.join("images").is_dir()) {
         return Err(reject("not an external WAL target"));
     }
+    #[cfg(feature = "telemetry")]
+    let telemetry = super::telemetry::Telemetry::start()?;
     let mut server = Server::bind(&ipc)?;
     let mut current = None;
+    let mut dispatch = |ctx: Context, op: Operation<'_>| {
+        if let Operation::CheckEmpty { required } = op {
+            if current.is_some() || fs::read_dir(&target)?.next().transpose()?.is_some() {
+                return Err(reject("external WAL target is not empty"));
+            }
+            if capacity < required {
+                return Err(reject("insufficient external WAL capacity"));
+            }
+            Ok(Completion::default())
+        } else if let Operation::Start(start) = op {
+            Session::start(&mut current, &target, capacity, ctx.client, start)
+        } else {
+            #[cfg(feature = "fault-injection")]
+            let armed = crash_after(&op)?;
+            let completion = current
+                .as_mut()
+                .ok_or_else(|| reject("no external WAL claim"))?
+                .dispatch(&target, ctx, op)?;
+            #[cfg(feature = "fault-injection")]
+            if armed && completion.deferred == 0 {
+                std::process::exit(86);
+            }
+            Ok(completion)
+        }
+    };
     super::serve_loop(|| {
         server.serve_one(|ctx, op| {
-            if let Operation::CheckEmpty { required } = op {
-                if current.is_some() || fs::read_dir(&target)?.next().transpose()?.is_some() {
-                    return Err(reject("external WAL target is not empty"));
-                }
-                if capacity < required {
-                    return Err(reject("insufficient external WAL capacity"));
-                }
-                Ok(Completion::default())
-            } else if let Operation::Start(start) = op {
-                Session::start(&mut current, &target, capacity, ctx.client, start)
-            } else {
-                #[cfg(feature = "fault-injection")]
-                let armed = crash_after(&op)?;
-                let completion = current
-                    .as_mut()
-                    .ok_or_else(|| reject("no external WAL claim"))?
-                    .dispatch(&target, ctx, op)?;
-                #[cfg(feature = "fault-injection")]
-                if armed && completion.deferred == 0 {
-                    std::process::exit(86);
-                }
-                Ok(completion)
+            #[cfg(feature = "telemetry")]
+            if let Some(telemetry) = &telemetry {
+                return telemetry.observe(op, |op| dispatch(ctx, op));
             }
+            dispatch(ctx, op)
         })
     })
 }

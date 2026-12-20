@@ -76,6 +76,11 @@ bench-release-build:
 bench-compare: bench-release-build
     target/release/pg_wspd_bench compare --pg-bin "$PGRX_HOME/bench/bin"
 
+bench-diagnose:
+    PGRX_PG_CONFIG_PATH="$PGRX_HOME/bench/bin/pg_config" \
+    cargo build --release --locked -p pg_wspd_bench -p pg_wspd_io -p pg_wspd --features pg_wspd/recovery-test,pg_wspd_io/telemetry
+    target/release/pg_wspd_bench diagnose --pg-bin "$PGRX_HOME/bench/bin"
+
 check:
     cargo fmt --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
