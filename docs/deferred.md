@@ -32,7 +32,8 @@ do not establish power-loss durability or authorize production use.
   measures whole transactions, WAL I/O, CPU and clean restart. See the
   [WSPDSEG4 comparison](benchmarks.md#wspdseg4-comparison-2026-12-20),
   [batched recovery reads](benchmarks.md#batched-recovery-reads),
-  [targeted IPC wakeups](benchmarks.md#targeted-ipc-wakeups)
+  [targeted IPC wakeups](benchmarks.md#targeted-ipc-wakeups),
+  [batched undo synchronization](benchmarks.md#batched-undo-synchronization)
   and [original service-side sync breakdown](benchmarks.md#single-client-trace-results).
   Add commit-only, lock, isolated IPC and crash-redo measurements.
 - [ ] **Decide whether to enable production activation.** Review the

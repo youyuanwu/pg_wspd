@@ -15,7 +15,7 @@ const CONFIG: StoreConfig = StoreConfig {
 };
 
 #[test]
-fn interrupted_slot_cannot_hide_a_later_preimage() {
+fn interrupted_batch_cannot_hide_a_later_preimage() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store");
     let mut store = SegmentStore::create(&path, CONFIG).unwrap();
@@ -27,8 +27,87 @@ fn interrupted_slot_cannot_hide_a_later_preimage() {
     store.write(1, 1, &[0], 0).unwrap();
     store.write(1, 8192, &[0], 0).unwrap();
     let file = store.undo_file().unwrap();
-    file.write_all_at(b"partial", 0).unwrap();
+    file.write_all_at(b"partial", CONFIG.block_size.into())
+        .unwrap();
     assert_eq!(store.recover().unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(store.snapshot().is_err());
+}
+
+#[test]
+fn sparse_batch_restores_first_preimages_across_stale_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(1, SIZE).unwrap();
+    store.write(1, 0, b"x", 0).unwrap();
+    store.flush(SIZE + 1).unwrap();
+    let mut expected = vec![0; 9 * 8192];
+    expected[0] = b'x';
+    for i in 1..9 {
+        store.write(1, i * 8192, &[i as u8], 0).unwrap();
+        expected[i as usize * 8192] = i as u8;
+    }
+    let snap = store.flush(SIZE + 1).unwrap();
+    // Already dirty units must keep their original undo records. The
+    // unaligned request touches nine units and reuses old header slots.
+    store.write(1, 0, b"xy", 0).unwrap();
+    store.write(1, 4 * 8192, b"dirty", 0).unwrap();
+    store.write(1, 1, &[7; 65536], 0).unwrap();
+    assert_eq!(store.recover().unwrap(), snap);
+    let mut actual = vec![0; expected.len()];
+    store.read(1, 0, &mut actual).unwrap();
+    assert!(actual == expected);
+}
+
+#[test]
+fn torn_batch_payload_requires_an_intact_segment_and_no_later_batch() {
+    for damage in ["none", "segment", "later"] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+        store.resume(1, SIZE).unwrap();
+        store.write(1, 0, b"x", 0).unwrap();
+        let snap = store.flush(SIZE + 1).unwrap();
+        store.write(1, 1, b"pending", 0).unwrap();
+        // Model a persisted batch header but two incomplete continuations.
+        store.save_undo(SIZE + 8192, 0b111, &[0; 3 * 8192]).unwrap();
+        let file = store.undo_file().unwrap();
+        for slot in [2, 3] {
+            file.write_all_at(b"partial", slot * undo::stride(CONFIG))
+                .unwrap();
+        }
+        match damage {
+            "segment" => store.file(1).unwrap().write_all_at(b"bad", 8192).unwrap(),
+            "later" => store.write(1, 4 * 8192, &[0], 0).unwrap(),
+            _ => {
+                assert_eq!(store.recover().unwrap(), snap);
+                let mut data = [1; 8];
+                store.read(1, 0, &mut data).unwrap();
+                assert_eq!(&data, b"x\0\0\0\0\0\0\0");
+                continue;
+            }
+        }
+        assert_eq!(store.recover().unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn bad_final_preimage_prevents_the_whole_batch_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(1, SIZE).unwrap();
+    store.write(1, 0, b"x", 0).unwrap();
+    store.flush(SIZE + 1).unwrap();
+    let file = store.file(1).unwrap();
+    file.write_all_at(b"bad", 65536).unwrap();
+    assert_eq!(
+        store.write(1, 1, &[7; 65536], 0).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    let mut first = [1; 8];
+    file.read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(&first, b"x\0\0\0\0\0\0\0");
     assert!(store.snapshot().is_err());
 }
 
@@ -66,8 +145,11 @@ fn child(stage: &str) -> ! {
     if stage == "torn-undo" {
         // The next preimage never reached its barrier or its segment.
         let file = store.undo_file().unwrap();
-        file.write_all_at(b"partial", 2 * undo::stride(CONFIG))
-            .unwrap();
+        file.write_all_at(
+            b"partial",
+            2 * undo::stride(CONFIG) + u64::from(CONFIG.block_size),
+        )
+        .unwrap();
         std::process::exit(42);
     }
     if stage == "between" {

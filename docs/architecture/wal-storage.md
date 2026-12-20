@@ -250,7 +250,7 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 ### Crash-safe offset writes
 
 The [offset engine](../../crates/storage/src/segments/journal.rs)
-uses alternating `WSPDSEG4` manifest slots separate from the append-store
+uses alternating `WSPDSEG5` manifest slots separate from the append-store
 manifest. Each payload records the device and inode of the undo file
 and each segment, one segment checksum per `max(wal_block_size, 4096)`
 bytes and sorted written spans. The prototype limits the serialized
@@ -266,9 +266,9 @@ directly while it is active.
 2. Before first modifying a published block since the last barrier, verify
    and save its complete preimage, including for initialized-zero blocks.
    Protect at least the WAL page or storage write unit, whichever is larger.
-   Record new-file creation intents too. Bind each slot to the manifest
-   version, checksum it and sync the journal file before changing the
-   affected segment. Never replace a preimage with a later unflushed rewrite.
+   Record new-file creation intents too. Bind each undo batch to the manifest
+   version and sync the journal file before changing any affected block.
+   Never replace a preimage with a later unflushed rewrite.
 3. At a barrier, sync all dirty segments and directory entries. Sync the
    next manifest slot with inventory, coverage, block checksums and barrier
    receipt, then sync its publication record before acknowledging or
@@ -286,7 +286,7 @@ A crash must expose the old or new image, never a mixture across pages or
 segments. A lost reply may leave the new image durable. This is atomic
 barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
-The prototype syncs individual undo records and scans all retained images
+The prototype syncs each undo batch and scans all retained images
 on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
 exercise process death and interrupted rollback, not hardware power loss.
 
@@ -301,8 +301,8 @@ changes the sync method, not the number or order of barriers.
 
 ### Alternating manifest slots
 
-`WSPDSEG4` requires a fresh disposable cluster and an empty target.
-`WSPDSEG2` and `WSPDSEG3` are rejected before reconciliation; there is
+`WSPDSEG5` requires a fresh disposable cluster and an empty target.
+`WSPDSEG2` through `WSPDSEG4` are rejected before reconciliation; there is
 no upgrade path. Creation allocates `segments.0` and `segments.1` in
 64 KiB extents, initializes the first snapshot in slot 1, and syncs the
 files and their parent directory. Each slot can grow independently to
@@ -311,7 +311,7 @@ Bytes left over from a longer previous payload are not part of the record.
 
 For snapshot `N`, overwrite slot `N % 2` and `fdatasync` it. Only then
 overwrite and `fdatasync` the 40-byte publication record (`segments`).
-It contains `WSPDSEG4`, the 128-bit store ID, 64-bit snapshot ID, payload
+It contains `WSPDSEG5`, the 128-bit store ID, 64-bit snapshot ID, payload
 CRC32 and record CRC32. This record is a durable **lower bound**, not
 permission to fall back to whichever slot still parses. No rename or
 store directory sync is needed per data barrier. The independent retention
@@ -344,16 +344,26 @@ named `undo` for both preimages and creation intents.
 
 Creation preallocates 1 MiB with `posix_fallocate` and syncs the file and
 its parent before publishing the initial manifest. The file grows in 1 MiB
-extents as required. Slots start two write units apart so overwriting a
-slot cannot share a unit with an earlier preimage. Each contains a 44-byte
-little-endian header (128-bit store ID, 64-bit base snapshot ID, slot index
-and absolute block LSN, 32-bit payload length), one unit of payload and a
-CRC32 over the header and payload. A creation intent has length zero and a
-zero-filled payload. At most one slot per retained unit is needed; a new
-segment needs just its creation intent. Budget up to twice the whole-segment
-capacity for the journal **in addition to** the segment files.
+extents as required. A slot is two write units. The first holds a complete
+preimage; the second holds a header **only at the start of a batch**.
+Writing a continuation never touches its header unit, even when reusing
+slots from an older snapshot. At most one slot per retained unit is needed;
+a new segment needs just its creation intent. Budget up to twice the
+whole-segment capacity for the journal **in addition to** the segment files.
 
-The writer appends slots from index zero and syncs each before mutation.
+Each 48-byte little-endian header contains the 128-bit store ID, 64-bit
+snapshot ID, starting slot and base block LSN, a 32-bit mask and a CRC32
+of those fields. Bit `i` selects the unit starting `i` units after the
+base. Only first modifications set bits. Pack the selected preimages in
+consecutive slots in increasing bit order. A zero mask denotes a one-slot
+creation intent at the start of a segment.
+
+The writer verifies all affected units before changing any in the batch.
+One 64 KiB IPC write fits in a batch even when unaligned (one extra unit).
+Larger direct storage calls use bounded batches. Write the continuations,
+then the first preimage and header, and sync the journal once before
+writing any segment bytes in that batch. Rewrites using only already
+protected units need no new undo sync.
 Only after the next manifest slot and publication record are durable can it
 reset the in-memory cursor. No undo files are renamed, unlinked or truncated
 on the live flush path. A shorter subsequent batch can leave older slots,
@@ -361,19 +371,21 @@ including records for retired segments. These are not retained WAL and are
 not securely erased.
 
 Recovery stabilizes the observed manifest and undo file before replay. It
-requires a contiguous prefix of unique current-version records, checks
-store and slot identity, and ignores valid older versions. Only the next
-slot can have an incomplete checksum: no segment mutation was permitted
-before its sync. A later current-version record, a second bad slot, or any
-unexplained segment checksum or inventory mismatch fails recovery. A damaged
-last slot cannot excuse a missing preimage needed to reconstruct the snapshot.
+requires contiguous current-version batches, checks store and slot identity,
+rejects duplicate preimages, and ignores valid older headers. Before replaying
+a batch, check **all** its preimages against the published segment checksums.
+An interrupted final append can leave a torn header or multiple incomplete
+preimages in any persistence order. Discard that batch only if no later
+current header exists and verification of every retained block and the
+inventory succeeds after replay of the earlier batches. A damaged last
+batch cannot excuse a missing preimage needed to reconstruct the snapshot.
 
 Rollback can resume writing under the **same** snapshot ID. After restoring,
 verifying and syncing the complete inventory, recovery truncates and syncs
 the journal if it saw current records or a torn tail. A crash before that
 reset can repeat rollback; the next writer preallocates space again on
 demand. With only older or unused slots, recovery preserves the allocation.
-See the [matched measurements](../benchmarks.md#reusable-undo-file).
+See the [matched measurements](../benchmarks.md#batched-undo-synchronization).
 
 ### Durable segment removal
 

@@ -489,3 +489,38 @@ Median throughput rose **22.5%** (paired gains 19.5-23.4%) and median
 clean restart time fell **64.8%**. This measures the two wakeup directions
 together, not isolated IPC latency. WAL timings include storage work.
 The comparison does not measure crash redo or multi-client scaling.
+
+### Batched undo synchronization
+
+`WSPDSEG5` [batches first preimages](architecture/wal-storage.md#reusable-undo-journal)
+within a write. To exercise this independently of IPC and group commit,
+run the fixed-work storage test on a disk-backed filesystem:
+
+```sh
+TMPDIR="$PWD/target" cargo test --release --locked -p pg_wspd_storage \
+  --test store segment_write_batches -- --exact --ignored --nocapture
+```
+
+The test publishes a 16 MiB segment, then writes 255 adjacent 64 KiB
+ranges, each followed by its own durable flush. Each range touches eight
+previously clean 8 KiB units. Setup and reopen are outside timing. Reopen
+verifies every byte and the exact written spans. Three alternating pairs
+on ext4 compared the same workload against `9930df7` and the batched store.
+
+| Median per run | Per unit (`WSPDSEG4`) | Per batch (`WSPDSEG5`) |
+| --- | ---: | ---: |
+| Elapsed (s) | 3.500 | 2.232 |
+| Mean write plus flush (ms) | 13.72 | 8.75 |
+| Payload MiB/s | 4.55 | 7.14 |
+
+Median elapsed time fell **36.2%**. Separate `strace` runs verified all
+255 sequences per arm: undo syncs fell from 2,040 to 255 and total syncs
+from 3,060 to 1,275. Each new sequence wrote eight preimages, synced the
+journal, wrote eight segment blocks, then synced the segment, directory,
+manifest slot and publication record in that order.
+
+This is **not** a 36% SQL speedup. In three alternating `diagnose` pairs,
+only the release service changed. All 18,432 single-client inserts and
+six restart checks passed, with 3,072 WAL writes and flushes per run.
+Median TPS was 149.67 versus 151.55 (paired changes -0.9% to +4.0%).
+The single-row workload showed no consistent throughput improvement.

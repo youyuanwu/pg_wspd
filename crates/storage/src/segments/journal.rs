@@ -10,7 +10,7 @@ use super::{
 };
 use crate::remove_if_present;
 
-const MAGIC: &[u8; 8] = b"WSPDSEG4";
+const MAGIC: &[u8; 8] = b"WSPDSEG5";
 const MANIFEST: &str = "segments";
 const SLOTS: [&str; 2] = ["segments.0", "segments.1"];
 const EXTENT: u64 = 64 << 10;
@@ -63,6 +63,7 @@ fn read_seal(file: &File, config: StoreConfig) -> io::Result<[u8; SEAL_SIZE]> {
     match &bytes[..8] {
         b"WSPDSEG2" => return Err(corrupt("WSPDSEG2 requires a fresh segment store")),
         b"WSPDSEG3" => return Err(corrupt("WSPDSEG3 requires a fresh segment store")),
+        b"WSPDSEG4" => return Err(corrupt("WSPDSEG4 requires a fresh segment store")),
         magic if magic != MAGIC => return Err(corrupt("unknown WAL segment format")),
         _ => {}
     }
@@ -295,7 +296,7 @@ impl SegmentStore {
         // Stabilize that choice before touching the journal.
         remove_if_present(&self.root.join("next"))?;
         self.directory.sync_all()?;
-        // A complete last slot can be visible after process death before its
+        // A complete last batch can be visible after process death before its
         // sync. Stabilize it before recovery itself can tear a segment write.
         undo.sync_all()?;
         self.reclaim_retired()?;

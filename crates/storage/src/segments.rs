@@ -347,7 +347,7 @@ impl SegmentStore {
 
     fn allocate(&mut self, segno: u64) -> io::Result<File> {
         self.check_unallocated(segno)?;
-        self.save_undo(segno * self.size(), &[])?;
+        self.save_undo(segno * self.size(), 0, &[])?;
         let file = open_file(&self.path(segno), true)?;
         file.set_len(self.size())?;
         let meta = file.metadata()?;
@@ -411,22 +411,40 @@ impl SegmentStore {
             self.file(segno)?
         };
         let unit = self.unit();
-        let mut buf = vec![0; unit as usize];
-        for pos in (offset - offset % unit..clear_end).step_by(unit as usize) {
-            self.block(&file, index, pos, &mut buf)?;
-            let lsn = base + u64::from(pos);
-            if self.dirty.insert(lsn) && segno < self.manifest.snapshot.next_segno {
-                self.save_undo(lsn, &buf)?;
+        let mut start = offset - offset % unit;
+        let limit = clear_end.next_multiple_of(unit);
+        // One unaligned 64 KiB request can touch one extra protection unit.
+        let mut buf = vec![0; (limit - start).min(undo::BATCH_BYTES + unit) as usize];
+        while start < limit {
+            let len = buf.len().min((limit - start) as usize);
+            let blocks = &mut buf[..len];
+            let mut mask = 0;
+            for (i, block) in blocks.chunks_exact_mut(unit as usize).enumerate() {
+                let pos = start + i as u32 * unit;
+                self.block(&file, index, pos, block)?;
+                if self.dirty.insert(base + u64::from(pos))
+                    && segno < self.manifest.snapshot.next_segno
+                {
+                    mask |= 1 << i;
+                }
             }
-            let from = offset.max(pos);
-            let to = clear_end.min(pos + unit);
-            let part = &mut buf[(from - pos) as usize..(to - pos) as usize];
-            let n = part.len().min(bytes.len());
-            part[..n].copy_from_slice(&bytes[..n]);
-            bytes = &bytes[n..];
-            part[n..].fill(0);
-            wal_io!("wal.write_block", file.write_all_at(part, from.into()))?;
-            self.manifest.segments[index].checksums[(pos / unit) as usize] = crc32fast::hash(&buf);
+            if mask != 0 {
+                self.save_undo(base + u64::from(start), mask, blocks)?;
+            }
+            for (i, block) in blocks.chunks_exact_mut(unit as usize).enumerate() {
+                let pos = start + i as u32 * unit;
+                let from = offset.max(pos);
+                let to = clear_end.min(pos + unit);
+                let part = &mut block[(from - pos) as usize..(to - pos) as usize];
+                let n = part.len().min(bytes.len());
+                part[..n].copy_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                part[n..].fill(0);
+                wal_io!("wal.write_block", file.write_all_at(part, from.into()))?;
+                self.manifest.segments[index].checksums[(pos / unit) as usize] =
+                    crc32fast::hash(block);
+            }
+            start += len as u32;
         }
         self.manifest.segments[index].replace(offset, end, clear_end);
         self.write_end = self.write_end.max(base + u64::from(end));

@@ -11,10 +11,12 @@ use std::{
 use super::{SegmentStore, StoreConfig, corrupt, open_file, read_exact, reserve, sync_file};
 use crate::remove_if_present;
 
-const HEADER: usize = 44;
+pub(super) const BATCH_BYTES: u32 = 64 << 10;
+const HEADER: usize = 48;
 const EXTENT: u64 = 1 << 20;
 
-// Never share a write unit with the previous, already synced record.
+// The first unit holds a preimage. Only a batch's first slot writes the
+// second unit, so even a torn continuation cannot damage a stale header.
 pub(super) fn stride(config: StoreConfig) -> u64 {
     2 * u64::from(config.block_size.max(4096))
 }
@@ -45,90 +47,121 @@ impl SegmentStore {
         feature = "telemetry",
         tracing::instrument(name = "wal.save_undo", skip_all)
     )]
-    pub(super) fn save_undo(&mut self, lsn: u64, block: &[u8]) -> io::Result<()> {
+    pub(super) fn save_undo(&mut self, lsn: u64, mask: u32, blocks: &[u8]) -> io::Result<()> {
         let config = self.manifest.config;
-        let offset = self
+        let stride = stride(config);
+        let unit = self.unit() as usize;
+        let count = u64::from(mask.count_ones().max(1));
+        let required = self
             .undo_slots
-            .checked_mul(stride(config))
+            .checked_add(count)
+            .and_then(|end| end.checked_mul(stride))
             .ok_or_else(|| corrupt("WAL undo offset overflow"))?;
         let file = self.undo_file()?;
-        let extend = offset == file.metadata()?.len();
-        if extend {
-            if offset / 2 >= config.capacity_bytes / self.size() * self.size() {
+        let allocated = file.metadata()?.len();
+        if required > allocated {
+            if required / 2 > config.capacity_bytes / self.size() * self.size() {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     "WAL undo capacity exhausted",
                 ));
             }
-            reserve(&file, offset, EXTENT)?;
+            reserve(
+                &file,
+                allocated,
+                required.next_multiple_of(EXTENT) - allocated,
+            )?;
         }
 
-        let mut bytes = Vec::with_capacity(HEADER + self.unit() as usize + 4);
+        let offset = self.undo_slots * stride;
+        let mut bytes = Vec::with_capacity(unit + HEADER);
+        let mut slot = 0;
+        for (i, block) in blocks.chunks_exact(unit).enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            if slot == 0 {
+                bytes.extend_from_slice(block);
+            } else {
+                wal_io!(
+                    "file.write",
+                    file.write_all_at(block, offset + slot * stride)
+                )?;
+            }
+            slot += 1;
+        }
+        // Zero mask is a new-segment intent, with no preimage.
+        bytes.resize(unit, 0);
         bytes.extend_from_slice(&config.store_id.to_le_bytes());
         bytes.extend_from_slice(&self.manifest.snapshot.id.to_le_bytes());
         bytes.extend_from_slice(&self.undo_slots.to_le_bytes());
         bytes.extend_from_slice(&lsn.to_le_bytes());
-        bytes.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(block);
-        bytes.resize(HEADER + self.unit() as usize, 0);
-        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        bytes.extend_from_slice(&mask.to_le_bytes());
+        bytes.extend_from_slice(&crc32fast::hash(&bytes[unit..]).to_le_bytes());
         wal_io!("file.write", file.write_all_at(&bytes, offset))?;
-        sync_file(&file, extend)?;
-        self.undo_slots += 1;
+        sync_file(&file, required > allocated)?;
+        self.undo_slots += count;
         Ok(())
     }
 
     pub(super) fn restore_undo(&self, file: &File) -> io::Result<bool> {
         let config = self.manifest.config;
-        let mut buf = vec![0; HEADER + self.unit() as usize + 4];
+        let stride = stride(config);
+        let slots = file.metadata()?.len() / stride;
+        let mut buf = [0; HEADER];
         let mut restored = BTreeSet::new();
-        let mut ended = false;
+        let mut next = 0;
         let mut torn = false;
-        for slot in 0..file.metadata()?.len() / stride(config) {
-            read_exact(file, slot * stride(config), &mut buf)?;
+        for slot in 0..slots {
+            read_exact(file, slot * stride + u64::from(self.unit()), &mut buf)?;
             if buf.iter().all(|&b| b == 0) {
-                ended = true;
                 continue;
             }
             let (body, crc) = buf.split_at(buf.len() - 4);
             if crc32fast::hash(body).to_le_bytes() != crc {
-                // At most the next slot can tear before its WAL mutation.
-                // Reconcile must still verify every segment and its inventory.
-                if ended {
+                if slot != next || torn {
                     return Err(corrupt("invalid WAL undo suffix"));
                 }
                 torn = true;
-                ended = true;
                 continue;
             }
             let store_id = u128::from_le_bytes(body[..16].try_into().unwrap());
             let version = u64::from_le_bytes(body[16..24].try_into().unwrap());
             let index = u64::from_le_bytes(body[24..32].try_into().unwrap());
             let lsn = u64::from_le_bytes(body[32..40].try_into().unwrap());
-            let len = u32::from_le_bytes(body[40..HEADER].try_into().unwrap());
+            let mask = u32::from_le_bytes(body[40..44].try_into().unwrap());
             if store_id != config.store_id
                 || index != slot
                 || version == 0
                 || version > self.manifest.snapshot.id
                 || !lsn.is_multiple_of(self.unit().into())
-                || (len != 0 && len != self.unit())
+                || mask >> (BATCH_BYTES / self.unit() + 1) != 0
             {
                 return Err(corrupt("invalid WAL undo identity"));
             }
-            // Older generations can refer to segments already retired.
+            // Includes stale headers in the middle of a larger new batch.
             if version < self.manifest.snapshot.id {
-                ended = true;
                 continue;
             }
-            if ended || !restored.insert(lsn) {
-                return Err(corrupt("noncontiguous or duplicate WAL undo record"));
+            if slot != next || torn {
+                return Err(corrupt("noncontiguous WAL undo batch"));
             }
-            self.restore(lsn, &body[HEADER..HEADER + len as usize])?;
+            next += u64::from(mask.count_ones().max(1));
+            torn = next > slots || !self.restore_batch(file, slot, lsn, mask, &mut restored)?;
         }
-        Ok(torn || !restored.is_empty())
+        Ok(torn || next != 0)
     }
 
-    fn restore(&self, lsn: u64, block: &[u8]) -> io::Result<()> {
+    // A valid header may reach disk before some of its preimages. Validate
+    // the entire batch against the published checksums before replaying it.
+    fn restore_batch(
+        &self,
+        undo: &File,
+        slot: u64,
+        lsn: u64,
+        mask: u32,
+        restored: &mut BTreeSet<u64>,
+    ) -> io::Result<bool> {
         let snap = self.manifest.snapshot;
         let segno = lsn / self.size();
         if segno < snap.first_segno
@@ -139,18 +172,44 @@ impl SegmentStore {
         }
         let offset = lsn % self.size();
         if segno >= snap.next_segno {
-            if !block.is_empty() || offset != 0 {
+            if mask != 0 || offset != 0 || !restored.insert(lsn) {
                 return Err(corrupt("invalid WAL creation intent"));
             }
-            return remove_if_present(&self.path(segno));
+            remove_if_present(&self.path(segno))?;
+            return Ok(true);
+        }
+        let unit = u64::from(self.unit());
+        let width = u32::BITS - mask.leading_zeros();
+        if mask == 0 || offset + u64::from(width) * unit > self.size() {
+            return Err(corrupt("invalid WAL undo range"));
         }
         let image = &self.manifest.segments[self.index(segno)?];
-        let expected = image.checksums[(offset / u64::from(self.unit())) as usize];
-        if block.len() != self.unit() as usize || crc32fast::hash(block) != expected {
-            return Err(corrupt("invalid WAL block preimage"));
+        let mut bytes = vec![0; mask.count_ones() as usize * unit as usize];
+        let positions = (0..width)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| offset + u64::from(i) * unit);
+        for (i, (pos, block)) in positions
+            .clone()
+            .zip(bytes.chunks_exact_mut(unit as usize))
+            .enumerate()
+        {
+            if !restored.insert(segno * self.size() + pos) {
+                return Err(corrupt("duplicate WAL undo record"));
+            }
+            read_exact(
+                undo,
+                (slot + i as u64) * stride(self.manifest.config),
+                block,
+            )?;
+            if crc32fast::hash(block) != image.checksums[(pos / unit) as usize] {
+                return Ok(false);
+            }
         }
         let file = self.file(segno)?;
-        file.write_all_at(block, offset)?;
-        file.sync_all()
+        for (pos, block) in positions.zip(bytes.chunks_exact(unit as usize)) {
+            file.write_all_at(block, pos)?;
+        }
+        file.sync_all()?;
+        Ok(true)
     }
 }

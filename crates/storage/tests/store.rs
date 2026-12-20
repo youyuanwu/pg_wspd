@@ -188,7 +188,7 @@ fn legacy_segment_manifest_is_rejected_before_reconciliation() {
     fs::create_dir(&path).unwrap();
     fs::create_dir(path.join("undo")).unwrap();
     fs::write(path.join("undo/next"), b"pending").unwrap();
-    for magic in ["WSPDSEG2", "WSPDSEG3"] {
+    for magic in ["WSPDSEG2", "WSPDSEG3", "WSPDSEG4"] {
         let mut bytes = magic.as_bytes().to_vec();
         bytes.extend_from_slice(b"{}");
         bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
@@ -342,6 +342,47 @@ fn undo_grows_and_restarts_at_slot_zero_after_same_snapshot_rollback() {
         store.read(6, 0, &mut [0]).unwrap_err().kind(),
         ErrorKind::NotFound
     );
+}
+
+#[test]
+#[ignore = "fixed-work release benchmark; set TMPDIR to a disk-backed directory"]
+fn segment_write_batches() {
+    const SIZE: u32 = 16 << 20;
+    const BATCH: usize = 64 << 10;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let config = StoreConfig {
+        segment_size: SIZE,
+        start_lsn: SIZE.into(),
+        capacity_bytes: SIZE.into(),
+        ..CONFIG
+    };
+    let mut store = SegmentStore::create(&path, config).unwrap();
+    store
+        .resume(store.snapshot().unwrap().id, config.start_lsn)
+        .unwrap();
+    store.write(1, 0, b"x", 0).unwrap();
+    store.flush(config.start_lsn + 1).unwrap();
+    let mut expected = vec![0; SIZE as usize];
+    expected[0] = b'x';
+    for (i, chunk) in expected.chunks_mut(BATCH).enumerate().skip(1) {
+        chunk.fill(i as u8);
+    }
+    let start = std::time::Instant::now();
+    for (i, chunk) in expected.chunks(BATCH).enumerate().skip(1) {
+        store.write(1, (i * BATCH) as u32, chunk, 0).unwrap();
+        store
+            .flush(config.start_lsn + ((i + 1) * BATCH) as u64)
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    drop(store);
+    let mut store = SegmentStore::open(&path, config).unwrap();
+    let mut actual = vec![0; expected.len()];
+    let spans = store.read(1, 0, &mut actual).unwrap();
+    assert_eq!(spans, [0..1, BATCH as u32..SIZE]);
+    assert!(actual == expected);
+    println!("255 x 64 KiB write + flush: {elapsed:?}");
 }
 
 #[test]
