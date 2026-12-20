@@ -24,6 +24,7 @@ use super::{format_lsn, ipc, shared};
 const _: () = assert!(pg_sys::WAL_STORAGE_RECOVERY_API_VERSION == 2);
 const _: () = assert!(pg_sys::WAL_STORAGE_WRITER_API_VERSION == 2);
 const _: () = assert!(MAX_PAYLOAD.is_multiple_of(pg_sys::XLOG_BLCKSZ as usize));
+const _: () = assert!((pg_sys::WalSegMinSize as usize).is_multiple_of(MAX_PAYLOAD));
 
 pub(super) struct State {
     handoff: Handoff,
@@ -142,8 +143,16 @@ fn state() -> &'static State {
         .expect("missing external WAL state")
 }
 
+struct RecoveryBatch {
+    start: Option<u64>,
+    data: Vec<u8>,
+    coverage: Vec<u8>,
+    reads: u64,
+}
+
 thread_local! {
     static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
+    static RECOVERY_BATCH: Cell<Option<RecoveryBatch>> = const { Cell::new(None) };
     static CRASH_STARTUP_IO: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
 
@@ -349,6 +358,12 @@ unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -
     let id = handoff.binding.identity;
     let snap = handoff.snapshot;
     attach();
+    RECOVERY_BATCH.set(Some(RecoveryBatch {
+        start: None,
+        data: vec![0; MAX_PAYLOAD],
+        coverage: vec![0; MAX_PAYLOAD / 8],
+        reads: 0,
+    }));
     let pinned = pg_sys::WalStorageSnapshot {
         id: snap.id,
         system_id: id.system_id,
@@ -381,20 +396,38 @@ unsafe extern "C-unwind" fn read_page(page: u64, data: *mut c_char, coverage: *m
         }
     }
     let len = pg_sys::XLOG_BLCKSZ as usize;
-    let size = unsafe { pg_sys::wal_segment_size } as u64;
-    let mut client = CLIENT.take().expect("external recovery client missing");
-    unsafe {
-        data.write_bytes(0, len);
-        coverage.write_bytes(0, len / 8);
-        client.read(
-            page / size,
-            (page % size) as u32,
-            std::slice::from_raw_parts_mut(data.cast(), len),
-            std::slice::from_raw_parts_mut(coverage, len / 8),
-        )
+    // Every supported segment is a power of two >= 1 MiB. An aligned
+    // batch fits in one segment, even for the last page of the snapshot.
+    let offset = (page % MAX_PAYLOAD as u64) as usize;
+    let start = page - offset as u64;
+    let mut batch = RECOVERY_BATCH
+        .take()
+        .expect("external recovery batch missing");
+    if batch.start != Some(start) {
+        let size = unsafe { pg_sys::wal_segment_size } as u64;
+        let mut client = CLIENT.take().expect("external recovery client missing");
+        client
+            .read(
+                start / size,
+                (start % size) as u32,
+                &mut batch.data,
+                &mut batch.coverage,
+            )
+            .unwrap_or_else(|e| {
+                pg_sys::FATAL!("pg_wspd external WAL read at {}: {e}", format_lsn(start))
+            });
+        CLIENT.set(Some(client));
+        batch.start = Some(start);
+        batch.reads += 1;
     }
-    .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL read at {}: {e}", format_lsn(page)));
-    CLIENT.set(Some(client));
+    let bytes = &batch.data[offset..offset + len];
+    let bits = &batch.coverage[offset / 8..(offset + len) / 8];
+    unsafe {
+        data.cast::<u8>()
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        coverage.copy_from_nonoverlapping(bits.as_ptr(), bits.len());
+    }
+    RECOVERY_BATCH.set(Some(batch));
     len as c_int
 }
 
@@ -404,6 +437,10 @@ unsafe extern "C-unwind" fn resume(
     result: *const pg_sys::WalStorageRecovery,
 ) -> bool {
     let result = unsafe { &*result };
+    let reads = RECOVERY_BATCH
+        .take()
+        .expect("external recovery batch missing")
+        .reads;
     let mut client = CLIENT.take().expect("external recovery client missing");
     client
         .resume(result.insert_lsn)
@@ -411,7 +448,7 @@ unsafe extern "C-unwind" fn resume(
     CLIENT.set(Some(client));
     state().writable.store(true, SeqCst);
     log!(
-        "pg_wspd resumed external snapshot {snapshot}: record {}, insert {}, aborted {}, missing {}",
+        "pg_wspd resumed external snapshot {snapshot}: record {}, insert {}, aborted {}, missing {}, read batches {reads}",
         format_lsn(result.record_end),
         format_lsn(result.insert_lsn),
         format_lsn(result.aborted_record),
@@ -521,5 +558,6 @@ unsafe extern "C-unwind" fn remove(_tli: pg_sys::TimeLineID, segno: u64) -> u64 
 
 #[pg_guard]
 unsafe extern "C-unwind" fn release(_code: i32, _arg: pg_sys::Datum) {
+    drop(RECOVERY_BATCH.take());
     drop(CLIENT.take());
 }

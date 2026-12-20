@@ -206,6 +206,11 @@ appends `ceil(length / 8)` coverage bytes: bit `i % 8` of byte `i / 8` is
 set for WAL-supplied byte `i`, including literal zeros. Unallocated next
 segments have a distinct error; missing published data is not EOF.
 An immutable recovery read requires the pinned startup port and snapshot.
+The startup adapter keeps one aligned 64 KiB batch and its 8 KiB coverage
+bitmap for that pin only. It returns one page and the corresponding bits
+per PostgreSQL callback, including during the full coverage scan. A batch
+never crosses a segment, and a failed read supplies no pages. The adapter
+discards the batch before `resume`; live reads do not use it.
 A successful flush returns the published version and exact requested LSN.
 
 ### PostgreSQL integration contract

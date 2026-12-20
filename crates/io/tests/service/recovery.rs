@@ -261,13 +261,13 @@ fn exercise(case: &str, live: bool) {
     .unwrap();
     assert_eq!(grant.snapshot, snapshot);
     if case == "io-error" {
-        // Damage the published file after snapshot verification so a page
-        // request fails inside the service, not in the PG record decoder.
+        // Damage the last page of the first batch after verification. Even
+        // the first page must not be returned from the failed batch.
         fs::OpenOptions::new()
             .write(true)
             .open(root.join("target/images/pg_wal").join(name(first)))
             .unwrap()
-            .write_all_at(b"bad!", 0)
+            .write_all_at(b"bad!", (MAX_PAYLOAD - 8192) as u64)
             .unwrap();
     }
     let cluster = fs::metadata(&data).unwrap();
@@ -334,7 +334,7 @@ fn exercise(case: &str, live: bool) {
     let observer = Client::connect(&ipc, grant.binding.identity, grant.server, wait);
     if case == "io-error" {
         assert!(
-            log.contains("pg_wspd external WAL read")
+            log.contains(&format!("pg_wspd external WAL read at {}:", lsn(first)))
                 && log.contains("checksum mismatch")
                 && !log.contains("pg_wspd resumed"),
             "{log}"
@@ -375,6 +375,20 @@ fn exercise(case: &str, live: bool) {
         log.contains("pg_wspd resumed external snapshot"),
         "{case}: {log}"
     );
+    if case == "clean" {
+        let reads: u64 = log
+            .split_once("read batches ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let scan = BASE / MAX_PAYLOAD as u64;
+        // The decoder can revisit the header and shutdown checkpoint after the scan.
+        assert!((scan..=scan + 4).contains(&reads), "{log}");
+    }
     if matches!(case, "continuation" | "split-header") {
         assert!(
             log.contains(&format!("aborted {}, missing {}", lsn(previous), lsn(end))),

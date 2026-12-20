@@ -111,6 +111,69 @@ including external callback waits. `tx_per_fsync` is a ratio, not a direct
 group-commit count. These counters do not isolate lock waits, IPC round
 trips or device syncs. This experiment does not establish power-loss safety.
 
+## WSPDSEG4 comparison: 2026-12-20
+
+The **POSIX service delivered 2.23-2.55 times its original throughput**
+across all six workload/client combinations. It reached **13.0-14.7% of
+native TPS**, up from 5.2-6.4%. The pass-through adapter delivered
+99.2-101.5% of native TPS in the new run.
+
+Run `run-HYAyMl` used clean revision `d0a097d` with the reusable undo
+file, alternating manifest slots and data sync for existing files.
+`just bench-compare` ran without telemetry on the same two-vCPU ARM host
+and ext4 disk as the [original baseline](#optimized-baseline-2026-12-20).
+The PostgreSQL fork, adapter and PG tool hashes matched. The service and
+runner changed; the workload, seeds, mode order and durability settings
+did not. All 54 cases passed with 165,888 measured transactions, zero
+failures, and matching verification results before and after restart.
+
+Values are medians of three runs except the observed TPS range. Latencies
+are whole transactions in ms. CPU is total server CPU seconds per 3,072
+measured transactions, including the service where applicable.
+
+| Workload | Clients | Mode | TPS | TPS range | p50 | p95 | p99 | CPU s | Checkpoint ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| insert | 1 | native | 881.3 | 865.3-901.9 | 1.09 | 1.30 | 2.23 | 0.40 | 24.0 |
+| insert | 1 | native-adapter | 884.9 | 815.3-893.5 | 1.09 | 1.29 | 2.21 | 0.41 | 23.1 |
+| insert | 1 | posix-service | 118.6 | 117.8-119.5 | 8.61 | 9.74 | 11.80 | 2.21 | 32.6 |
+| insert | 2 | native | 943.2 | 921.3-955.8 | 2.06 | 2.41 | 4.28 | 0.48 | 23.0 |
+| insert | 2 | native-adapter | 943.7 | 911.3-945.0 | 2.06 | 2.39 | 3.90 | 0.51 | 24.0 |
+| insert | 2 | posix-service | 122.2 | 121.8-123.0 | 16.12 | 18.23 | 20.33 | 2.28 | 33.4 |
+| insert | 4 | native | 1851.4 | 1836.1-1853.8 | 2.11 | 2.46 | 3.54 | 0.36 | 24.0 |
+| insert | 4 | native-adapter | 1838.8 | 1800.0-1862.1 | 2.10 | 2.53 | 3.90 | 0.37 | 24.4 |
+| insert | 4 | posix-service | 247.6 | 240.0-247.6 | 16.08 | 18.25 | 20.28 | 1.29 | 31.5 |
+| update | 1 | native | 713.3 | 694.1-719.3 | 1.33 | 1.63 | 2.78 | 0.77 | 134.8 |
+| update | 1 | native-adapter | 707.9 | 694.4-711.8 | 1.35 | 1.63 | 2.31 | 0.76 | 134.5 |
+| update | 1 | posix-service | 105.2 | 103.8-106.0 | 8.93 | 11.72 | 13.19 | 3.00 | 148.4 |
+| update | 2 | native | 832.1 | 813.0-833.8 | 2.26 | 2.77 | 4.51 | 0.90 | 136.8 |
+| update | 2 | native-adapter | 825.5 | 819.9-833.4 | 2.30 | 2.81 | 4.09 | 0.91 | 133.0 |
+| update | 2 | posix-service | 108.5 | 106.2-108.8 | 18.19 | 21.46 | 24.62 | 3.23 | 148.4 |
+| update | 4 | native | 1520.4 | 1462.7-1562.4 | 2.39 | 2.97 | 4.61 | 0.75 | 132.2 |
+| update | 4 | native-adapter | 1543.3 | 1524.5-1546.5 | 2.38 | 2.97 | 4.59 | 0.78 | 132.7 |
+| update | 4 | posix-service | 203.5 | 196.5-204.0 | 19.24 | 23.57 | 28.90 | 2.07 | 146.9 |
+
+### What changed under concurrency
+
+- **Four-client updates** improved from 79.7 to 203.5 TPS. Transaction p99
+  fell from 81.13 to 28.90 ms and server CPU fell from 2.87 to 2.07 s.
+  The median WAL fsync count was 1,538 in both runs. The median per-run
+  mean write time fell from 12.38 to 3.14 ms and flush time from 12.55 to
+  6.64 ms. The gain came with faster WAL operations, not fewer PG barriers.
+- **One to two clients** still barely improved throughput while nearly
+  doubling median latency. At four clients both workloads reached about
+  two transactions per WAL fsync, versus about one at two clients.
+  No case reported full WAL buffers. These counters do not distinguish
+  lock contention from IPC or service time.
+- **Clean restart** remained slow: 2.31-2.33 s externally versus 31-41 ms
+  natively across case medians. Snapshot pin to resume took a median
+  2.21 s across all 18 external restarts. This is not crash redo. The
+  [subsequent read batching experiment](#batched-recovery-reads) targets
+  this interval.
+
+These are separate full runs, not interleaved A/B pairs. Native median TPS
+changed by -2.0% to +3.1%. Use the paired experiments below for individual
+changes rather than multiplying their speedups.
+
 ## Optimized baseline: 2026-12-20
 
 The POSIX service delivered **5.2-6.4% of native throughput** across the six
@@ -371,3 +434,30 @@ The 3,072 WAL directory `fsync` calls and 6,144 manifest slot and publication
 record `fdatasync` calls were unchanged. Separate lifecycle traces confirmed
 full syncs on segment creation and undo growth, including reallocation after
 rollback. These checks do not establish hardware power-loss durability.
+
+### Batched recovery reads
+
+The original full trace (`run-H5A6vE`) showed 2,052 read requests between
+pin and resume on clean restart. They spanned 2,206 ms, with only 43 ms
+inside service handlers and a median 1.10 ms between request starts.
+The gaps include PostgreSQL work, polling, scheduling and transport;
+they are not a direct measurement of IPC alone.
+
+The [startup adapter](architecture/ipc.md) now reads eight 8 KiB pages
+and their coverage bits together. PostgreSQL still validates every page.
+Scanning a 16 MiB segment takes 256 requests instead of 2,048. All three
+candidate restarts logged 260 batches including decoder reads.
+
+Three alternating `diagnose` pairs compared `d0a097d` with batching.
+Only the release adapter differed; telemetry was off. All 18,432 measured
+single-client inserts and six restart checks passed.
+
+| Median per run | One page | 64 KiB batch |
+| --- | ---: | ---: |
+| Clean restart to ready (ms) | 2,310 | 404 |
+| Restart pin to resume (ms) | 2,207 | 305 |
+| Insert TPS | 122.00 | 123.32 |
+
+Median clean restart time fell **82.5%**. This measures a fast shutdown
+followed by startup with the service still running, not crash redo.
+The adapter does not batch live WAL writes or change flush ordering.
