@@ -92,6 +92,11 @@ segment into the store, compares the raw files byte for byte and runs
 `just test` (Rust provider) and `just recovery-test` (uninstalled IPC adapter).
 The recovery-only cases stop after handoff. The live cases also start
 backends, verify committed rows after restart and inject critical I/O failures.
+`just recovery-test` builds and installs the fork's `pg_walinspect` in the
+local PG19 installation to check [consumer refusals](architecture/wal-access-paths.md#unsupported-consumers).
+It enables the service's test-only `fault-injection` feature for
+[lost replies and joint crashes](architecture/recovery.md#external-failure-tests).
+Ordinary service builds contain no crash trigger.
 
 `just test` installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete

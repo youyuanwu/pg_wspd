@@ -531,6 +531,28 @@ impl Session {
     }
 }
 
+// Test-only: die after applying a mutation but before the IPC server can
+// send its completion. No hook or filesystem probe in normal builds.
+#[cfg(feature = "fault-injection")]
+fn crash_after(op: &Operation<'_>) -> io::Result<bool> {
+    let Some(path) = std::env::var_os("PG_WSPD_TEST_CRASH_AFTER") else {
+        return Ok(false);
+    };
+    let name = match op {
+        Operation::Write { bytes, .. } if bytes.len() == pg_wspd_protocol::MAX_PAYLOAD => "chunk",
+        Operation::Flush { .. } => "flush",
+        Operation::Remove { .. } => "remove",
+        Operation::Resume { .. } => "resume",
+        Operation::Activate { .. } => "activate",
+        _ => return Ok(false),
+    };
+    match fs::read_to_string(path) {
+        Ok(armed) => Ok(armed == name),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()> {
     let directory = File::open(&target)?;
     directory.try_lock()?;
@@ -574,10 +596,17 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
             } else if let Operation::Start(start) = op {
                 Session::start(&mut current, &target, capacity, ctx.client, start)
             } else {
-                current
+                #[cfg(feature = "fault-injection")]
+                let armed = crash_after(&op)?;
+                let completion = current
                     .as_mut()
                     .ok_or_else(|| reject("no external WAL claim"))?
-                    .dispatch(&target, ctx, op)
+                    .dispatch(&target, ctx, op)?;
+                #[cfg(feature = "fault-injection")]
+                if armed && completion.deferred == 0 {
+                    std::process::exit(86);
+                }
+                Ok(completion)
             }
         })
     })

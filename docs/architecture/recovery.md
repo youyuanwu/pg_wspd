@@ -238,6 +238,34 @@ requires a new postmaster. The [fixtures](../../crates/io/tests/service/recovery
 exercise both transitions, interrupted unlink and activation, checkpoint
 reclamation of the original segment, crash redo and clean shutdown.
 
+### External failure tests
+
+The [failure fixtures](../../crates/io/tests/service/failures.rs) use real
+postmaster ownership. After an online checkpoint whose redo pointer precedes
+the checkpoint record, concurrent clients commit rows and sync the returned
+IDs to a separate file. The test kills both the postmaster and the service,
+reopens the same target, requires crash redo and compares the recovered
+rows with that file. A second clean restart must preserve them too.
+
+With the `fault-injection` build only, the test service exits after a
+selected operation succeeds but **before** sending its reply. Tests cover
+an import chunk and barrier, activation, startup `resume`, a 64 KiB live
+write chunk, commit and checkpoint barriers, and segment retirement.
+The postmaster must refuse an uncertain startup; an uncertain live write,
+flush or removal must cause `PANIC`. These fixtures disable automatic
+crash restart so the harness can inspect the stopped cluster.
+
+- Before checkpoint control-file publication, the prior redo segment must
+  still exist. After a committed removal, the new redo location must be
+  durable and the obsolete file absent.
+- The transaction whose durable flush reply was lost is present after
+  recovery even though the client received no success. Treat its outcome
+  as unknown until checked, not as permission to replay it.
+- A separate case kills the service with a backend already attached.
+  Recovery under a replacement service must retain all acknowledged rows.
+
+These are process-failure tests, not a power-loss durability proof.
+
 ### Recovery-only IPC test
 
 `just recovery-test` builds a separate, uninstalled [adapter](../../crates/core/src/external.rs)

@@ -30,6 +30,29 @@ in addition to the [page and batch dispatch](postgresql-wal-api.md#external-disp
   and prepared-transaction paths at admission **and** at runtime entry.
   `pg_ls_waldir()` continues to describe the local directory only.
 
+### Unsupported consumers
+
+The [cutover tests](../../crates/io/tests/service/recovery.rs) exercise the
+startup profile and SQL refusals on disposable PG19 clusters. Keep the
+existing PostgreSQL checks where they already prevent segment access:
+
+| Consumer | External-mode refusal |
+| --- | --- |
+| Prepared transactions | `max_prepared_transactions=0` blocks preparation before [two-phase state](../../postgres/src/backend/access/transam/twophase.c) can require a WAL read. |
+| Physical and logical slots | [Slot checks](../../postgres/src/backend/replication/slot.c) require enabled slots and at least `replica`. |
+| `REPACK (CONCURRENTLY)` | [Repack](../../postgres/src/backend/commands/repack.c) requires at least `replica` before launching a decoding worker. |
+| `pg_backup_start()` | `wal_level=minimal` fails the online backup prerequisite. WAL senders are also disabled. |
+| `pg_walinspect` | The [local page callback](../../postgres/src/backend/access/transam/xlogutils.c) raises `FEATURE_NOT_SUPPORTED` before waiting for WAL or opening a segment. |
+
+The same refusal protects the local segment-open callback and backend
+[`WALRead()`](../../postgres/src/backend/access/transam/xlogreader.c)
+before even a caller-supplied open callback runs. The frontend reader
+remains available to file tools. PG's native segment initialization, copy,
+installation, open, close, recovery read and removal helpers also refuse
+external access. Initial import has an explicit native source reader;
+startup after activation reads only the pinned service image.
+These checks do not intercept arbitrary filesystem access by extensions.
+
 ### Checkpoints, retention and recycling
 
 **Required for the first external primary.** Replaying a record does not

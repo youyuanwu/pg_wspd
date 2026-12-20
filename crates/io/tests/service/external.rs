@@ -238,6 +238,7 @@ fn service(root: &Path) -> Service {
 fn service_with_capacity(root: &Path, capacity: u64) -> Service {
     let ipc = root.join("ipc");
     let child = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
+        .env("PG_WSPD_TEST_CRASH_AFTER", root.join("crash-after"))
         .arg("external")
         .arg(root.join("target"))
         .arg("--ipc-dir")

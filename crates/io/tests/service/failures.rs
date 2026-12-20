@@ -1,0 +1,300 @@
+//! Crash and lost-completion cases on real, postmaster-owned external WAL.
+
+use std::io::{BufRead, BufReader};
+
+use pg_wspd_protocol::ProcessWatch;
+
+use super::*;
+
+const SETTINGS: &str = "pg_wspd.bootstrap=on -c restart_after_crash=off -c autovacuum=off \
+                        -c wal_buffers=128kB -c wal_writer_delay=10s";
+const CAPACITY: u64 = 16 * BASE;
+
+fn start(pg: &Postgres<'_>) {
+    owner_start(pg, SETTINGS, "cutover", false, None);
+}
+
+fn sql(pg: &Postgres<'_>, query: &str) -> String {
+    run(pg.psql().args(["-c", query]))
+}
+
+fn checkpoint(pg: &Postgres<'_>) {
+    sql(pg, "SELECT pg_switch_wal()");
+    sql(pg, "CHECKPOINT");
+    assert_eq!(
+        sql(
+            pg,
+            "SELECT redo_lsn < checkpoint_lsn FROM pg_control_checkpoint()"
+        ),
+        "t"
+    );
+}
+
+fn commit_batch(pg: &Postgres<'_>, first: i32) {
+    let mut ledger = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pg.0.join("acknowledged"))
+        .unwrap();
+    thread::scope(|scope| {
+        let workers: Vec<_> = (first..first + 4)
+            .map(|n| {
+                scope.spawn(move || sql(pg, &format!("INSERT INTO ack VALUES ({n}) RETURNING i")))
+            })
+            .collect();
+        for worker in workers {
+            writeln!(ledger, "{}", worker.join().unwrap()).unwrap();
+            ledger.sync_all().unwrap();
+        }
+    });
+    fs::File::open(pg.0).unwrap().sync_all().unwrap();
+}
+
+fn check_acks(pg: &Postgres<'_>) {
+    let ledger = fs::read_to_string(pg.0.join("acknowledged")).unwrap();
+    assert_eq!(
+        sql(pg, "SELECT i FROM ack WHERE i > 0 ORDER BY i"),
+        ledger.trim()
+    );
+    Binding::require_empty(&pg.0.join("data")).unwrap();
+}
+
+fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pg.0.join("data/postmaster.pid").exists() {
+        assert!(Instant::now() < deadline, "postmaster survived {expected}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let log = fs::read_to_string(pg.0.join("postgres.log")).unwrap();
+    let messages = &log[offset..];
+    assert!(
+        messages
+            .lines()
+            .any(|line| line.contains("PANIC") && line.contains(expected)),
+        "{messages}"
+    );
+    Binding::require_empty(&pg.0.join("data")).unwrap();
+}
+
+#[test]
+#[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
+fn lost_mutation_replies() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let armed = path.join("crash-after");
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let lost = |mut service: Service| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = service.child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(86));
+                break;
+            }
+            assert!(Instant::now() < deadline, "service did not reach the fault");
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(&armed).unwrap();
+    };
+
+    let control = fs::read(data.join("global/pg_control")).unwrap();
+    for (op, expected) in [
+        ("chunk", "pg_wspd external WAL import:"),
+        ("flush", "pg_wspd external WAL import:"),
+        ("activate", "pg_wspd external WAL import:"),
+        ("resume", "external WAL resume failed"),
+    ] {
+        let service = service_with_capacity(path, CAPACITY);
+        fs::write(&armed, op).unwrap();
+        owner_start(&pg, SETTINGS, "cutover", false, Some(expected));
+        lost(service);
+        if matches!(op, "chunk" | "flush") {
+            let pending = binding();
+            assert_eq!(pending.phase(&data).unwrap(), Conversion::Pending);
+            assert!(!pending.retired(&data).unwrap());
+            assert_eq!(fs::read(data.join("global/pg_control")).unwrap(), control);
+            for file in pending.inventory(&data).unwrap().files {
+                let bytes = fs::read(data.join("pg_wal").join(name(file.start))).unwrap();
+                assert_eq!(crc32fast::hash(&bytes), file.checksum);
+            }
+            continue;
+        }
+        assert!(path.join("target/external.active").is_file());
+        assert!(binding().retired(&data).unwrap());
+        assert_eq!(
+            binding().phase(&data).unwrap(),
+            if op == "activate" {
+                Conversion::Retiring
+            } else {
+                Conversion::Active
+            }
+        );
+    }
+
+    let mut service = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    for (i, (op, statement, panic)) in [
+        (
+            "chunk",
+            "SELECT pg_logical_emit_message(false, 'chunk', repeat('x', 350000), true)",
+            "external WAL write failed",
+        ),
+        (
+            "flush",
+            "INSERT INTO ack VALUES (0)",
+            "external WAL flush failed",
+        ),
+        ("flush", "CHECKPOINT", "external WAL flush failed"),
+        ("remove", "CHECKPOINT", "external WAL removal failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        checkpoint(&pg);
+        commit_batch(&pg, 1 + 4 * i as i32);
+        let before = binding();
+        let redo = sql(&pg, "SELECT redo_wal_file FROM pg_control_checkpoint()");
+        let segment = path.join("target/images/pg_wal").join(&redo);
+        assert!(segment.exists());
+        if statement == "CHECKPOINT" {
+            sql(&pg, "SELECT pg_switch_wal()");
+        }
+        let offset = fs::metadata(path.join("postgres.log")).unwrap().len() as usize;
+        fs::write(&armed, op).unwrap();
+        let result = pg.psql().args(["-c", statement]).output().unwrap();
+        assert!(!result.status.success(), "acknowledged a lost {op} reply");
+        wait_for_exit(&pg, offset, panic);
+        lost(service);
+        if statement == "CHECKPOINT" {
+            // A lost checkpoint flush precedes pg_control publication.
+            // A lost removal reply follows it, so only the latter can retire WAL.
+            let control = run(Command::new("pg_controldata").env("LC_ALL", "C").arg(&data));
+            let retained = control
+                .lines()
+                .find_map(|line| line.strip_prefix("Latest checkpoint's REDO WAL file:"))
+                .unwrap()
+                .trim();
+            assert_eq!(retained == redo, op == "flush");
+            assert_eq!(segment.exists(), op == "flush");
+        }
+        service = service_with_capacity(path, CAPACITY);
+        start(&pg);
+        assert_eq!(
+            binding().identity.generation,
+            before.identity.generation + 1
+        );
+        check_acks(&pg);
+        // A lost barrier acknowledgement is not proof of abort.
+        if op != "chunk" {
+            assert_eq!(sql(&pg, "SELECT count(*) FROM ack WHERE i = 0"), "1");
+        }
+    }
+
+    // Also disconnect a backend which has already attached to a live service.
+    let mut session = pg.interactive();
+    writeln!(session.stdin.as_mut().unwrap(), "SELECT 1;").unwrap();
+    let mut line = String::new();
+    BufReader::new(session.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "1");
+    let offset = fs::metadata(path.join("postgres.log")).unwrap().len() as usize;
+    service.crash();
+    writeln!(
+        session.stdin.as_mut().unwrap(),
+        "INSERT INTO ack VALUES (-1);"
+    )
+    .unwrap();
+    assert!(!session.wait_with_output().unwrap().status.success());
+    wait_for_exit(&pg, offset, "external WAL write failed");
+    let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn joint_crash_after_acknowledged_commits() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let log = path.join("postgres.log");
+    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    // Launch directly so the test owns and reaps the exact postmaster it kills.
+    let mut postmaster = Command::new("postgres")
+        .arg("-D")
+        .arg(&data)
+        .arg("-c")
+        .arg(format!("shared_preload_libraries={}", library.display()))
+        .args([
+            "-c",
+            "wal_storage_provider=pg_wspd",
+            "-c",
+            "pg_wspd.bootstrap=on",
+            "-c",
+            "autovacuum=off",
+        ])
+        .env("PG_WSPD_TEST_OWNER", "cutover")
+        .env_remove("PG_WSPD_TEST_LIVE")
+        .env_remove("PG_WSPD_TEST_HANDOFF")
+        .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")
+        .stderr(fs::File::create_new(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("ready to accept connections")
+    {
+        assert!(
+            postmaster.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    checkpoint(&pg);
+    commit_batch(&pg, 1);
+    let first = Binding::load_import(&data).unwrap().unwrap();
+    let children: Vec<_> = sql(
+        &pg,
+        "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()",
+    )
+    .lines()
+    .map(|pid| ProcessWatch::open(pid.parse().unwrap()).unwrap())
+    .collect();
+    postmaster.kill().unwrap();
+    service.crash();
+    postmaster.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while children.iter().any(|child| child.alive().unwrap()) {
+        assert!(
+            Instant::now() < deadline,
+            "old postmaster children still alive"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    Binding::require_empty(&data).unwrap();
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    let next = Binding::load_import(&data).unwrap().unwrap();
+    assert_eq!(first.identity.store_id, next.identity.store_id);
+    assert_eq!(first.identity.generation + 1, next.identity.generation);
+    let messages = fs::read_to_string(&log).unwrap();
+    assert!(messages[offset..].contains("redo starts at"));
+    assert!(!messages[offset..].contains("imported WAL records"));
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "smart", "stop"]));
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}

@@ -245,8 +245,9 @@ even with `open_sync` or `open_datasync`. A wrong completion is a `PANIC`
 before publication of shared WAL progress. The [live test](recovery.md#live-ipc-test)
 uses these callbacks without enabling the production selector.
 
-Only the checkpointer calls `oldest` and `remove`. Both return the first
-retained segment number. Zero denotes failure. For `remove`, an unchanged
+`XLogGetOldestSegno()` and checkpoint cleanup use `oldest` instead of
+scanning local files. Only the checkpointer can call `remove`. Both return
+the first retained segment number. Zero denotes failure. For `remove`, an unchanged
 bound defers cleanup; otherwise the bound must advance by exactly one.
 An ambiguous result fences the generation and causes `PANIC`, not a retry.
 

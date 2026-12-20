@@ -13,6 +13,10 @@ const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
 #[path = "live.rs"]
 mod live;
 
+#[cfg(feature = "fault-injection")]
+#[path = "failures.rs"]
+mod failures;
+
 fn lsn(pos: u64) -> String {
     format!("{:X}/{:08X}", pos >> 32, pos as u32)
 }
@@ -706,6 +710,87 @@ fn verified_import_rechecks_coverage_and_decodes_over_ipc() {
             }
         });
         assert!(injected);
+    }
+}
+
+#[test]
+#[ignore = "requires PG19 pg_walinspect and the cutover adapter; run just recovery-test"]
+fn unsupported_consumers() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let _service = service_with_capacity(path, 8 * BASE);
+    let pg = Postgres(path);
+    let start = |settings: &str, error| owner_start(&pg, settings, "cutover", false, error);
+    let incompatible = "incompatible configuration for external WAL storage";
+    for (setting, message) in [
+        ("fsync=off", incompatible),
+        ("wal_level=replica", incompatible),
+        ("max_wal_senders=1", "WAL streaming"),
+        ("max_replication_slots=1", incompatible),
+        ("max_prepared_transactions=1", incompatible),
+        ("archive_mode=on", "WAL archival cannot be enabled"),
+        ("summarize_wal=on", "WAL cannot be summarized"),
+        (
+            "sync_replication_slots=on",
+            "replication slot synchronization",
+        ),
+    ] {
+        start(&format!("pg_wspd.bootstrap=on -c {setting}"), Some(message));
+        assert!(!data.join(Binding::GUARD).exists());
+    }
+    start("pg_wspd.bootstrap=on", None);
+    run(pg.psql().args([
+        "-c",
+        "CREATE EXTENSION pg_walinspect; CREATE TABLE probe(i int PRIMARY KEY)",
+    ]));
+    for (sql, expected) in [
+        (
+            "SELECT * FROM pg_get_wal_record_info((pg_control_checkpoint()).checkpoint_lsn)",
+            "local WAL segment access is not supported with external WAL storage",
+        ),
+        (
+            "BEGIN; INSERT INTO probe VALUES (1); PREPARE TRANSACTION 'blocked'",
+            "prepared transactions are disabled",
+        ),
+        ("REPACK (CONCURRENTLY) probe", "requires \"wal_level\""),
+        (
+            "SELECT pg_backup_start('blocked', true)",
+            "WAL level not sufficient",
+        ),
+        (
+            "SELECT pg_create_physical_replication_slot('blocked')",
+            "max_replication_slots",
+        ),
+        (
+            "SELECT pg_create_logical_replication_slot('blocked', 'pgoutput')",
+            "max_replication_slots",
+        ),
+    ] {
+        let output = pg.psql().args(["-c", sql]).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(expected),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(
+        run(pg
+            .psql()
+            .args(["-c", "SELECT count(*) FROM pg_ls_waldir()"])),
+        "0"
+    );
+    run(pg.psql().args(["-c", "INSERT INTO probe VALUES (1)"]));
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    let bound = Binding::load_import(&data).unwrap().unwrap();
+    for name in ["000000010000000000000001.partial", "xlogtemp.123"] {
+        let unexpected = data.join("pg_wal").join(name);
+        fs::write(&unexpected, b"unexplained").unwrap();
+        start("pg_wspd.bootstrap=on", Some("unexpected local WAL file"));
+        assert_eq!(fs::read(&unexpected).unwrap(), b"unexplained");
+        fs::remove_file(unexpected).unwrap();
+        assert_eq!(Binding::load_import(&data).unwrap(), Some(bound));
     }
 }
 

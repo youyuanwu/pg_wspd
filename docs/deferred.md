@@ -63,7 +63,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   and the first external checkpoint read. Reject disabled bootstrap,
   invalid source WAL and a populated target. Leave the flag on across
   restarts and prove there is no reimport, including after store loss.
-- [ ] Interrupt reservation, import, flush, binding publication, segment
+- [x] Interrupt reservation, import, flush, binding publication, segment
   retirement and activation. Verify local WAL survives until the external
   copy is durable and verified. Only a matching pending transition can
   continue; native builds and mutating tools must refuse pending clusters.
@@ -72,13 +72,13 @@ staging snapshot or restoring local segments is not an intermediate step.
   provider or reject the operation before it touches local segments.
   Test with no local segments during normal operation, checkpoint, shutdown
   and crash recovery.
-- [ ] Trace [generic WAL reads](../postgres/src/backend/access/transam/xlogreader.c)
+- [x] Trace [generic WAL reads](../postgres/src/backend/access/transam/xlogreader.c)
   and [local page reads](../postgres/src/backend/access/transam/xlogutils.c).
   In particular, [two-phase transactions](../postgres/src/backend/access/transam/twophase.c)
   can read WAL during normal operation. Require `max_prepared_transactions=0`
   until supported. Check [repack](../postgres/src/backend/commands/repack_worker.c)
   and [pg_walinspect](../postgres/contrib/pg_walinspect/pg_walinspect.c) too.
-- [ ] Enforce the [external mode profile](design.md#external-mode-admission).
+- [x] Enforce the [external mode profile](design.md#external-mode-admission).
   Exercise each rejection and verify native clusters remain unaffected.
   Test that genuine capacity exhaustion fails explicitly without evicting
   required WAL.
@@ -94,7 +94,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   Reject stale generations, wrong timelines, skipped identities, active
   segments and ordinary backend requests. A duplicate must not remove the
   next segment. Verify recovery pins block deletion.
-- [ ] Interrupt PostgreSQL cleanup before and after `pg_control` publication
+- [x] Interrupt PostgreSQL cleanup before and after `pg_control` publication
   and lose the IPC reply after a committed retirement. Verify fencing and
   successful replay with the durable bound. If recycling is added, verify
   it exposes no prior bytes.
@@ -116,7 +116,7 @@ staging snapshot or restoring local segments is not an intermediate step.
 - [x] Exercise offset I/O, coverage, one-use startup tickets, cross-client
   barriers, ownership change and service loss through the standalone
   [external IPC service](architecture/ipc.md#external-service-protocol).
-- [ ] Inject a lost barrier reply after publication through external IPC
+- [x] Inject a lost barrier reply after publication through external IPC
   and verify PostgreSQL fences all clients without replaying the request.
 - [x] Run [PG19 recovery through IPC](architecture/recovery.md#recovery-only-ipc-test)
   with no local segments, including real redo from before the checkpoint,
@@ -140,7 +140,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   startup without changing the WAL bytes. Test `I < F` for a genuine
   incomplete tail and verify the first page rewrite preserves every
   earlier complete record and clears stale bytes beyond the new end.
-- [ ] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
+- [x] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
   with no local segments. Force a checkpoint whose redo precedes the
   checkpoint record, then commit **after** it. Stop immediately, restart
   against the surviving service and verify those rows. Repeat after killing
@@ -151,12 +151,13 @@ staging snapshot or restoring local segments is not an intermediate step.
   partial pages, batches over 64 KiB, switches and cross-process flush-only
   barriers under supported sync methods. Compare the recovered database
   with every acknowledged transaction; a lost reply is not proof of abort.
-- [ ] Interrupt a write between chunks, a barrier after manifest publication,
-  `resume` before reply, and the first overwrite-continuation record.
-  Crash before and after checkpoint control-file publication and during
-  redo. Verify bounded failure, no fallback or blind retry, and successful
-  recovery from the published images. No rejected generation may write.
-- [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
+- [x] [Lose replies](architecture/recovery.md#external-failure-tests) between
+  chunks, after barrier publication, after activation, during `resume` and
+  on both sides of checkpoint control-file publication. Verify recovery
+  from published images without a native fallback.
+- [ ] Interrupt redo and the first overwrite-continuation record. Verify
+  bounded failure, no blind retry, and no writes by rejected generations.
+- [x] Verify smart and fast shutdown flush the shutdown checkpoint through
   the service and restart cleanly without creating native segments.
   If a clean-shutdown marker conflicts with later WAL, verify startup
   refuses to grant write access or discard those bytes.
@@ -168,7 +169,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   A 5-second flush and a 45-second store recovery request should succeed.
   An unanswered request must expire at its own deadline despite wakeups.
   Confirmed disconnects must fail promptly without waiting for expiry.
-- [ ] Reject local segments and `.partial` files at bound-cluster startup.
+- [x] Reject local segments and `.partial` files at bound-cluster startup.
   Test refusal by the fork's [pg_rewind](../postgres/src/bin/pg_rewind/parsexlog.c),
   [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
   [pg_upgrade](../postgres/src/bin/pg_upgrade/pg_upgrade.c) before mutation.
