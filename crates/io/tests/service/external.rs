@@ -5,6 +5,9 @@ use pg_wspd_protocol::{
     load_record,
 };
 
+#[path = "recovery.rs"]
+mod recovery;
+
 use super::{
     Command, Duration, ErrorKind, Fixture, ID, Identity, Instant, MAX_PAYLOAD, Path, Service, fs,
     publish_record, thread,

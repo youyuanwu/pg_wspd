@@ -103,6 +103,11 @@ staging snapshot or restoring local segments is not an intermediate step.
   [external IPC service](architecture/ipc.md#external-service-protocol).
 - [ ] Inject a lost barrier reply after publication through external IPC
   and verify PostgreSQL fences all clients without replaying the request.
+- [x] Run [PG19 recovery through IPC](architecture/recovery.md#recovery-only-ipc-test)
+  with no local segments, including real redo from before the checkpoint,
+  partial headers and payloads, a split header, missing continuation and
+  a switch with incomplete padding. Require validated handoff before the
+  deliberate stop. Refuse gaps, corrupt records and clean-state conflicts.
 - [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
   a complete switch record but inside the padding, then crash before the
   switch finishes. PG must resume at the next segment, write a committed

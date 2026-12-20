@@ -14,7 +14,7 @@ use pg_wspd_protocol::{
 const STATUS: &str = "SELECT server_id, written_end::pg_lsn - '0/0'::pg_lsn, \
     durable_end::pg_lsn - '0/0'::pg_lsn FROM pg_wspd_ipc_status()";
 
-fn run(cmd: &mut Command) -> String {
+pub(super) fn run(cmd: &mut Command) -> String {
     let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
@@ -24,10 +24,10 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-struct Postgres<'a>(&'a Path);
+pub(super) struct Postgres<'a>(pub(super) &'a Path);
 
 impl Postgres<'_> {
-    fn ctl(&self) -> Command {
+    pub(super) fn ctl(&self) -> Command {
         let mut cmd = Command::new("pg_ctl");
         cmd.arg("-D")
             .arg(self.0.join("data"))
@@ -622,7 +622,7 @@ fn staged_reader_rejects_invalid_ipc_pages() {
 }
 
 impl Postgres<'_> {
-    fn psql(&self) -> Command {
+    pub(super) fn psql(&self) -> Command {
         let mut cmd = Command::new("psql");
         cmd.env_remove("PGHOSTADDR")
             .env("PGOPTIONS", "-c statement_timeout=6000");

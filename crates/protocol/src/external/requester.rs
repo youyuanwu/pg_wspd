@@ -2,7 +2,7 @@ use super::*;
 
 type Wait = fn(Duration) -> io::Result<()>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Handoff {
     pub binding: Binding,
     pub server: u128,

@@ -127,7 +127,7 @@ WAL. Rebuild client and service together for these additional v2 operations.
 
 ## External service protocol
 
-**Implemented standalone, not enabled in PostgreSQL.** Launch the
+**Standalone ownership, plus a [recovery-only PostgreSQL test](recovery.md#recovery-only-ipc-test).** Launch the
 [segment service](../../crates/io/src/external.rs) independently:
 
 ```sh
@@ -153,9 +153,11 @@ on subsequent claims, including the physical directories. A matching
 interrupted proposal can be reissued after owner death. A live coordinator
 can surrender its generation only to the same running service.
 
-The standalone path refuses PostgreSQL directories and staging markers.
+The standalone coordinator claim refuses PostgreSQL directories and staging markers.
 It never reads or creates a real cluster's activation guard, imports native
-WAL or retires local files. [PostgreSQL conversion](recovery.md#import-and-activation)
+WAL or retires local files. The test coordinator can pass a pinned startup
+ticket to a disposable PostgreSQL instance for reads and `resume` only.
+[PostgreSQL conversion](recovery.md#import-and-activation)
 and [checkpoint-driven removal](wal-storage.md#durable-segment-removal)
 remain separate gates. Empty synthetic snapshots must not authorize a
 PostgreSQL startup.

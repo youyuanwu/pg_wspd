@@ -129,7 +129,8 @@ accepts an incomplete-record transition yet.
 ## External segment semantics
 
 **Implemented in the [SegmentStore library](../../crates/storage/src/segments.rs)
-and [external IPC service](ipc.md#external-service-protocol), not PostgreSQL.** A handle is scoped to one
+and [external IPC service](ipc.md#external-service-protocol), with
+[recovery-only PG19 tests](recovery.md#recovery-only-ipc-test).** A handle is scoped to one
 timeline. Callers select a segment number and byte offset; PostgreSQL
 will interpret the bytes. The staging store cannot be opened as this format.
 

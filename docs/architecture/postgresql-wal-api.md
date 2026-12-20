@@ -19,13 +19,14 @@ installed headers and extension build.
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
+| Enabled | Recovery test | Use the separate [recovery-only provider](#recovery-only-provider). Stop after `resume`, before WAL insertion. |
 | Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Both builds include the [admission guard](recovery.md#external-admission-guard)
 and the postmaster-only `wal_storage_provider` selector. The default `native`
 also covers pass-through and staging. `pg_wspd` requests external storage;
-neither a missing provider nor API v3 can satisfy it. Today all external
-requests and pending or active external clusters are refused.
+neither a missing provider nor API v3 can satisfy it. The test provider
+also refuses pending or active external clusters.
 
 Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
 and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
@@ -40,7 +41,7 @@ launched service and requires no changes to child management.
 
 Recovery is the largest change: [xlogrecovery.c](../../postgres/src/backend/access/transam/xlogrecovery.c)
 preserves the failed decode position for [recovery evidence](#recovery-evidence).
-General external redo is still pending. Keep [process initialization](wal-storage.md#process-initialization)
+Keep [process initialization](wal-storage.md#process-initialization)
 and primary write dispatch small. Aim for **fewer than 500 lines added
 plus deleted in existing PostgreSQL source files** for the first milestone,
 excluding new files and generated configuration. This is a review target,
@@ -172,8 +173,8 @@ does not permit replay from the staged snapshot or change native writes.
 
 **Current bounded-snapshot helper.** Its two outcomes and exact-end
 checks apply to v3 staging and test fixtures. They cannot model a switch
-whose logical end exceeds the last flush. The [external reader](#external-dispatch-proposed)
-must use segment coverage and keep record evidence inside PostgreSQL.
+whose logical end exceeds the last flush using the flush receipt alone.
+The [external reader](#recovery-only-provider) checks segment coverage in PostgreSQL.
 
 Inside `finish_recovery` only, a provider with an independently verified
 snapshot can call `WalStorageValidateRecovery(durable_end, reader, evidence)`.
@@ -197,6 +198,28 @@ choose a new insertion point, perform redo, or modify the snapshot. The
 Rust provider accepts **only complete** evidence for the fresh checkpoint.
 See [end validation](recovery.md#validating-the-end-of-wal) for the
 distinction between the PG19 tests and enabled IPC behavior.
+
+## Recovery-only provider
+
+`RegisterWalStorageRecoveryProvider` registers a versioned table separately
+from API v3. It requires the external selector and exclusive preload
+registration. It cannot authorize writes. The [PG19 implementation](../../postgres/src/backend/access/transam/walexternal.c)
+calls `startup` for the pinned inventory, `read_page` for full physical
+pages and their coverage bitmaps, then `resume` with the snapshot ID
+and PG's recovery result. The [test adapter](recovery.md#recovery-only-ipc-test)
+must acknowledge that exact handoff. Core stops before initializing
+insertion; attempting a native write in this mode is a panic.
+
+Before redo, scan from the redo segment through the retained upper bound
+and index the written prefix and last nonzero byte per segment. This is
+linear in the recovery span, not a constant-time startup. The decoder
+gets only covered prefixes, with nonblocking page requests allowed to
+defer. Verify coverage of every decoded record before replay. A switch
+must have a complete physical header and a zero remainder, but need not
+have written the whole remainder. Reject a failed decode before the
+checkpoint, later WAL after an unexplained gap, or a conflict with a
+clean shutdown. Use the independent evidence reader on the same snapshot
+before handing off. Native and staging readers retain their original rules.
 
 ## Testing the native provider
 

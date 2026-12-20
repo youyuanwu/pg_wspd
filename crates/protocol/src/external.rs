@@ -57,7 +57,7 @@ pub struct Start {
     pub reset: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend, Serialize, Deserialize)]
 #[repr(C)]
 pub struct Snapshot {
     pub id: u64,

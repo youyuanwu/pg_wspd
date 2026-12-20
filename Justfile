@@ -36,6 +36,10 @@ provider-test:
     make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/modules/test_wal_storage" check
     make -s -j "$CARGO_BUILD_JOBS" -C "$PGRX_HOME/build/pg19/src/test/recovery" check PROVE_TESTS=t/062_wal_storage.pl
 
+recovery-test:
+    cargo build --locked -p pg_wspd --features recovery-test
+    PATH="$PGRX_HOME/pg19/bin:$PATH" cargo test --locked -p pg_wspd_io --test service external::recovery:: -- --ignored
+
 storage-test:
     cargo test --locked -p pg_wspd_storage
 
@@ -53,3 +57,4 @@ check:
     just ipc-test
     just provider-test
     just test
+    just recovery-test

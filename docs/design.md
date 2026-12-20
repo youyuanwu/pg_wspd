@@ -6,7 +6,7 @@ uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
 The [IPC service](architecture/ipc.md) owns a separate POSIX store.
 [First-start staging](architecture/recovery.md#run-the-staging-prototype) supplies the
-[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. Later restarts and crash redo use native WAL.
+[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. [External redo tests](architecture/recovery.md#recovery-only-ipc-test) stop before insertion.
 
 ## Decision
 

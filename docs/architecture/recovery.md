@@ -154,6 +154,32 @@ An existing completed binding never restores the fresh flag, even with
 reset the postmaster still validates the fixed snapshot via IPC, but
 PostgreSQL reads the current checkpoint and replays WAL from native files.
 
+### Recovery-only IPC test
+
+`just recovery-test` builds a separate, uninstalled [adapter](../../crates/core/src/external.rs)
+with the `recovery-test` feature. It exercises PostgreSQL's **actual**
+checkpoint lookup, crash replay, final record read and insertion decision.
+The [fixture](../../crates/io/tests/service/recovery.rs) uses disposable
+clusters only. It stops a native primary, seeds the external service from
+the known WAL range, withholds local segments and surrenders the writer
+generation. A standalone coordinator, not the postmaster, owns the service.
+It supplies a private one-use handoff tied to the test directory's device
+and inode. This is **not** an import or activation mechanism.
+
+The startup process verifies cluster identity and geometry, pins the
+snapshot and reads through the [recovery provider](postgresql-wal-api.md#recovery-only-provider).
+For crash cases the fixture removes a newly created test relation's file
+before recovery. PG redo must recreate it. Reading records without applying
+them would not pass. Successful cases require a confirmed IPC `resume`
+and a deliberate `FATAL` before insertion, with no new local segment.
+The test also rejects leftover local WAL, corrupted records, coverage
+gaps, nonzero switch padding and clean-state conflicts before handoff.
+
+This path modifies the disposable cluster's data and control file during
+redo. Never use it on an existing cluster. It does not enable connections,
+emit `OVERWRITE_CONTRECORD`, checkpoint after redo or demonstrate durable
+transaction recovery across a subsequent restart.
+
 ### External activation design (future)
 
 Use the [core-owned selector](#external-admission-guard) `wal_storage_provider=pg_wspd`
@@ -412,8 +438,9 @@ unexplained gap inside a promised flush or before later WAL as a normal end.
 
 Never move behind a required consistency point or discard a complete
 record. The [v3 evidence helper](postgresql-wal-api.md#recovery-evidence)
-currently rejects a logical record end beyond its supplied byte limit.
-External mode must replace that comparison with the segment checks above,
-not relax it for arbitrary records. The service needs no switch-specific
+rejects a logical record end beyond its supplied byte limit. The external
+reader supplies the coverage-derived end, extended to a switch boundary
+only after verifying the switch record and zero padding. It never passes
+the flush receipt as a general byte limit. The service needs no switch-specific
 operation or record decoder. Only later [offset writes and barriers](wal-storage.md#crash-safe-offset-writes)
 can replace an incomplete suffix or publish a new segment.

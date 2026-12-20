@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use pgrx::{PgMemoryContexts, prelude::*};
 
 mod bootstrap;
+#[cfg(feature = "recovery-test")]
+mod external;
 mod ipc;
 mod reader;
 
@@ -118,6 +120,11 @@ pub extern "C-unwind" fn _PG_init() {
     }
 
     ipc::register_settings();
+    #[cfg(feature = "recovery-test")]
+    if std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
+        external::register();
+        return;
+    }
     let provider = pg_sys::WalStorageProvider {
         api_version: pg_sys::WAL_STORAGE_API_VERSION,
         init_process: Some(ipc::init_process),

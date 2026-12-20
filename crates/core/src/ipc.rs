@@ -76,7 +76,7 @@ pub(super) fn register_settings() {
     }
 }
 
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     let path = DIRECTORY
         .get()
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.ipc_directory is required"));
@@ -164,7 +164,7 @@ pub(super) fn init_probe() -> Option<Probe> {
     })
 }
 
-fn wait(remaining: Duration) -> io::Result<()> {
+pub(super) fn wait(remaining: Duration) -> io::Result<()> {
     if !unsafe { pg_sys::IsUnderPostmaster } {
         // The postmaster has no backend latch wait set.
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
