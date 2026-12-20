@@ -7,6 +7,9 @@ use pg_wspd_storage::{SegmentStore, StoreConfig};
 
 use super::*;
 
+#[path = "readiness.rs"]
+mod readiness;
+
 const SETTINGS: &str = "pg_wspd.bootstrap=on -c restart_after_crash=off -c autovacuum=off \
                         -c wal_buffers=128kB -c wal_writer_delay=10s";
 const CAPACITY: u64 = 16 * BASE;
@@ -120,12 +123,17 @@ fn verify_second_batch_after_crash(pg: &Postgres<'_>) {
     run(pg.ctl().args(["-m", "fast", "stop"]));
 }
 
-fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
+fn wait_until_stopped(pg: &Postgres<'_>, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while pg.0.join("data/postmaster.pid").exists() {
         assert!(Instant::now() < deadline, "postmaster survived {expected}");
         thread::sleep(Duration::from_millis(10));
     }
+    Binding::require_empty(&pg.0.join("data")).unwrap();
+}
+
+fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
+    wait_until_stopped(pg, expected);
     let log = fs::read_to_string(pg.0.join("postgres.log")).unwrap();
     let messages = &log[offset..];
     assert!(
@@ -134,7 +142,6 @@ fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
             .any(|line| line.contains("PANIC") && line.contains(expected)),
         "{messages}"
     );
-    Binding::require_empty(&pg.0.join("data")).unwrap();
 }
 
 fn lost(mut service: Service) {
@@ -921,6 +928,7 @@ fn joint_crash_after_acknowledged_commits() {
             "autovacuum=off",
         ])
         .env("PG_WSPD_TEST_OWNER", "cutover")
+        .env_remove("PG_WSPD_TEST_ATTACH")
         .env_remove("PG_WSPD_TEST_LIVE")
         .env_remove("PG_WSPD_TEST_HANDOFF")
         .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")

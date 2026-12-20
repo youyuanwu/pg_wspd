@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    ffi::{c_char, c_int},
+    ffi::{CStr, c_char, c_int},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -199,24 +199,52 @@ fn wait(remaining: Duration) -> io::Result<()> {
     Ok(())
 }
 
+fn attach() {
+    if unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } != 0 {
+        pg_sys::FATAL!("external WAL attachment inside a critical section");
+    }
+    let state = state();
+    if state.fenced.load(SeqCst) {
+        pg_sys::FATAL!("external WAL generation is fenced");
+    }
+    let kind = unsafe { pg_sys::MyBackendType };
+    let role = unsafe { CStr::from_ptr(pg_sys::GetBackendTypeDesc(kind)) }.to_string_lossy();
+    let mut handoff = state.handoff;
+    let trace = std::env::var_os("PG_WSPD_TEST_ATTACH");
+    if let Some(path) = &trace {
+        let reject = fs::read_to_string(path)
+            .unwrap_or_else(|e| pg_sys::FATAL!("cannot read external WAL attach fault: {e}"));
+        if reject == role {
+            // Send a stale claim over the real port without changing shared state.
+            if handoff.binding.identity.generation <= 1 {
+                pg_sys::FATAL!("external WAL attach fault requires a previous generation");
+            }
+            handoff.binding.identity.generation -= 1;
+        }
+    }
+    let directory = ipc::directory();
+    let client = match kind {
+        pg_sys::BackendType::B_STARTUP => Client::startup(&directory, handoff, wait),
+        pg_sys::BackendType::B_CHECKPOINTER => Client::checkpointer(&directory, handoff, wait),
+        _ => Client::connect(&directory, handoff.binding.identity, handoff.server, wait),
+    }
+    .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL attach failed for {role}: {e}"));
+    unsafe { pg_sys::before_shmem_exit(Some(release), 0.into()) };
+    CLIENT.set(Some(client));
+    if trace.is_some() {
+        log!(
+            "pg_wspd external WAL ready for {role} pid {} generation {}",
+            std::process::id(),
+            handoff.binding.identity.generation
+        );
+    }
+}
+
 #[pg_guard]
 unsafe extern "C-unwind" fn init_process() {
     // The startup port pins the ticket after core has checked the local inventory.
     if unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_STARTUP {
-        let state = state();
-        if state.fenced.load(SeqCst) {
-            pg_sys::FATAL!("external WAL generation is fenced");
-        }
-        let handoff = state.handoff;
-        let directory = ipc::directory();
-        let client = if unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_CHECKPOINTER {
-            Client::checkpointer(&directory, handoff, wait)
-        } else {
-            Client::connect(&directory, handoff.binding.identity, handoff.server, wait)
-        }
-        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL attach failed: {e}"));
-        unsafe { pg_sys::before_shmem_exit(Some(release), 0.into()) };
-        CLIENT.set(Some(client));
+        attach();
     }
 }
 
@@ -225,8 +253,7 @@ unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -
     let handoff = state().handoff;
     let id = handoff.binding.identity;
     let snap = handoff.snapshot;
-    let client = Client::startup(&ipc::directory(), handoff, wait)
-        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}"));
+    attach();
     let pinned = pg_sys::WalStorageSnapshot {
         id: snap.id,
         system_id: id.system_id,
@@ -234,11 +261,7 @@ unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -
         limit: snap.next_segno * u64::from(id.segment_size),
         through: snap.through,
     };
-    unsafe {
-        pg_sys::before_shmem_exit(Some(release), 0.into());
-        snapshot.write(pinned);
-    }
-    CLIENT.set(Some(client));
+    unsafe { snapshot.write(pinned) };
     log!(
         "pg_wspd pinned external WAL snapshot {} through {} on server {}",
         pinned.id,

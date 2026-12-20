@@ -164,7 +164,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   the service and restart cleanly without creating native segments.
   If a clean-shutdown marker conflicts with later WAL, verify startup
   refuses to grant write access or discard those bytes.
-- [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
+- [x] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
 - [x] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines)

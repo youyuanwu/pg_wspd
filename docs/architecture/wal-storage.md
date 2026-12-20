@@ -338,11 +338,12 @@ Version 3 uses PG19's shared-memory initialization and a per-process
 hook for the [optional IPC probe](ipc.md#postgresql-lifecycle-probe) or
 [first-start staging](recovery.md#run-the-staging-prototype). The latter
 imports and verifies a fixed snapshot and supplies the
-[first shutdown checkpoint](recovery.md#fresh-checkpoint-startup), not live WAL. Today both require
-an independently launched service. With [managed supervision](ipc.md#managed-service-lifecycle),
-the extension registers [postmaster child hooks](postgresql-wal-api.md#postmaster-child-hooks)
-at preload and establishes service readiness before either path connects.
-In future external mode, on initial
+[first shutdown checkpoint](recovery.md#fresh-checkpoint-startup), not live WAL.
+Both paths and the [external test adapter](recovery.md#postmaster-cutover-test)
+require an independently launched service. [Managed supervision](ipc.md#managed-service-lifecycle)
+is a separate proposal.
+
+In the external adapter, on initial
 startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
 the `start` handshake under [startup IPC deadlines](ipc.md#external-ipc-deadlines)
@@ -362,7 +363,27 @@ such as startup, checkpointer and WAL writer. In external mode each WAL user mus
 the published generation, reserve bounded request buffers and wait
 resources, and register process-exit cleanup. Keep them across transaction
 boundaries. Initialization failure is `FATAL` before the process can
-generate WAL; never defer connection setup to a write callback.
+generate WAL; never defer connection setup to a write callback. Startup
+is special: its `BaseInit()` hook does not open an ordinary client. After
+core checks the local inventory, startup redeems its one-use ticket before
+the first recovery read and keeps that port through `resume`.
+
+The [readiness fixtures](../../crates/io/tests/service/readiness.rs) trace
+successful attachments by PID, role and generation, including I/O workers,
+background workers and both autovacuum roles. The adapter rejects attachment
+inside a critical section. The tests also check:
+
+- Insufficient client capacity stops the postmaster before it claims a
+  generation. A stale generation sent by startup, the checkpointer, the
+  background writer or the WAL writer produces `FATAL`, not a critical I/O
+  `PANIC`. With `restart_after_crash=off`, the test waits for postmaster
+  exit and checks the unchanged manifest before restarting. PG19 may
+  report readiness before the WAL writer attaches.
+- A rejected client backend cannot run SQL. A previously attached session
+  still writes a 350,000-byte first record using its original port. PG19's
+  per-backend statistics must show one record and buffer eviction before
+  that session commits a row. Crash replay must recover that row but not
+  the rejected connection's attempted insert.
 
 ## Critical sections and failures
 

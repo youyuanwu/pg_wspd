@@ -378,6 +378,7 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
     );
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_HANDOFF", pg.0.join("handoff"))
+        .env_remove("PG_WSPD_TEST_ATTACH")
         .env_remove("PG_WSPD_TEST_OWNER")
         .env_remove("PG_WSPD_TEST_LIVE");
     if let Some(method) = live_method {
@@ -400,6 +401,7 @@ fn owner_command(pg: &Postgres<'_>, settings: &str, mode: &str) -> Command {
     );
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_OWNER", mode)
+        .env_remove("PG_WSPD_TEST_ATTACH")
         .env_remove("PG_WSPD_TEST_HANDOFF")
         .env_remove("PG_WSPD_TEST_LIVE")
         .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")
