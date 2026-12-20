@@ -80,7 +80,18 @@ fn child(stage: &str) -> ! {
         store.file(1).unwrap().write_all_at(b"torn", 0).unwrap();
     } else {
         store.sync_dirty().unwrap();
-        if stage == "published" {
+        if stage == "slot-torn" {
+            let inactive = (snapshot.id + 1) % 2;
+            let file = open_file(&store.root.join(format!("segments.{inactive}")), false).unwrap();
+            file.write_all_at(b"partial", 16).unwrap();
+        } else if matches!(stage, "slot-synced" | "seal-torn") {
+            store.advance(snapshot.through.unwrap()).unwrap();
+            let seal = store.write_slot().unwrap();
+            if stage == "seal-torn" {
+                let file = open_file(&store.root.join("segments"), false).unwrap();
+                file.write_all_at(&seal[..32], 0).unwrap();
+            }
+        } else if stage == "published" {
             // Same logical receipt, new images. Lose the reply and leave
             // every old undo record in place.
             store.advance(snapshot.through.unwrap()).unwrap();
@@ -101,6 +112,9 @@ fn interrupted_barrier_and_repeated_undo() {
         "torn-undo",
         "torn",
         "synced",
+        "slot-torn",
+        "slot-synced",
+        "seal-torn",
         "published",
         "retire-before",
         "retire-published",
@@ -150,8 +164,11 @@ fn interrupted_barrier_and_repeated_undo() {
             store.read(1, 0, &mut data).unwrap();
             store.read(2, 0, &mut second).unwrap();
             assert_eq!(&data[..4], &[1; 4]);
-            if stage == "published" {
+            if matches!(stage, "slot-synced" | "seal-torn" | "published") {
                 assert_eq!(snapshot.id, original.id + 1);
+                let seal = fs::read(path.join("segments")).unwrap();
+                assert_eq!(seal[24..32], snapshot.id.to_le_bytes());
+                assert_eq!(seal[36..], crc32fast::hash(&seal[..36]).to_le_bytes());
                 assert_eq!(&data[4..], &[3; 9000]);
                 assert_eq!(&second, b"new");
                 let mut third = [0; 7];

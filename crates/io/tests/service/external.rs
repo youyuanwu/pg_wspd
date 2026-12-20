@@ -248,9 +248,10 @@ fn claim(role: &str) {
             assert!(checkpointer.remove(2).is_err());
             assert_eq!(early.status().unwrap().first_segno, 2);
             early.write(3, 0, b"reused", 0).unwrap();
-            fs::write("target/images/next", "block publication").unwrap();
+            fs::rename("target/images/segments", "target/images/held").unwrap();
             assert!(early.flush(2 * BASE + 9).is_err());
             assert!(startup.status().is_err());
+            fs::rename("target/images/held", "target/images/segments").unwrap();
         }
         "reclaimed" => {
             // Reopen after retirement but before a successful data barrier.
@@ -392,6 +393,8 @@ fn otlp_export() {
                 "wal.save_undo",
                 "wal.sync_dirty",
                 "wal.publish_manifest",
+                "manifest.slot_sync",
+                "manifest.seal_sync",
                 "wal.write_block",
             ] {
                 assert!(traces.contains(name), "missing {name}");

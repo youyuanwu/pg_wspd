@@ -250,8 +250,8 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 ### Crash-safe offset writes
 
 The [offset engine](../../crates/storage/src/segments/journal.rs)
-uses a `segments` manifest (`WSPDSEG3`, JSON, CRC32) separate from the
-append-store manifest. It records the device and inode of the undo file
+uses alternating `WSPDSEG4` manifest slots separate from the append-store
+manifest. Each payload records the device and inode of the undo file
 and each segment, one segment checksum per `max(wal_block_size, 4096)`
 bytes and sorted written spans. The prototype limits the serialized
 manifest to 64 MiB. Recovery
@@ -269,10 +269,10 @@ directly while it is active.
    Record new-file creation intents too. Bind each slot to the manifest
    version, checksum it and sync the journal file before changing the
    affected segment. Never replace a preimage with a later unflushed rewrite.
-3. At a barrier, sync all dirty segments and directory entries. Atomically
-   publish the next checksummed manifest with inventory, coverage, block
-   checksums and barrier receipt; sync its directory before acknowledging
-   or retiring the journal. A same-offset rewrite is dirty even if the
+3. At a barrier, sync all dirty segments and directory entries. Sync the
+   next manifest slot with inventory, coverage, block checksums and barrier
+   receipt, then sync its publication record before acknowledging or
+   reusing the journal. A same-offset rewrite is dirty even if the
    largest offset did not change. Never skip it based on LSN equality.
 4. On restart or ownership change, reconcile before granting any reads.
    With the old manifest, restore protected blocks and undo only journaled
@@ -290,12 +290,48 @@ The prototype syncs individual undo records and scans all retained images
 on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
 exercise process death and interrupted rollback, not hardware power loss.
 
+### Alternating manifest slots
+
+`WSPDSEG4` requires a fresh disposable cluster and an empty target.
+`WSPDSEG2` and `WSPDSEG3` are rejected before reconciliation; there is
+no upgrade path. Creation allocates `segments.0` and `segments.1` in
+64 KiB extents, initializes the first snapshot in slot 1, and syncs the
+files and their parent directory. Each slot can grow independently to
+64 MiB. Its 8-byte header holds the little-endian JSON length and CRC32.
+Bytes left over from a longer previous payload are not part of the record.
+
+For snapshot `N`, overwrite slot `N % 2` and `fdatasync` it. Only then
+overwrite and `fdatasync` the 40-byte publication record (`segments`).
+It contains `WSPDSEG4`, the 128-bit store ID, 64-bit snapshot ID, payload
+CRC32 and record CRC32. This record is a durable **lower bound**, not
+permission to fall back to whichever slot still parses. No rename or
+store directory sync is needed per data barrier. The independent retention
+record still uses atomic rename and directory sync.
+
+On open or ownership reset, stabilize both slot files before replay.
+Validate each complete payload's configuration, slot parity and inventory.
+Two valid slots must have consecutive IDs and the same undo file identity.
+
+- If the next write was interrupted and its slot fails checksum validation,
+  the remaining slot must match the publication record exactly. Losing the
+  acknowledged slot is fatal, even if undo could reconstruct the older one.
+- A complete next payload can survive without an acknowledgement. Its WAL
+  was synced before the payload write, so advance the publication record
+  before reconciling undo. Never select by WAL position: a rewrite can
+  change the image without changing the receipt.
+- A torn publication record is repairable only with both consecutive
+  slots intact, a failed record checksum, and bytes consistent with a mix
+  of those two records. A valid but unrelated record is rejected.
+
+Recovery syncs the selected publication record before touching undo. As
+before, verify every retained segment before permitting reads. The
+[matched comparison](../benchmarks.md#alternating-manifest-slots) measures
+the change in publication cost, not power-loss behavior.
+
 ### Reusable undo journal
 
-`WSPDSEG3` requires a single [undo file](../../crates/storage/src/segments/undo.rs)
-named `undo`. The old `WSPDSEG2` format used a directory of that name.
-Opening the old format fails before reconciliation. There is no conversion:
-use a new empty target and a fresh disposable cluster.
+The store uses a single [undo file](../../crates/storage/src/segments/undo.rs)
+named `undo` for both preimages and creation intents.
 
 Creation preallocates 1 MiB with `posix_fallocate` and syncs the file and
 its parent before publishing the initial manifest. The file grows in 1 MiB
@@ -309,7 +345,7 @@ segment needs just its creation intent. Budget up to twice the whole-segment
 capacity for the journal **in addition to** the segment files.
 
 The writer appends slots from index zero and syncs each before mutation.
-Only after the next manifest and its parent directory are durable can it
+Only after the next manifest slot and publication record are durable can it
 reset the in-memory cursor. No undo files are renamed, unlinked or truncated
 on the live flush path. A shorter subsequent batch can leave older slots,
 including records for retired segments. These are not retained WAL and are

@@ -4,14 +4,11 @@ use std::{
     collections::BTreeSet,
     fs::{File, Metadata},
     io,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt},
-    },
+    os::unix::fs::{FileExt, MetadataExt},
     path::Path,
 };
 
-use super::{SegmentStore, StoreConfig, corrupt, open_file, read_exact};
+use super::{SegmentStore, StoreConfig, corrupt, open_file, read_exact, reserve};
 use crate::remove_if_present;
 
 const HEADER: usize = 44;
@@ -22,19 +19,9 @@ pub(super) fn stride(config: StoreConfig) -> u64 {
     2 * u64::from(config.block_size.max(4096))
 }
 
-fn reserve(file: &File, offset: u64) -> io::Result<()> {
-    let offset = i64::try_from(offset).map_err(|_| corrupt("WAL undo offset overflow"))?;
-    // posix_fallocate returns the error number directly, not through errno.
-    let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), offset, EXTENT as i64) };
-    if error != 0 {
-        return Err(io::Error::from_raw_os_error(error));
-    }
-    Ok(())
-}
-
 pub(super) fn create(root: &Path) -> io::Result<Metadata> {
     let file = open_file(&root.join("undo"), true)?;
-    reserve(&file, 0)?;
+    reserve(&file, 0, EXTENT)?;
     file.sync_all()?;
     file.metadata()
 }
@@ -72,7 +59,7 @@ impl SegmentStore {
                     "WAL undo capacity exhausted",
                 ));
             }
-            reserve(&file, offset)?;
+            reserve(&file, offset, EXTENT)?;
         }
 
         let mut bytes = Vec::with_capacity(HEADER + self.unit() as usize + 4);

@@ -74,7 +74,7 @@ fn expect_panic(pg: &Postgres<'_>, case: &str) {
             (64, "external WAL write failed")
         }
         "failure" => {
-            fs::write("target/images/next", "block manifest publication").unwrap();
+            fs::rename("target/images/segments", "target/images/held").unwrap();
             (64, "external WAL flush failed")
         }
         _ => unreachable!(),
@@ -104,6 +104,9 @@ fn expect_panic(pg: &Postgres<'_>, case: &str) {
             .any(|line| line.contains("PANIC") && line.contains(expected)),
         "{log}"
     );
+    if case == "failure" {
+        fs::rename("target/images/held", "target/images/segments").unwrap();
+    }
     no_local_segments();
 }
 

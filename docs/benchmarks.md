@@ -311,3 +311,33 @@ the measured window. Both synced 3,109 undo records. The new file removed
 all 3,109 undo directory syncs, 3,109 renames and 3,109 unlinks. The
 3,072 manifest renames and their directory syncs remained. This is a
 single-client insert comparison, not a new full-matrix baseline.
+
+### Alternating manifest slots
+
+Three alternating `diagnose` pairs compared `b091f2e` with
+[preallocated manifest slots](architecture/wal-storage.md#alternating-manifest-slots).
+Only the optimized service binary changed. The SDK was disabled. Each
+fresh single-client cluster ran 128 warmup and 3,072 measured inserts,
+generating 302,643 measured WAL bytes and 3,072 snapshot advances.
+All 18,432 measured transactions and six restart checks passed.
+
+| Median per run | Rename (`WSPDSEG3`) | Slots (`WSPDSEG4`) |
+| --- | ---: | ---: |
+| TPS | 70.81 | 97.43 |
+| Transaction p50 (ms) | 14.00 | 9.81 |
+| Transaction p95 (ms) | 16.18 | 12.86 |
+| Transaction p99 (ms) | 18.29 | 14.06 |
+| Mean WAL write (ms) | 3.93 | 3.95 |
+| Mean WAL flush (ms) | 10.01 | 6.22 |
+| Server CPU (s) | 3.10 | 2.50 |
+
+Median throughput rose **37.6%** (paired gains 34.0-39.0%). Mean flush
+time fell 37.8% while write time was nearly unchanged. These are paired
+results for this workload, not a comparison with a different day's baseline.
+
+Separate syscall traces showed **15,397 syncs in both cases**. Instead of
+3,072 temporary-file syncs, renames and store-directory syncs, the service
+issued 3,072 slot `fdatasync` calls, each followed by a publication record
+`fdatasync`. Each slot was used 1,536 times. The measured window contained
+no store renames. The `manifest.slot_sync` and `manifest.seal_sync` spans
+inside `wal.publish_manifest` distinguish the two barriers in OTLP traces.

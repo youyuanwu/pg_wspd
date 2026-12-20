@@ -169,11 +169,12 @@ fn surviving_engine_recovers_under_lock_and_fences_failed_publication() {
 
     store.resume(published.id, START + 512).unwrap();
     store.write(5, 512, b"tail", 508).unwrap();
-    fs::write(path.join("next"), "prevent manifest publication").unwrap();
+    fs::rename(path.join("segments"), path.join("held")).unwrap();
     assert!(store.flush(START + 516).is_err());
     assert!(store.snapshot().is_err());
     assert!(store.recover().is_err());
     drop(store);
+    fs::rename(path.join("held"), path.join("segments")).unwrap();
     let mut store = SegmentStore::open(&path, config).unwrap();
     assert_eq!(store.snapshot().unwrap(), published);
     store.read(5, 0, &mut buf).unwrap();
@@ -187,13 +188,99 @@ fn legacy_segment_manifest_is_rejected_before_reconciliation() {
     fs::create_dir(&path).unwrap();
     fs::create_dir(path.join("undo")).unwrap();
     fs::write(path.join("undo/next"), b"pending").unwrap();
-    let mut bytes = b"WSPDSEG2{}".to_vec();
-    bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-    fs::write(path.join("segments"), bytes).unwrap();
-    let error = SegmentStore::open(&path, CONFIG).err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert!(error.to_string().contains("WSPDSEG2"));
+    for magic in ["WSPDSEG2", "WSPDSEG3"] {
+        let mut bytes = magic.as_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        fs::write(path.join("segments"), bytes).unwrap();
+        let error = SegmentStore::open(&path, CONFIG).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(magic));
+    }
     assert_eq!(fs::read(path.join("undo/next")).unwrap(), b"pending");
+}
+
+#[test]
+fn damaged_published_slot_cannot_roll_back_an_acknowledged_flush() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.flush(START + 3).unwrap();
+    store.write(5, 3, b"ack", 0).unwrap();
+    let ack = store.flush(START + 6).unwrap();
+    drop(store);
+
+    // The prior manifest and undo would reconstruct a valid but stale image.
+    let active = path.join(format!("segments.{}", ack.id % 2));
+    File::options()
+        .write(true)
+        .open(active)
+        .unwrap()
+        .write_all_at(b"damaged", 16)
+        .unwrap();
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    let mut bytes = [0; 6];
+    File::open(path.join(FIRST))
+        .unwrap()
+        .read_exact_at(&mut bytes, 0)
+        .unwrap();
+    assert_eq!(&bytes, b"walack");
+}
+
+#[test]
+fn stale_publication_record_cannot_authorize_unrelated_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    let first = fs::read(path.join("segments")).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.flush(START + 1).unwrap();
+    store.flush(START + 3).unwrap();
+    drop(store);
+    // Both slots are intact, but neither corresponds to the valid old seal.
+    fs::write(path.join("segments"), &first).unwrap();
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(path.join("segments")).unwrap(), first);
+}
+
+#[test]
+fn both_manifest_slots_grow_in_place_and_survive_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let size = 32 << 20;
+    let config = StoreConfig {
+        segment_size: size as u32,
+        block_size: 4096,
+        start_lsn: size,
+        capacity_bytes: size,
+        ..CONFIG
+    };
+    let mut store = SegmentStore::create(&path, config).unwrap();
+    let slots = || ["segments.0", "segments.1"].map(|name| fs::metadata(path.join(name)).unwrap());
+    let initial = slots();
+    store.resume(store.snapshot().unwrap().id, size).unwrap();
+    for offset in 0..3 {
+        store.write(1, offset, b"x", 0).unwrap();
+        store.flush(size + u64::from(offset) + 1).unwrap();
+    }
+    for (before, after) in initial.iter().zip(slots()) {
+        assert_eq!(before.ino(), after.ino());
+        assert!(after.len() > before.len());
+    }
+    drop(store);
+    let mut store = SegmentStore::open(&path, config).unwrap();
+    let mut data = [0; 3];
+    store.read(1, 0, &mut data).unwrap();
+    assert_eq!(&data, b"xxx");
 }
 
 #[test]

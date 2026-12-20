@@ -6,7 +6,10 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind},
     ops::Range,
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -98,6 +101,17 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
 }
 
+fn reserve(file: &File, offset: u64, length: u64) -> io::Result<()> {
+    let offset = i64::try_from(offset).map_err(|_| corrupt("WAL file offset overflow"))?;
+    let length = i64::try_from(length).map_err(|_| corrupt("WAL file length overflow"))?;
+    // posix_fallocate returns the error number directly, not through errno.
+    let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), offset, length) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
 impl SegmentStore {
     fn validate(config: StoreConfig) -> io::Result<()> {
         config.validate()?;
@@ -133,7 +147,7 @@ impl SegmentStore {
         };
         let store = Self::new(root, directory, manifest);
         store.publish_retention(first)?;
-        store.publish()?;
+        store.init_manifest()?;
         Ok(store)
     }
 

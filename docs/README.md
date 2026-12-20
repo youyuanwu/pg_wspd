@@ -37,11 +37,11 @@ after a checkpoint. See the
 [acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
 Do not remove native WAL or use a staged target for crash recovery.
 
-The test-only external segment store now uses a
-[reusable undo file](architecture/wal-storage.md#reusable-undo-journal).
-`WSPDSEG2` stores are incompatible with `WSPDSEG3`. Use a fresh disposable
-cluster and a new empty target, not an in-place upgrade. The append and
-staging formats are unchanged.
+The test-only external segment store uses [alternating manifest slots](architecture/wal-storage.md#alternating-manifest-slots)
+and a [reusable undo file](architecture/wal-storage.md#reusable-undo-journal).
+`WSPDSEG4` requires a fresh disposable cluster and a new empty target.
+Older segment formats are rejected, not upgraded. The append and staging
+formats are unchanged.
 
 | Question | Document |
 | --- | --- |
