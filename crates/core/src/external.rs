@@ -7,7 +7,7 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
     time::Duration,
 };
 
@@ -29,6 +29,37 @@ pub(super) struct State {
     crash_replay_at: Option<u64>,
     writable: AtomicBool,
     fenced: AtomicBool,
+    io: WriteStats,
+}
+
+#[derive(Default)]
+struct WriteStats {
+    rewrites: AtomicI64,
+    split_batches: AtomicI64,
+    backend_end: AtomicU64,
+    writer_barriers: AtomicI64,
+}
+
+#[pg_extern]
+fn pg_wspd_test_background_flush() -> bool {
+    unsafe { pg_sys::XLogBackgroundFlush() }
+}
+
+#[pg_extern]
+fn pg_wspd_test_io() -> TableIterator<
+    'static,
+    (
+        name!(rewrites, i64),
+        name!(split_batches, i64),
+        name!(writer_barriers, i64),
+    ),
+> {
+    let io = &state().io;
+    TableIterator::once((
+        io.rewrites.load(SeqCst),
+        io.split_batches.load(SeqCst),
+        io.writer_barriers.load(SeqCst),
+    ))
 }
 
 fn state() -> &'static State {
@@ -108,6 +139,7 @@ pub(super) fn init() -> State {
         crash_replay_at,
         writable: AtomicBool::new(false),
         fenced: AtomicBool::new(false),
+        io: WriteStats::default(),
     }
 }
 
@@ -306,6 +338,18 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
             client.write(request.segno, offset, part, suffix)?;
             offset += part.len() as u32;
         }
+        let io = &state().io;
+        if request.start_lsn > request.end_lsn - stable as u64 {
+            io.rewrites.fetch_add(1, SeqCst);
+        }
+        if stable > MAX_PAYLOAD {
+            io.split_batches.fetch_add(1, SeqCst);
+        }
+        // WALWriteLock serializes these callbacks. Any intervening write
+        // by the WAL writer itself disqualifies a flush-only observation.
+        let backend = unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_BACKEND;
+        io.backend_end
+            .store(if backend { request.end_lsn } else { 0 }, SeqCst);
         Ok(stable)
     })
     .unwrap_or(0)
@@ -313,7 +357,15 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
 
 #[pg_guard]
 unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
-    critical(|client| client.flush(through)).map_or(0, |snapshot| snapshot.through)
+    critical(|client| client.flush(through)).map_or(0, |snapshot| {
+        let io = &state().io;
+        if io.backend_end.swap(0, SeqCst) == snapshot.through
+            && unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_WAL_WRITER
+        {
+            io.writer_barriers.fetch_add(1, SeqCst);
+        }
+        snapshot.through
+    })
 }
 
 #[pg_guard]

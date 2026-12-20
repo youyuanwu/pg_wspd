@@ -291,6 +291,29 @@ The fixtures also interrupt recovery itself on converted clusters:
 
 These are process-failure tests, not a power-loss durability proof.
 
+### Group commit and flush-only barriers
+
+The [cutover workload](../../crates/io/tests/service/failures.rs) runs with
+`synchronous_commit=on` for every `wal_sync_method` listed by PG19 in
+`pg_settings`. An independent IPC client observes published snapshots.
+Only the uninstalled [test adapter](../../crates/core/src/external.rs)
+provides the SQL probes used in this disposable cluster.
+
+- After a checkpoint, four concurrent inserts must need fewer than four
+  new service snapshots. The final receipt must match PostgreSQL's insert
+  and flush positions. The test also checks for a partial-page rewrite.
+- In one backend, run PG19's `XLogBackgroundFlush()` twice with new WAL
+  between calls. The first pass flushes; the second writes complete pages
+  below the time and size thresholds. Verify that write is ahead of flush,
+  then reload `wal_writer_flush_after=0` to wake the WAL writer. Require
+  exactly one new snapshot through the backend's write end. The adapter
+  counts a WAL writer barrier only if no intervening write or flush occurred.
+- Switch segments to align the 128 KiB WAL ring. A 96,000-byte message
+  must split a batch across IPC requests. A 350,000-byte message must
+  cause buffer eviction, measured by `pg_stat_wal.wal_buffers_full`.
+  Commit four more rows, stop PostgreSQL immediately and kill the service.
+  After each restart compare all rows to the separately synced client log.
+
 ### Incomplete versus corrupt WAL
 
 Two [converted-cluster tests](../../crates/io/tests/service/failures.rs)

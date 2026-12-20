@@ -366,11 +366,14 @@ fn exercise(case: &str, live: bool) {
     }
 }
 
+fn test_library() -> std::path::PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so")
+}
+
 fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process::Output {
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
     let mut options = format!(
         "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c pg_wspd.ipc_directory={}",
-        library.display(),
+        test_library().display(),
         pg.0.join("ipc").display()
     );
     let mut cmd = pg.ctl();
@@ -391,10 +394,9 @@ fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
 }
 
 fn owner_command(pg: &Postgres<'_>, settings: &str, mode: &str) -> Command {
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
     let options = format!(
         "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
-        library.display()
+        test_library().display()
     );
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_OWNER", mode)

@@ -62,6 +62,26 @@ fn insert_lsn(pg: &Postgres<'_>) -> u64 {
         .unwrap()
 }
 
+fn flush_lsn(pg: &Postgres<'_>) -> u64 {
+    sql(pg, "SELECT pg_current_wal_flush_lsn() - '0/0'")
+        .parse()
+        .unwrap()
+}
+
+fn pinned_server(pg: &Postgres<'_>) -> u128 {
+    fs::read_to_string(pg.0.join("postgres.log"))
+        .unwrap()
+        .lines()
+        .rev()
+        .find(|line| line.contains("pg_wspd pinned external WAL snapshot"))
+        .unwrap()
+        .rsplit_once(" on server ")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap()
+}
+
 fn commit_batch(pg: &Postgres<'_>, first: i32) {
     let mut ledger = fs::OpenOptions::new()
         .create(true)
@@ -270,9 +290,7 @@ fn crash_during_redo() {
     let log = path.join("postgres.log");
     start(&pg);
     seed_commits(&pg);
-    let target: u64 = sql(&pg, "SELECT pg_current_wal_flush_lsn() - '0/0'")
-        .parse()
-        .unwrap();
+    let target = flush_lsn(&pg);
     // Force another page read after the first batch has been applied but
     // before replay reaches the second batch.
     sql(
@@ -281,16 +299,7 @@ fn crash_during_redo() {
     );
     commit_batch(&pg, 5);
     let before = binding();
-    let server = fs::read_to_string(&log)
-        .unwrap()
-        .lines()
-        .find(|line| line.contains("pg_wspd pinned external WAL snapshot"))
-        .unwrap()
-        .rsplit_once(" on server ")
-        .unwrap()
-        .1
-        .parse()
-        .unwrap();
+    let server = pinned_server(&pg);
     let ipc = path.join("ipc");
     let mut stale = Client::connect(&ipc, before.identity, server, wait).unwrap();
     let snapshot = stale.status().unwrap();
@@ -733,6 +742,157 @@ fn corrupt_record_before_acknowledged_commits() {
     Binding::require_empty(&data).unwrap();
 }
 
+fn check_writer_barrier(pg: &Postgres<'_>, observer: &mut Client, method: &str) {
+    let barriers = || {
+        sql(pg, "SELECT writer_barriers FROM test_io()")
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = barriers();
+    let initial = flush_lsn(pg);
+    // PG19's first background pass flushes. In the same backend the
+    // second pass is below both thresholds and only writes full pages.
+    sql(
+        pg,
+        "SELECT pg_logical_emit_message(false, 'pass', repeat('x', 16000), false);
+         SELECT background_flush();
+         SELECT pg_logical_emit_message(false, 'pass', repeat('x', 16000), false);
+         SELECT background_flush()",
+    );
+    let written: u64 = sql(pg, "SELECT pg_current_wal_lsn() - '0/0'")
+        .parse()
+        .unwrap();
+    let pending = observer.status().unwrap();
+    assert!(
+        initial < pending.through && pending.through < written,
+        "{method}: {pending:?}, write {written}"
+    );
+    assert_eq!(pending.through, flush_lsn(pg));
+    assert_eq!(written, insert_lsn(pg) / 8192 * 8192);
+
+    // SIGHUP wakes the real WAL writer. There is no later complete
+    // page to write, so it must issue a flush-only request.
+    sql(pg, "ALTER SYSTEM SET wal_writer_flush_after = 0");
+    run(pg.ctl().arg("reload"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while flush_lsn(pg) < written {
+        assert!(
+            Instant::now() < deadline,
+            "{method}: WAL writer did not flush"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let flushed = observer.status().unwrap();
+    assert_eq!(flushed.through, written);
+    assert_eq!(flushed.id, pending.id + 1);
+    assert_eq!(barriers(), before + 1, "{method}");
+    sql(pg, "ALTER SYSTEM RESET wal_writer_flush_after");
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn group_commit_and_flush_only_barriers() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let mut service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    start(&pg);
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    sql(
+        &pg,
+        &format!(
+            "CREATE FUNCTION test_io() RETURNS TABLE
+             (rewrites bigint, split_batches bigint, writer_barriers bigint)
+             AS '{0}', 'pg_wspd_test_io_wrapper' LANGUAGE C STRICT;
+             CREATE FUNCTION background_flush() RETURNS boolean
+             AS '{0}', 'pg_wspd_test_background_flush_wrapper' LANGUAGE C STRICT",
+            test_library().display()
+        ),
+    );
+    let methods = sql(
+        &pg,
+        "SELECT unnest(enumvals) FROM pg_settings WHERE name = 'wal_sync_method'",
+    );
+    assert!(!methods.is_empty());
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+
+    let count = |query| sql(&pg, query).parse::<u64>().unwrap();
+    for (i, method) in methods.lines().enumerate() {
+        let settings = format!(
+            "{SETTINGS} -c wal_sync_method={method} -c synchronous_commit=on \
+             -c commit_delay=100000 -c commit_siblings=0"
+        );
+        owner_start(&pg, &settings, "cutover", false, None);
+        assert_eq!(sql(&pg, "SHOW wal_sync_method"), method);
+        assert_eq!(sql(&pg, "SHOW synchronous_commit"), "on");
+        if i > 0 {
+            check_acks(&pg);
+        }
+        let binding = Binding::load_import(&path.join("data")).unwrap().unwrap();
+        let mut observer = Client::connect(
+            &path.join("ipc"),
+            binding.identity,
+            pinned_server(&pg),
+            wait,
+        )
+        .unwrap();
+        checkpoint(&pg);
+        let rewrites = count("SELECT rewrites FROM test_io()");
+        let first = 1 + 8 * i as i32;
+        let prior = observer.status().unwrap();
+        commit_batch(&pg, first);
+        // Four independent commit records, fewer than four publications:
+        // at least two commits were covered by the same service barrier.
+        let group = observer.status().unwrap();
+        assert!(
+            (1..4).contains(&(group.id - prior.id)),
+            "{method}: {prior:?} -> {group:?}"
+        );
+        assert_eq!(group.through, insert_lsn(&pg), "{method}");
+        assert_eq!(group.through, flush_lsn(&pg), "{method}");
+        assert!(
+            count("SELECT rewrites FROM test_io()") > rewrites,
+            "{method}"
+        );
+        check_writer_barrier(&pg, &mut observer, method);
+
+        // A switch aligns the 128 KiB ring. The first batch must split at
+        // 64 KiB; the next record forces eviction while insertion is active.
+        sql(&pg, "SELECT pg_switch_wal()");
+        let splits = count("SELECT split_batches FROM test_io()");
+        sql(
+            &pg,
+            "SELECT pg_logical_emit_message(false, 'batch', repeat('x', 96000), true)",
+        );
+        assert!(
+            count("SELECT split_batches FROM test_io()") > splits,
+            "{method}"
+        );
+        let evictions = count("SELECT wal_buffers_full FROM pg_stat_wal");
+        sql(
+            &pg,
+            "SELECT pg_logical_emit_message(false, 'batch', repeat('x', 350000), true)",
+        );
+        commit_batch(&pg, first + 4);
+        assert!(
+            count("SELECT wal_buffers_full FROM pg_stat_wal") > evictions,
+            "{method}"
+        );
+        let durable = observer.status().unwrap();
+        assert_eq!(durable.through, insert_lsn(&pg), "{method}");
+        assert_eq!(durable.through, flush_lsn(&pg), "{method}");
+        assert!(durable.next_segno > group.next_segno);
+        run(pg.ctl().args(["-m", "immediate", "stop"]));
+        drop(observer);
+        service.crash();
+        service = service_with_capacity(path, CAPACITY);
+    }
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
 #[test]
 #[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
 fn joint_crash_after_acknowledged_commits() {
@@ -743,13 +903,15 @@ fn joint_crash_after_acknowledged_commits() {
     let pg = Postgres(path);
     let data = path.join("data");
     let log = path.join("postgres.log");
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
     // Launch directly so the test owns and reaps the exact postmaster it kills.
     let mut postmaster = Command::new("postgres")
         .arg("-D")
         .arg(&data)
         .arg("-c")
-        .arg(format!("shared_preload_libraries={}", library.display()))
+        .arg(format!(
+            "shared_preload_libraries={}",
+            test_library().display()
+        ))
         .args([
             "-c",
             "wal_storage_provider=pg_wspd",

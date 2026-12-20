@@ -148,8 +148,9 @@ staging snapshot or restoring local segments is not an intermediate step.
   against the surviving service and verify those rows. Repeat after killing
   both processes. Observe IPC checkpoint, redo and final-page reads from
   the new generation, with no second import or local WAL reads.
-- [ ] Record successful synchronous commits in a separate durable client
-  log. Exercise concurrent group commits, WAL buffer eviction, rewrites of
+- [x] Record successful synchronous commits in a separate durable client
+  log. Exercise [group commits](architecture/recovery.md#group-commit-and-flush-only-barriers),
+  WAL buffer eviction, rewrites of
   partial pages, batches over 64 KiB, switches and cross-process flush-only
   barriers under supported sync methods. Compare the recovered database
   with every acknowledged transaction; a lost reply is not proof of abort.
