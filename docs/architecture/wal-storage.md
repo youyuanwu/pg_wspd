@@ -269,7 +269,8 @@ directly while it is active.
    Record new-file creation intents too. Bind each undo batch to the manifest
    version and sync the journal file before changing any affected block.
    Never replace a preimage with a later unflushed rewrite.
-3. At a barrier, sync all dirty segments and directory entries. Sync the
+3. At a barrier, sync all dirty segments. If any segment is new, sync
+   `pg_wal` once after those files and before manifest publication. Sync the
    next manifest slot with inventory, coverage, block checksums and barrier
    receipt, then sync its publication record before acknowledging or
    reusing the journal. A same-offset rewrite is dirty even if the
@@ -295,7 +296,10 @@ allocated journal and segments already in the published inventory. This
 persists data and the mappings needed to read it, including newly written
 sparse blocks. Recovery does not depend on inode timestamps. The service
 still uses `fsync` on undo creation and growth, on each new segment's
-first barrier, on restored segment data and on directories. The
+first barrier, on restored segment data and on changed directories.
+Existing-file rewrites and receipt-only advances still open `pg_wal`
+without following symlinks but skip its `fsync`: they change no names.
+Retirement and recovery retain their own directory syncs. The
 [matched comparison](../benchmarks.md#data-sync-for-existing-files)
 changes the sync method, not the number or order of barriers.
 

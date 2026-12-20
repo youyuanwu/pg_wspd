@@ -518,6 +518,7 @@ impl SegmentStore {
     )]
     fn sync_dirty(&self) -> io::Result<()> {
         let mut buf = vec![0; self.unit() as usize];
+        let mut created = false;
         let mut iter = self.dirty.iter().copied().peekable();
         while let Some(&lsn) = iter.peek() {
             let segno = lsn / self.size();
@@ -526,12 +527,17 @@ impl SegmentStore {
             while let Some(pos) = iter.next_if(|&pos| pos / self.size() == segno) {
                 self.block(&file, index, (pos % self.size()) as u32, &mut buf)?;
             }
-            sync_file(&file, segno >= self.manifest.snapshot.next_segno)?;
+            let new_segment = segno >= self.manifest.snapshot.next_segno;
+            sync_file(&file, new_segment)?;
+            created |= new_segment;
         }
-        wal_io!(
-            "directory.sync",
-            open_directory(&self.root.join("pg_wal"))?.sync_all()
-        )
+        // Still reject a missing or symlinked directory on every publication.
+        // Retirement synchronizes its own unlink before releasing capacity.
+        let wal = open_directory(&self.root.join("pg_wal"))?;
+        if created {
+            wal_io!("directory.sync", wal.sync_all())?;
+        }
+        Ok(())
     }
 
     fn advance(&mut self, through: u64) -> io::Result<()> {

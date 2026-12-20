@@ -33,7 +33,8 @@ do not establish power-loss durability or authorize production use.
   [WSPDSEG4 comparison](benchmarks.md#wspdseg4-comparison-2026-12-20),
   [batched recovery reads](benchmarks.md#batched-recovery-reads),
   [targeted IPC wakeups](benchmarks.md#targeted-ipc-wakeups),
-  [batched undo synchronization](benchmarks.md#batched-undo-synchronization)
+  [batched undo synchronization](benchmarks.md#batched-undo-synchronization),
+  [scoped WAL directory syncs](benchmarks.md#sync-the-wal-directory-only-for-new-segments)
   and [original service-side sync breakdown](benchmarks.md#single-client-trace-results).
   Add commit-only, lock, isolated IPC and crash-redo measurements.
 - [ ] **Decide whether to enable production activation.** Review the

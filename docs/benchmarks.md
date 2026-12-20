@@ -524,3 +524,33 @@ only the release service changed. All 18,432 single-client inserts and
 six restart checks passed, with 3,072 WAL writes and flushes per run.
 Median TPS was 149.67 versus 151.55 (paired changes -0.9% to +4.0%).
 The single-row workload showed no consistent throughput improvement.
+
+### Sync the WAL directory only for new segments
+
+Three alternating `diagnose` pairs compared `e3bf5ad` with
+[scoped directory synchronization](architecture/wal-storage.md#crash-safe-offset-writes).
+Only the release service binary differed. Telemetry was off. All 18,432
+measured single-client inserts and six restart checks passed. Each run
+wrote 302,643 WAL bytes and advanced the snapshot 3,072 times.
+
+| Median per run | Every barrier | New segments only |
+| --- | ---: | ---: |
+| TPS | 150.02 | 212.16 |
+| Transaction p50 (ms) | 6.47 | 4.53 |
+| Transaction p95 (ms) | 7.80 | 5.87 |
+| Transaction p99 (ms) | 9.83 | 7.63 |
+| Mean WAL write (ms) | 1.19 | 1.19 |
+| Mean WAL flush (ms) | 5.37 | 3.42 |
+| Server CPU (s) | 1.96 | 1.81 |
+
+Median throughput rose **41.4%** (paired gains 38.8-47.5%). Mean WAL
+flush time fell **36.3%**. This measures the whole change on this ext4
+host, not the duration of an isolated directory `fsync`.
+
+Separate syscall traces showed 15,360 versus 12,288 store syncs in the
+measured window. Removing exactly 3,072 `pg_wal` directory syncs from
+the control left identical ordered syncs of the undo file, WAL segment,
+manifest slot and publication record. Both traces showed the initial
+segment and its directory synced before the slot and publication record.
+The measured inserts stayed within that segment. Segment creation,
+retirement and recovery still require directory durability.

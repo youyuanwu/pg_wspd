@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pg_wspd_protocol::{
@@ -49,6 +49,40 @@ struct WriteStats {
 #[pg_extern]
 fn pg_wspd_test_background_flush() -> bool {
     unsafe { pg_sys::XLogBackgroundFlush() }
+}
+
+// In a second backend, stop the switch inserter from recycling more buffers
+// after its first eviction. The WAL writer can still acquire WALWriteLock
+// and flush the completed pages. Never wait indefinitely if the fault misses.
+#[pg_extern]
+fn pg_wspd_test_hold_switch(after: i64) {
+    let after = u64::try_from(after).expect("invalid switch position");
+    let fenced = &state().fenced;
+    // The PG macro naming this lock isn't exported by bindgen. Individual
+    // locks have the same index in MainLWLockArray and the wait-event table.
+    let index = (0..pg_sys::NUM_INDIVIDUAL_LWLOCKS)
+        .find(|&id| unsafe {
+            let name = pg_sys::GetLWLockIdentifier(pg_sys::PG_WAIT_LWLOCK, id as u16);
+            !name.is_null() && CStr::from_ptr(name) == c"WALBufMapping"
+        })
+        .expect("missing WAL buffer mapping lock");
+    let lock = unsafe { &raw mut (*pg_sys::MainLWLockArray.add(index as usize)).lock };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while unsafe { pg_sys::GetXLogWriteRecPtr() } <= after {
+        pgrx::check_for_interrupts();
+        if Instant::now() >= deadline {
+            error!("timed out waiting for switch padding");
+        }
+        unsafe { pg_sys::pg_usleep(1000) };
+    }
+    unsafe { pg_sys::LWLockAcquire(lock, pg_sys::LWLockMode::LW_SHARED) };
+    while !fenced.load(SeqCst) && Instant::now() < deadline {
+        unsafe { pg_sys::pg_usleep(1000) };
+    }
+    unsafe { pg_sys::LWLockRelease(lock) };
+    if !fenced.load(SeqCst) {
+        error!("timed out waiting for the switch padding flush");
+    }
 }
 
 #[pg_extern]

@@ -375,7 +375,12 @@ The fixtures also interrupt recovery itself on converted clusters:
   insertion LSN, then commits more rows and forces another crash restart.
 - **Partial switch padding:** With 16 MiB segments and 128 KiB WAL buffers,
   the WAL writer flushes evicted pages while `pg_switch_wal()` is still
-  filling the segment. The service exits after publishing a barrier strictly
+  filling the segment. After the first eviction past the switch record, a
+  second test backend briefly holds `WALBufMappingLock` in shared mode.
+  This prevents further buffer recycling without holding `WALWriteLock`,
+  so the test does not depend on which process wins repeated write-lock
+  races. The gate ends on fencing or times out after three seconds.
+  The service exits after publishing a barrier strictly
   between the complete switch record and the segment boundary. Startup must
   resume at that boundary without submitting any write to the old segment.
   Losing the end-of-recovery checkpoint flush reply before `pg_control`

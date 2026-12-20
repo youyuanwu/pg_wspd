@@ -127,7 +127,11 @@ fn claim(role: &str) {
             startup.resume(BASE).unwrap();
             let payload = b"private WAL payload";
             early.write(1, 0, payload, 0).unwrap();
-            early.flush(BASE + payload.len() as u64).unwrap();
+            let through = BASE + payload.len() as u64;
+            early.flush(through).unwrap();
+            early.write(1, payload.len() as u32, b"tail", 0).unwrap();
+            early.flush(through).unwrap();
+            early.flush(through + 4).unwrap();
         }
         "first" => {
             assert_eq!(id.generation, 1);
@@ -383,10 +387,13 @@ fn otlp_export() {
         }
         if sampler == "always_on" {
             let traces = &exports["/v1/traces"];
+            // Creation, an existing-file rewrite and a receipt-only advance.
+            // Only initial retention publication and segment creation sync directories.
+            assert_eq!(traces.matches("wal.sync_dirty").count(), 3);
+            assert_eq!(traces.matches("directory.sync").count(), 2);
             for name in [
                 "storage.request",
                 "wal.save_undo",
-                "wal.sync_dirty",
                 "wal.publish_manifest",
                 "manifest.slot_sync",
                 "manifest.seal_sync",
