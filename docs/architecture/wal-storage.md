@@ -291,6 +291,21 @@ The prototype syncs individual undo records and scans all retained images
 on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
 exercise process death and interrupted rollback, not hardware power loss.
 
+**Undo cleanup after publication.** Once manifest `N` and its parent directory
+are durable, the service unlinks the undo records for `N - 1` before replying.
+It [combines the cleanup directory sync](../benchmarks.md#combining-undo-directory-syncs)
+with the next undo publication. A crash may leave any subset of those records
+on disk. Recovery still validates their checksums and identities but ignores
+the immediately preceding version. No `N - 1` record may survive publication
+of `N + 1` or retirement of a segment it names.
+
+The first new preimage or creation intent syncs the same `undo/` directory
+before any segment mutation. If a receipt-only barrier or a retirement comes
+first, the service explicitly syncs pending unlinks **before** publishing that
+metadata. A failed cleanup or sync fences the handle. Recovery always syncs
+its own cleanup before returning: records used for rollback can belong to
+the **current** version and must not reappear after subsequent writes.
+
 ### Durable segment removal
 
 Separate **logical retirement** from physical unlink. On one timeline,

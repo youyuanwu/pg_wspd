@@ -85,6 +85,7 @@ pub struct SegmentStore {
     directory: File,
     manifest: Manifest,
     dirty: BTreeSet<u64>,
+    undo_unlinks_pending: bool,
     protect_before: Option<u64>,
     write_end: u64,
     fenced: bool,
@@ -125,7 +126,7 @@ impl SegmentStore {
             },
             segments: VecDeque::new(),
         };
-        let store = Self::new(root, directory, manifest);
+        let mut store = Self::new(root, directory, manifest);
         store.publish_retention(first)?;
         store.publish()?;
         Ok(store)
@@ -161,6 +162,7 @@ impl SegmentStore {
             directory,
             manifest,
             dirty: BTreeSet::new(),
+            undo_unlinks_pending: false,
             protect_before: None,
             write_end: 0,
             fenced: false,
@@ -452,7 +454,9 @@ impl SegmentStore {
         self.sync_dirty()?;
         self.advance(through)?;
         self.publish()?;
-        self.clear_undo()?;
+        if !self.dirty.is_empty() {
+            self.clear_undo()?;
+        }
         self.dirty.clear();
         self.protect_before = Some(through);
         self.fenced = false;

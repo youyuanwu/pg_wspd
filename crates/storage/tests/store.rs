@@ -181,6 +181,49 @@ fn surviving_engine_recovers_under_lock_and_fences_failed_publication() {
 }
 
 #[test]
+fn undo_cleanup_failure_blocks_receipt_advance_and_retirement() {
+    for retire in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+        store.resume(store.snapshot().unwrap().id, START).unwrap();
+        store.write(5, 0, b"old", 0).unwrap();
+        store.write(6, 0, b"next", 0).unwrap();
+        let undo = path.join("undo");
+        let intent = undo.join(format!("{START:016X}"));
+        let saved = fs::read(&intent).unwrap();
+        let next = START + u64::from(SEGMENT);
+        let published = store.flush(next + 1).unwrap();
+        assert!(!intent.exists());
+
+        // Neither operation publishes a new preimage to sync the earlier unlinks.
+        let hidden = path.join("hidden");
+        fs::rename(&undo, &hidden).unwrap();
+        let error = if retire {
+            store.remove(5).unwrap_err()
+        } else {
+            store.flush(next + 4).unwrap_err()
+        };
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(store.snapshot().is_err());
+        drop(store);
+
+        // Model a lost unlink. The old intent must still be safe to ignore.
+        fs::rename(hidden, &undo).unwrap();
+        fs::write(&intent, saved).unwrap();
+        let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+        assert_eq!(store.snapshot().unwrap(), published);
+        assert!(!intent.exists());
+        store.resume(published.id, next + 4).unwrap();
+        if retire {
+            assert!(store.remove(5).unwrap());
+        } else {
+            assert_eq!(store.flush(next + 4).unwrap().through, Some(next + 4));
+        }
+    }
+}
+
+#[test]
 fn retirement_slides_capacity_without_committing_dirty_images() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store");

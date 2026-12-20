@@ -90,7 +90,9 @@ impl SegmentStore {
         bytes
     }
 
-    pub(super) fn publish_retention(&self, first: u64) -> io::Result<()> {
+    pub(super) fn publish_retention(&mut self, first: u64) -> io::Result<()> {
+        // Reclaim runs before undo validation. No old record may survive below L.
+        self.sync_undo_cleanup()?;
         let mut bytes = self.retention_identity();
         bytes.extend_from_slice(&first.to_le_bytes());
         publish_record(&self.root, RETENTION, &bytes)
@@ -134,7 +136,9 @@ impl SegmentStore {
         feature = "telemetry",
         tracing::instrument(name = "wal.publish_manifest", skip_all)
     )]
-    pub(super) fn publish(&self) -> io::Result<()> {
+    pub(super) fn publish(&mut self) -> io::Result<()> {
+        // A receipt-only barrier can advance the snapshot without a new undo record.
+        self.sync_undo_cleanup()?;
         let mut bytes = MAGIC.to_vec();
         serde_json::to_writer(&mut bytes, &self.manifest)?;
         if bytes.len() as u64 + 4 > MAX_MANIFEST_BYTES {
@@ -152,25 +156,40 @@ impl SegmentStore {
         feature = "telemetry",
         tracing::instrument(name = "wal.save_undo", skip_all)
     )]
-    pub(super) fn save_undo(&self, lsn: u64, block: &[u8]) -> io::Result<()> {
+    pub(super) fn save_undo(&mut self, lsn: u64, block: &[u8]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(UNDO_HEADER + block.len());
         bytes.extend_from_slice(&self.manifest.config.store_id.to_le_bytes());
         bytes.extend_from_slice(&self.manifest.snapshot.id.to_le_bytes());
         bytes.extend_from_slice(&lsn.to_le_bytes());
         bytes.extend_from_slice(block);
-        publish_record(&self.root.join("undo"), &format!("{lsn:016X}"), &bytes)
+        publish_record(&self.root.join("undo"), &format!("{lsn:016X}"), &bytes)?;
+        // The same directory sync also persists the previous barrier's unlinks.
+        self.undo_unlinks_pending = false;
+        Ok(())
     }
 
     #[cfg_attr(
         feature = "telemetry",
         tracing::instrument(name = "wal.clear_undo", skip_all)
     )]
-    pub(super) fn clear_undo(&self) -> io::Result<()> {
-        let dir = self.root.join("undo");
-        for entry in fs::read_dir(&dir)? {
+    pub(super) fn clear_undo(&mut self) -> io::Result<()> {
+        for entry in fs::read_dir(self.root.join("undo"))? {
             fs::remove_file(entry?.path())?;
         }
-        wal_io!("directory.sync", open_directory(&dir)?.sync_all())
+        // After manifest publication, restore ignores exactly the previous version.
+        self.undo_unlinks_pending = true;
+        Ok(())
+    }
+
+    fn sync_undo_cleanup(&mut self) -> io::Result<()> {
+        if self.undo_unlinks_pending {
+            wal_io!(
+                "directory.sync",
+                open_directory(&self.root.join("undo"))?.sync_all()
+            )?;
+            self.undo_unlinks_pending = false;
+        }
+        Ok(())
     }
 
     pub(super) fn restore(&self, path: &Path) -> io::Result<()> {
@@ -249,6 +268,7 @@ impl SegmentStore {
             return Err(corrupt("unexpected WAL segment in inventory"));
         }
         wal_dir.sync_all()?;
-        self.clear_undo()
+        self.clear_undo()?;
+        self.sync_undo_cleanup()
     }
 }

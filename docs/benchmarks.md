@@ -254,5 +254,34 @@ per transaction, or **89.1% of the 58.83 s pgbench wall time**. Directory
 spans include opening the directory. These are elapsed service times, not
 physical device timings. Undo publication, manifest publication and undo
 cleanup together took 14.40 ms per transaction, including their syncs.
-Investigate the number of durable metadata publications before tuning IPC;
-preserve the crash-recovery guarantees and rerun the uninstrumented comparison.
+
+### Combining undo directory syncs
+
+The [journal](architecture/wal-storage.md#crash-safe-offset-writes) now
+persists superseded undo unlinks with the next undo publication when possible.
+This changes neither preimage durability before overwrite nor manifest
+durability before acknowledgement.
+
+Three matched `diagnose` pairs on the baseline host compared the service
+at `768cbeb` with this change, alternating which ran first. Both were
+release builds with telemetry compiled in and `OTEL_SDK_DISABLED=true`.
+The runner, adapter and PostgreSQL binaries had identical hashes. Each
+case used one client and generated 302,643 WAL bytes in 3,072 measured
+inserts. All 18,432 transactions and six restart checks passed.
+
+| Median per run | Before | After |
+| --- | ---: | ---: |
+| TPS | 52.98 | 60.63 |
+| Transaction p50 (ms) | 18.27 | 16.12 |
+| Transaction p95 (ms) | 21.43 | 19.23 |
+| Transaction p99 (ms) | 24.61 | 21.47 |
+| Mean WAL write (ms) | 6.52 | 6.50 |
+| Mean WAL flush (ms) | 12.21 | 9.86 |
+| Server CPU (s) | 3.37 | 3.22 |
+
+Median TPS rose **14.4%** (paired gains 13.0-15.1%). Separate `strace`
+runs counted successful syncs under `store/images` during the pgbench
+window. Only the `undo/` directory count changed, from 6,181 to 3,109.
+Total store syncs fell from 21,578 to 18,506: one fewer per transaction.
+These results cover single-client inserts, not the full comparison matrix
+or hardware power-loss behavior.
