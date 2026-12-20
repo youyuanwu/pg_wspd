@@ -136,8 +136,9 @@ staging snapshot or restoring local segments is not an intermediate step.
   the switch, then commit more rows and verify all commits after another crash.
   [Reject a corrupt switch](architecture/recovery.md#recovery-only-ipc-test)
   rather than skipping the rest of that segment.
-- [ ] Distinguish a partial final header or continuation from a corrupt
-  durable record followed by acknowledged commits. The latter must fail
+- [x] Distinguish a partial final header or continuation from a
+  [corrupt durable record](architecture/recovery.md#incomplete-versus-corrupt-wal)
+  followed by acknowledged commits. The latter must fail
   startup without changing the WAL bytes. Test `I < F` for a genuine
   incomplete tail and verify the first page rewrite preserves every
   earlier complete record and clears stale bytes beyond the new end.

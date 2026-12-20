@@ -10,6 +10,8 @@ use super::*;
 const SETTINGS: &str = "pg_wspd.bootstrap=on -c restart_after_crash=off -c autovacuum=off \
                         -c wal_buffers=128kB -c wal_writer_delay=10s";
 const CAPACITY: u64 = 16 * BASE;
+const TAIL_MESSAGE: &str =
+    "SELECT pg_logical_emit_message(false, 'tail', repeat('x', 2048), true) - '0/0'";
 
 fn start(pg: &Postgres<'_>) {
     owner_start(pg, SETTINGS, "cutover", false, None);
@@ -17,6 +19,23 @@ fn start(pg: &Postgres<'_>) {
 
 fn sql(pg: &Postgres<'_>, query: &str) -> String {
     run(pg.psql().args(["-c", query]))
+}
+
+fn open_store(path: &Path, binding: Binding, capacity_bytes: u64) -> SegmentStore {
+    let id = binding.identity;
+    SegmentStore::open(
+        path.join("target/images"),
+        StoreConfig {
+            store_id: id.store_id,
+            system_id: id.system_id,
+            timeline: id.timeline,
+            segment_size: id.segment_size,
+            block_size: id.block_size,
+            start_lsn: binding.start_lsn,
+            capacity_bytes,
+        },
+    )
+    .unwrap()
 }
 
 fn checkpoint(pg: &Postgres<'_>) {
@@ -29,6 +48,18 @@ fn checkpoint(pg: &Postgres<'_>) {
         ),
         "t"
     );
+}
+
+fn seed_commits(pg: &Postgres<'_>) {
+    sql(pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    checkpoint(pg);
+    commit_batch(pg, 1);
+}
+
+fn insert_lsn(pg: &Postgres<'_>) -> u64 {
+    sql(pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
+        .parse()
+        .unwrap()
 }
 
 fn commit_batch(pg: &Postgres<'_>, first: i32) {
@@ -58,6 +89,15 @@ fn check_acks(pg: &Postgres<'_>) {
         ledger.trim()
     );
     Binding::require_empty(&pg.0.join("data")).unwrap();
+}
+
+fn verify_second_batch_after_crash(pg: &Postgres<'_>) {
+    check_acks(pg);
+    commit_batch(pg, 5);
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    start(pg);
+    check_acks(pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
 }
 
 fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
@@ -229,9 +269,7 @@ fn crash_during_redo() {
     let binding = || Binding::load_import(&data).unwrap().unwrap();
     let log = path.join("postgres.log");
     start(&pg);
-    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
-    checkpoint(&pg);
-    commit_batch(&pg, 1);
+    seed_commits(&pg);
     let target: u64 = sql(&pg, "SELECT pg_current_wal_flush_lsn() - '0/0'")
         .parse()
         .unwrap();
@@ -334,13 +372,9 @@ fn crash_during_overwrite_contrecord() {
     let log = path.join("postgres.log");
     let armed = path.join("crash-after");
     start(&pg);
-    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
-    checkpoint(&pg);
-    commit_batch(&pg, 1);
+    seed_commits(&pg);
     let first = binding();
-    let aborted: u64 = sql(&pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
-        .parse()
-        .unwrap();
+    let aborted = insert_lsn(&pg);
     let missing = aborted.next_multiple_of(BASE);
     // Lose the segment-completion barrier inside a single large record.
     let offset = fs::metadata(&log).unwrap().len() as usize;
@@ -426,12 +460,7 @@ fn crash_during_overwrite_contrecord() {
     );
     assert_eq!(binding().identity.generation, first.identity.generation + 3);
     assert_eq!(&fs::read(overwrite).unwrap()[..durable.len()], durable);
-    check_acks(&pg);
-    commit_batch(&pg, 5);
-    run(pg.ctl().args(["-m", "immediate", "stop"]));
-    start(&pg);
-    check_acks(&pg);
-    run(pg.ctl().args(["-m", "fast", "stop"]));
+    verify_second_batch_after_crash(&pg);
 }
 
 #[test]
@@ -462,9 +491,7 @@ fn crash_inside_switch_padding() {
         .parse()
         .unwrap();
     commit_batch(&pg, 1);
-    let switch: u64 = sql(&pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
-        .parse()
-        .unwrap();
+    let switch = insert_lsn(&pg);
     let segno = switch / SIZE;
     let boundary = (segno + 1) * SIZE;
     let binding = Binding::load_import(&data).unwrap().unwrap();
@@ -485,22 +512,7 @@ fn crash_inside_switch_padding() {
 
     // Inspect the published image while the service is down. Written zero
     // padding and initialized space have identical bytes but different coverage.
-    let open = || {
-        SegmentStore::open(
-            path.join("target/images"),
-            StoreConfig {
-                store_id: id.store_id,
-                system_id: id.system_id,
-                timeline: id.timeline,
-                segment_size: id.segment_size,
-                block_size: id.block_size,
-                start_lsn: binding.start_lsn,
-                capacity_bytes: CAPACITY,
-            },
-        )
-        .unwrap()
-    };
-    let mut store = open();
+    let mut store = open_store(path, binding, CAPACITY);
     let partial = store.snapshot().unwrap();
     let through = partial.through.unwrap();
     assert!(
@@ -542,7 +554,7 @@ fn crash_inside_switch_padding() {
             )),
         "{messages}"
     );
-    let mut store = open();
+    let mut store = open_store(path, binding, CAPACITY);
     let next = store.snapshot().unwrap();
     assert_eq!(next.id, partial.id + 1);
     assert_eq!(next.next_segno, segno + 2);
@@ -562,12 +574,163 @@ fn crash_inside_switch_padding() {
             && messages.contains(&format!("record {end}, insert {end}")),
         "{messages}"
     );
-    check_acks(&pg);
-    commit_batch(&pg, 5);
-    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    verify_second_batch_after_crash(&pg);
+}
+
+#[test]
+#[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
+fn rewrite_incomplete_tail() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let log = path.join("postgres.log");
+    let armed = path.join("crash-after");
     start(&pg);
+    seed_commits(&pg);
+    let binding = Binding::load_import(&path.join("data")).unwrap().unwrap();
+    let insert = insert_lsn(&pg);
+    let segno = insert / BASE;
+    let offset = (insert % BASE) as usize;
+    let page_end = offset.next_multiple_of(8192);
+    let mut fragment = [0; 1024];
+    assert!(offset + fragment.len() < page_end);
+    let file = path.join("target/images/pg_wal").join(name(insert));
+    let original = fs::read(&file).unwrap();
+    let pos = fs::metadata(&log).unwrap().len() as usize;
+    fs::write(&armed, "write").unwrap();
+    let result = pg.psql().args(["-c", TAIL_MESSAGE]).output().unwrap();
+    assert!(!result.status.success());
+    wait_for_exit(&pg, pos, "external WAL write failed");
+    lost(service);
+
+    // Capture the failed write before undo, then seed only the first KiB
+    // of this PG19 record. No acknowledged WAL is shortened.
+    fs::File::open(&file)
+        .unwrap()
+        .read_exact_at(&mut fragment, offset as u64)
+        .unwrap();
+    assert!(u32::from_ne_bytes(fragment[..4].try_into().unwrap()) > fragment.len() as u32);
+    assert_eq!(fragment.last(), Some(&b'x'));
+    let mut store = open_store(path, binding, CAPACITY);
+    let prior = store.snapshot().unwrap();
+    assert_eq!(prior.through, Some(insert));
+    assert_eq!(prior.first_segno, segno);
+    store.resume(prior.id, insert).unwrap();
+    store.write(segno, offset as u32, &fragment, 0).unwrap();
+    let through = insert + fragment.len() as u64;
+    let partial = store.flush(through).unwrap();
+    drop(store);
+
+    // Freeze the very first published rewrite, before pg_control advances
+    // or later transactions can hide an uncleared suffix.
+    let service = service_with_capacity(path, CAPACITY);
+    let pos = fs::metadata(&log).unwrap().len() as usize;
+    fs::write(&armed, "flush").unwrap();
+    let panic = "external WAL flush failed";
+    owner_start(&pg, SETTINGS, "cutover", false, Some(panic));
+    wait_for_exit(&pg, pos, panic);
+    lost(service);
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[pos..];
+    assert!(
+        messages.contains(&format!("through {} on server", lsn(through)))
+            && messages.contains(&format!("record {}, insert {}", lsn(insert), lsn(insert))),
+        "{messages}"
+    );
+    let mut store = open_store(path, binding, CAPACITY);
+    let rewritten = store.snapshot().unwrap();
+    assert_eq!(rewritten.id, partial.id + 1);
+    let end = rewritten.through.unwrap();
+    assert!(insert < end && end < through);
+    let mut bytes = vec![0; page_end];
+    let coverage = store.read(segno, 0, &mut bytes).unwrap();
+    let used = (end % BASE) as usize;
+    assert!(bytes[..offset] == original[..offset], "earlier WAL changed");
+    let len = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    assert_eq!(used, offset + (len as usize).next_multiple_of(8));
+    assert!(fragment[used - offset..].iter().all(|&b| b == b'x'));
+    assert!(bytes[used..].iter().all(|&b| b == 0));
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(coverage[0], 0..used as u32);
+    drop(store);
+
+    let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    verify_second_batch_after_crash(&pg);
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn corrupt_record_before_acknowledged_commits() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    start(&pg);
+    seed_commits(&pg);
+    let record = insert_lsn(&pg);
+    let end: u64 = sql(&pg, TAIL_MESSAGE).parse().unwrap();
+    commit_batch(&pg, 5);
     check_acks(&pg);
-    run(pg.ctl().args(["-m", "fast", "stop"]));
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    drop(service);
+
+    // Republish the stopped fixture with only xl_crc damaged. Storage
+    // checksums must pass so PG19, not the storage engine, rejects it.
+    let binding = Binding::load_import(&data).unwrap().unwrap();
+    let mut store = open_store(path, binding, CAPACITY);
+    let snap = store.snapshot().unwrap();
+    let through = snap.through.unwrap();
+    let segno = record / BASE;
+    assert!(record < end && end < through);
+    assert_eq!((snap.first_segno, snap.next_segno), (segno, segno + 1));
+    let images = path.join("target/images");
+    let file = images.join("pg_wal").join(name(record));
+    let mut expected = fs::read(&file).unwrap();
+    assert!(record % 8192 + 24 <= 8192);
+    let crc = (record % BASE) as usize + 20;
+    expected[crc] ^= 1;
+    store.resume(snap.id, record).unwrap();
+    store
+        .write(
+            segno,
+            crc as u32,
+            &expected[crc..(through - segno * BASE) as usize],
+            0,
+        )
+        .unwrap();
+    store.flush(through).unwrap();
+    drop(store);
+    let manifest = fs::read(images.join("segments")).unwrap();
+    let log = path.join("postgres.log");
+    let _replacement = service_with_capacity(path, CAPACITY);
+    let pos = fs::metadata(&log).unwrap().len() as usize;
+    owner_start(
+        &pg,
+        SETTINGS,
+        "cutover",
+        false,
+        Some("not an incomplete tail"),
+    );
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[pos..];
+    assert!(
+        messages.contains(&format!(
+            "incorrect resource manager data checksum in record at {}",
+            lsn(record)
+        )) && !messages.contains("pg_wspd resumed"),
+        "{messages}"
+    );
+    assert!(
+        fs::read(file).unwrap() == expected,
+        "failed startup changed WAL"
+    );
+    assert_eq!(fs::read(images.join("segments")).unwrap(), manifest);
+    Binding::require_empty(&data).unwrap();
 }
 
 #[test]
@@ -614,9 +777,7 @@ fn joint_crash_after_acknowledged_commits() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
-    checkpoint(&pg);
-    commit_batch(&pg, 1);
+    seed_commits(&pg);
     let first = Binding::load_import(&data).unwrap().unwrap();
     let children: Vec<_> = sql(
         &pg,

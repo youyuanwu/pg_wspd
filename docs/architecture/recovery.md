@@ -264,7 +264,7 @@ crash restart so the harness can inspect the stopped cluster.
 - A separate case kills the service with a backend already attached.
   Recovery under a replacement service must retain all acknowledged rows.
 
-Three tests interrupt recovery itself on converted clusters:
+The fixtures also interrupt recovery itself on converted clusters:
 
 - **Redo:** The test adapter exits the startup process on a page read
   once PG19's last **applied** record reaches the first batch's flush LSN.
@@ -290,6 +290,28 @@ Three tests interrupt recovery itself on converted clusters:
   then commits more rows and verifies both batches after immediate shutdown.
 
 These are process-failure tests, not a power-loss durability proof.
+
+### Incomplete versus corrupt WAL
+
+Two [converted-cluster tests](../../crates/io/tests/service/failures.rs)
+use the same PG19 logical message after a checkpoint and a batch of
+acknowledged commits. They prepare specific images while both PostgreSQL
+and the service are stopped. This is test setup, not a repair procedure.
+
+- **Incomplete payload:** Capture an unacknowledged write before undo,
+  reopen the store and publish only the first 1 KiB of the record. Startup
+  must choose the preceding complete record's end (`I < F`). Lose the
+  first recovery flush reply to inspect the replacement before later writes
+  can hide stale bytes. The entire preceding prefix must match, and both
+  the new receipt and written coverage must stop at the aligned end of the
+  replacement record. The rest of the page must be zero, including bytes
+  previously occupied by the fragment. Restart, commit another batch and
+  check both batches against the client log after another crash.
+- **Corrupt complete record:** Finish the message, commit another batch
+  and republish the image with only the message CRC changed. Storage
+  checksums remain valid. PG19 must identify the damaged record at its
+  exact LSN and fail before `resume`, leaving the entire WAL segment,
+  including the later commits, and the manifest unchanged.
 
 ### Recovery-only IPC test
 
