@@ -264,7 +264,7 @@ crash restart so the harness can inspect the stopped cluster.
 - A separate case kills the service with a backend already attached.
   Recovery under a replacement service must retain all acknowledged rows.
 
-Two tests interrupt recovery itself on converted clusters:
+Three tests interrupt recovery itself on converted clusters:
 
 - **Redo:** The test adapter exits the startup process on a page read
   once PG19's last **applied** record reaches the first batch's flush LSN.
@@ -279,6 +279,15 @@ Two tests interrupt recovery itself on converted clusters:
   leave a durable marker that PG19 replays rather than emits again.
   The test checks the preceding segment, marker bytes, zero suffix and
   insertion LSN, then commits more rows and forces another crash restart.
+- **Partial switch padding:** With 16 MiB segments and 128 KiB WAL buffers,
+  the WAL writer flushes evicted pages while `pg_switch_wal()` is still
+  filling the segment. The service exits after publishing a barrier strictly
+  between the complete switch record and the segment boundary. Startup must
+  resume at that boundary without submitting any write to the old segment.
+  Losing the end-of-recovery checkpoint flush reply before `pg_control`
+  advances forces the next replay to cross the switch into the new segment.
+  The fixture checks that the switch bytes and padding coverage are unchanged,
+  then commits more rows and verifies both batches after immediate shutdown.
 
 These are process-failure tests, not a power-loss durability proof.
 
@@ -302,6 +311,8 @@ them would not pass. Successful cases require a confirmed IPC `resume`
 and a deliberate `FATAL` before insertion, with no new local segment.
 The test also rejects leftover local WAL, corrupted records, coverage
 gaps, nonzero switch padding and clean-state conflicts before handoff.
+One case damages the switch record's CRC before upload, so the storage
+checksums pass but PG19 must reject the record rather than skip the segment.
 
 This path modifies the disposable cluster's data and control file during
 redo. Never use it on an existing cluster.

@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader};
 
 use pg_wspd_protocol::ProcessWatch;
+use pg_wspd_storage::{SegmentStore, StoreConfig};
 
 use super::*;
 
@@ -425,6 +426,142 @@ fn crash_during_overwrite_contrecord() {
     );
     assert_eq!(binding().identity.generation, first.identity.generation + 3);
     assert_eq!(&fs::read(overwrite).unwrap()[..durable.len()], durable);
+    check_acks(&pg);
+    commit_batch(&pg, 5);
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
+fn crash_inside_switch_padding() {
+    const SIZE: u64 = 16 * BASE;
+    const CAPACITY: u64 = 3 * SIZE;
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 16);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let log = path.join("postgres.log");
+    let armed = path.join("crash-after");
+    // The switch backend evicts one page at a time. Let the WAL writer
+    // flush those pages while the backend is still filling the segment.
+    owner_start(
+        &pg,
+        &format!("{SETTINGS} -c wal_writer_delay=1ms -c wal_writer_flush_after=0"),
+        "cutover",
+        false,
+        None,
+    );
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    sql(&pg, "CHECKPOINT");
+    let redo: u64 = sql(&pg, "SELECT redo_lsn - '0/0' FROM pg_control_checkpoint()")
+        .parse()
+        .unwrap();
+    commit_batch(&pg, 1);
+    let switch: u64 = sql(&pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
+        .parse()
+        .unwrap();
+    let segno = switch / SIZE;
+    let boundary = (segno + 1) * SIZE;
+    let binding = Binding::load_import(&data).unwrap().unwrap();
+    let id = binding.identity;
+    assert_eq!(u64::from(id.segment_size), SIZE);
+    assert_eq!(sql(&pg, "SHOW wal_buffers"), "128kB");
+    assert_eq!(redo / SIZE, segno);
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    fs::write(&armed, "flush").unwrap();
+    let result = pg
+        .psql()
+        .args(["-c", "SELECT pg_switch_wal()"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    wait_for_exit(&pg, offset, "external WAL flush failed");
+    lost(service);
+
+    // Inspect the published image while the service is down. Written zero
+    // padding and initialized space have identical bytes but different coverage.
+    let open = || {
+        SegmentStore::open(
+            path.join("target/images"),
+            StoreConfig {
+                store_id: id.store_id,
+                system_id: id.system_id,
+                timeline: id.timeline,
+                segment_size: id.segment_size,
+                block_size: id.block_size,
+                start_lsn: binding.start_lsn,
+                capacity_bytes: CAPACITY,
+            },
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    let partial = store.snapshot().unwrap();
+    let through = partial.through.unwrap();
+    assert!(
+        switch + 24 < through && through < boundary,
+        "switch {}, flush {}, boundary {}",
+        lsn(switch),
+        lsn(through),
+        lsn(boundary)
+    );
+    assert_eq!(partial.next_segno, segno + 1);
+    let mut tail = vec![0; (boundary - switch) as usize];
+    let offset = (switch % SIZE) as u32;
+    let coverage = store.read(segno, offset, &mut tail).unwrap();
+    assert_eq!(coverage.len(), 1);
+    assert_eq!(coverage[0], offset..(through % SIZE) as u32);
+    assert_eq!(u32::from_ne_bytes(tail[..4].try_into().unwrap()), 24);
+    assert_eq!((tail[16] & 0xf0, tail[17]), (0x40, 0));
+    let record = tail[..24].to_owned();
+    assert!(tail[24..].iter().all(|&b| b == 0));
+    drop(store);
+
+    // Crash after the first new-segment barrier but before pg_control
+    // advances. The next redo must cross the same switch into real WAL.
+    let service = service_with_capacity(path, CAPACITY);
+    let pos = fs::metadata(&log).unwrap().len() as usize;
+    fs::write(&armed, format!("write-segment:{segno}\nflush")).unwrap();
+    let panic = "external WAL flush failed";
+    owner_start(&pg, SETTINGS, "cutover", false, Some(panic));
+    wait_for_exit(&pg, pos, panic);
+    lost(service);
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[pos..];
+    assert!(
+        messages.contains(&format!("through {} on server", lsn(through)))
+            && messages.contains(&format!(
+                "record {}, insert {}",
+                lsn(boundary),
+                lsn(boundary)
+            )),
+        "{messages}"
+    );
+    let mut store = open();
+    let next = store.snapshot().unwrap();
+    assert_eq!(next.id, partial.id + 1);
+    assert_eq!(next.next_segno, segno + 2);
+    assert!(next.through.unwrap() > boundary);
+    assert_eq!(store.read(segno, offset, &mut tail).unwrap(), coverage);
+    assert_eq!(&tail[..24], record);
+    assert!(tail[24..].iter().all(|&b| b == 0));
+    drop(store);
+
+    let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    let retry = fs::read_to_string(&log).unwrap();
+    let messages = &retry[text.len()..];
+    let end = lsn(next.through.unwrap());
+    assert!(
+        messages.contains(&format!("redo starts at {}", lsn(redo)))
+            && messages.contains(&format!("record {end}, insert {end}")),
+        "{messages}"
+    );
     check_acks(&pg);
     commit_batch(&pg, 5);
     run(pg.ctl().args(["-m", "immediate", "stop"]));

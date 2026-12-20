@@ -548,8 +548,11 @@ fn crash_after(op: &Operation<'_>) -> io::Result<bool> {
         _ => return Ok(false),
     };
     match fs::read_to_string(path) {
-        Ok(armed) => Ok(armed == name
-            || matches!(op, Operation::Flush { through } if armed == format!("flush:{through}"))),
+        Ok(armed) => Ok(armed.lines().any(|point| {
+            point == name
+                || matches!(op, Operation::Flush { through } if point == format!("flush:{through}"))
+                || matches!(op, Operation::Write { segno, .. } if point == format!("write-segment:{segno}"))
+        })),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }

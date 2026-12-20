@@ -92,7 +92,7 @@ fn exercise(case: &str, live: bool) {
         let file = data.join(sql("SELECT pg_relation_filepath('redo_proof')"));
         previous = message(5);
         end = match case {
-            "switch" | "switch-exact" | "bad-padding" => {
+            "switch" | "switch-exact" | "bad-padding" | "bad-switch" => {
                 let switch: u64 = sql("SELECT pg_switch_wal() - '0/0'").parse().unwrap();
                 assert!(!switch.is_multiple_of(BASE));
                 if case == "switch-exact" {
@@ -201,6 +201,12 @@ fn exercise(case: &str, live: bool) {
         }
         if case == "bad-padding" && base + BASE >= end {
             *bytes.last_mut().unwrap() = 1;
+        }
+        if case == "bad-switch" && previous / BASE == base / BASE {
+            // Damage the switch CRC before the store checksums the image.
+            let header = &mut bytes[(previous - base) as usize..];
+            assert_eq!(header[16] & 0xf0, 0x40);
+            header[20] ^= 1;
         }
         for (n, part) in bytes.chunks(MAX_PAYLOAD).enumerate() {
             if case == "gap" && base == first && n == 0 {
@@ -316,7 +322,7 @@ fn exercise(case: &str, live: bool) {
     let mut observer = observer.unwrap();
     assert_eq!(observer.status().unwrap(), snapshot);
     let failure = match case {
-        "corrupt" => Some("not an incomplete tail"),
+        "corrupt" | "bad-switch" => Some("not an incomplete tail"),
         "bad-padding" => Some("invalid external WAL segment switch padding"),
         "clean-extra" => Some("inconsistent external WAL recovery boundary"),
         "gap" => Some("gap in external WAL page coverage"),
@@ -989,6 +995,7 @@ fn postgres_redo() {
         "switch",
         "switch-exact",
         "bad-padding",
+        "bad-switch",
         "corrupt",
         "clean-extra",
         "gap",

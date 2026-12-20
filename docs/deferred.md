@@ -129,12 +129,13 @@ staging snapshot or restoring local segments is not an intermediate step.
   clean restart after shutdown, startup continuation handling, reload
   restrictions and critical failure on service loss, failed publication
   or capacity exhaustion.
-- [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
-  a complete switch record but inside the padding, then crash before the
-  switch finishes. PG must resume at the next segment, write a committed
-  row and replay across the switch on a second crash. Check for no padding
-  upload during `resume` and no lost commits. Reject a corrupt switch
-  record rather than skipping the rest of that segment.
+- [x] With 16 MiB segments and small `wal_buffers`, force a barrier after
+  a complete switch record but [inside the padding](architecture/recovery.md#external-failure-tests),
+  then crash before the switch finishes. Resume at the next segment without
+  uploading padding. Interrupt the recovery checkpoint to force replay across
+  the switch, then commit more rows and verify all commits after another crash.
+  [Reject a corrupt switch](architecture/recovery.md#recovery-only-ipc-test)
+  rather than skipping the rest of that segment.
 - [ ] Distinguish a partial final header or continuation from a corrupt
   durable record followed by acknowledged commits. The latter must fail
   startup without changing the WAL bytes. Test `I < F` for a genuine
