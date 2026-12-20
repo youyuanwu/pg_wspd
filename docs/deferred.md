@@ -48,7 +48,12 @@ staging snapshot or restoring local segments is not an intermediate step.
   adapter and retain native files. Interrupt the Verified guard publication,
   then revalidate without another upload. Reject replaced source files,
   missing service receipts, marked suffix bytes and decoder-only corruption.
-- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future)
+- [x] Run a [real postmaster cutover](architecture/recovery.md#postmaster-cutover-test)
+  in the disposable adapter. Interrupt after unlink and after service
+  activation, reject changed survivors and missing receipts, then resume
+  without reimport. Verify committed rows after immediate stop, backend
+  crash reset and restart with a replacement service.
+- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design)
   with the external provider: keep native and staging tests passing. Reject
   a staged target, standalone service, wrong provider version and any
   attempt to disable external mode on a bound cluster.

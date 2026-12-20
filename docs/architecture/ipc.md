@@ -139,7 +139,8 @@ target/debug/pg_wspd_io external "$work/target" \
 ```
 
 The service waits for an [external client](../../crates/protocol/src/external/requester.rs)
-on `pg_wspd/segments/v2`. Rebuild the client and service together.
+on `pg_wspd/segments/v3`. Rebuild the client and service together.
+An import-only v2 service cannot be selected for destructive cutover.
 It never opens a `pg_wspd/wal/v2` append or staging target.
 Use the [process test](../../crates/io/tests/service/external.rs) for a
 complete disposable coordinator and client example. Run it directly with
@@ -158,9 +159,18 @@ Only this postmaster port can issue contiguous `Write` requests without
 zero suffixes followed by one `Flush` at the bound end and CRC32. After
 the barrier, only snapshot-bound reads and `VerifyImport` are allowed.
 The latter echoes the conversion ID, snapshot ID, end and checksum. The
-service syncs the verification receipt before replying and seals the port.
+service syncs the verification receipt before replying and seals the image.
 Every import request uses the startup deadline. The service never parses
 PostgreSQL WAL records or converts an import claim to a synthetic one.
+
+**Postmaster activation and restart.** Only the same verified port can
+send `Activate` with the conversion and snapshot IDs. The service checks
+the [local retirement receipt](recovery.md#postmaster-cutover-test) in
+the live owner's PGDATA, then durably renames its receipt and returns
+one-use startup and checkpointer tickets. Startup cannot pin the image
+until the local guard is Active. A later Active `Start` and `Confirm`
+acquire a new generation on the same store, with a fresh snapshot and
+tickets, without enabling import operations.
 
 **Synthetic primary.** This claim reserves an empty segment store for the
 [live tests](recovery.md#live-ipc-test).
@@ -178,10 +188,9 @@ WAL or retires local files. The test coordinator can pass a pinned startup
 ticket to a disposable PostgreSQL instance for reads and `resume`.
 The live fixture also uses that generation for writes, barriers and
 [checkpoint-driven removal](wal-storage.md#durable-segment-removal).
-[PostgreSQL activation](recovery.md#import-and-activation) remains disabled.
 Empty synthetic snapshots must not authorize a PostgreSQL startup.
 
-Synthetic confirmation issues a separate random checkpointer ticket. The test adapter
+Each recovery handoff includes a separate random checkpointer ticket. The test adapter
 redeems it at checkpointer attachment, binding one port for the generation.
 An ordinary attach cannot retire WAL. This is cooperative role separation,
 not authentication against the database user. The port can attach during
@@ -202,7 +211,7 @@ A successful flush returns the published version and exact requested LSN.
 ### PostgreSQL integration contract
 
 The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership)
-through Verified today, not for active external recovery or writing.
+through Active in the disposable cutover fixture.
 `start` is a conditional transaction, not a backend attach. Its internal
 grant, local publication and confirmation steps reuse generation fencing.
 `start` on a new target also drives the [one-time import](recovery.md#import-and-activation).

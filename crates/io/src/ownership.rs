@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{self, ErrorKind},
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use pg_wspd_protocol::{Binding, Identity, ProcessWatch, load_record, publish_record};
@@ -101,6 +101,10 @@ pub(super) struct Owner<B> {
 impl<B: LocalBinding> Owner<B> {
     pub fn binding(&self) -> B {
         self.record.binding
+    }
+
+    pub fn data_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/{}/cwd", self.record.process.pid))
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -211,8 +215,7 @@ impl<B: LocalBinding> Owner<B> {
         {
             return Err(reject("invalid WAL generation confirmation"));
         }
-        let data = format!("/proc/{}/cwd", self.record.process.pid);
-        self.record.binding.verify(Path::new(&data))?;
+        self.record.binding.verify(&self.data_path())?;
         if !self.fd.alive()? {
             return Err(reject("postmaster has not published the WAL binding"));
         }

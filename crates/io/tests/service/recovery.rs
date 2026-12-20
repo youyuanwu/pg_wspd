@@ -3,7 +3,9 @@
 
 use std::{io::Write, os::unix::fs::FileExt};
 
-use super::super::postgres::{Postgres, init_bootstrap, run};
+use pg_wspd_protocol::external::Conversion;
+
+use super::super::postgres::{Postgres, crash_session, init_bootstrap, run};
 use super::*;
 
 const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
@@ -362,6 +364,16 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
 }
 
 fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
+    owner_start(pg, settings, "1", false, Some(expected));
+}
+
+fn owner_start(
+    pg: &Postgres<'_>,
+    settings: &str,
+    mode: &str,
+    interrupt: bool,
+    expected: Option<&str>,
+) {
     let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
     let log = pg.0.join("postgres.log");
     let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
@@ -369,9 +381,13 @@ fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
         "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
         library.display()
     );
-    let output = pg
-        .ctl()
-        .env("PG_WSPD_TEST_OWNER", "1")
+    let mut cmd = pg.ctl();
+    cmd.env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK");
+    if interrupt {
+        cmd.env("PG_WSPD_TEST_STOP_AFTER_UNLINK", "1");
+    }
+    let output = cmd
+        .env("PG_WSPD_TEST_OWNER", mode)
         .env_remove("PG_WSPD_TEST_HANDOFF")
         .env_remove("PG_WSPD_TEST_LIVE")
         .arg("-l")
@@ -381,6 +397,15 @@ fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
         .unwrap();
     let text = fs::read_to_string(&log).unwrap();
     let messages = &text[offset..];
+    let Some(expected) = expected else {
+        assert!(output.status.success(), "{messages}");
+        assert!(
+            messages.contains("pg_wspd resumed external snapshot"),
+            "{messages}"
+        );
+        Binding::require_empty(&pg.0.join("data")).unwrap();
+        return;
+    };
     assert!(
         !output.status.success() && messages.contains(expected),
         "{messages}"
@@ -475,8 +500,8 @@ fn postmaster_import() {
     drop(preflight);
     let intent = binding();
     assert_eq!(intent.identity.generation, 0);
-    assert!(!intent.verified(&data).unwrap());
-    assert_eq!(intent.inventory(&data).unwrap().0.len(), original.len());
+    assert_eq!(intent.phase(&data).unwrap(), Conversion::Pending);
+    assert_eq!(intent.inventory(&data).unwrap().files.len(), original.len());
 
     // Stop after service verification but before the local phase change.
     let first = service(path);
@@ -488,7 +513,7 @@ fn postmaster_import() {
     assert_eq!(initial.identity.generation, 1);
     assert_eq!(initial, owner().binding);
     assert!(!owner().pending);
-    assert!(!initial.verified(&data).unwrap());
+    assert_eq!(initial.phase(&data).unwrap(), Conversion::Pending);
     let receipt = target.join("external.verified");
     assert!(
         receipt.is_file(),
@@ -520,7 +545,7 @@ fn postmaster_import() {
     let second = binding();
     assert_eq!(second, proposed.binding);
     assert!(!owner().pending);
-    assert!(second.verified(&data).unwrap());
+    assert_eq!(second.phase(&data).unwrap(), Conversion::Verified);
     assert_eq!(fs::read(&receipt).unwrap(), verified);
     assert_eq!(fs::read(target.join("images/segments")).unwrap(), manifest);
     fs::rename(&receipt, path.join("withheld-receipt")).unwrap();
@@ -606,7 +631,7 @@ fn verified_import_rechecks_coverage_and_decodes_over_ipc() {
     );
     drop(real);
     let initial = Binding::load_import(&data).unwrap().unwrap();
-    assert!(initial.verified(&data).unwrap());
+    assert_eq!(initial.phase(&data).unwrap(), Conversion::Verified);
     let source = initial.pending.unwrap();
     let snapshot = Snapshot {
         id: 2,
@@ -682,6 +707,139 @@ fn verified_import_rechecks_coverage_and_decodes_over_ipc() {
         });
         assert!(injected);
     }
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn postmaster_cutover() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let service = service_with_capacity(path, 8 * BASE);
+    let pg = Postgres(path);
+    let sql = |statement| run(pg.psql().args(["-c", statement]));
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let start = |bootstrap, error| owner_start(&pg, bootstrap, "cutover", false, error);
+    start("pg_wspd.bootstrap=on", None);
+    let first = binding();
+    assert_eq!(first.phase(&data).unwrap(), Conversion::Active);
+    assert!(first.retired(&data).unwrap());
+    assert!(path.join("target/external.active").is_file());
+    assert!(!path.join("target/external.verified").exists());
+    sql("CREATE TABLE proof (i int PRIMARY KEY)");
+    sql("SELECT pg_switch_wal()");
+    sql("CHECKPOINT");
+    assert!(
+        !path
+            .join("target/images/pg_wal")
+            .join(name(first.start_lsn))
+            .exists()
+    );
+    sql("INSERT INTO proof VALUES (1)");
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    Binding::require_empty(&data).unwrap();
+    let unexpected = data.join("pg_wal").join(name(first.start_lsn));
+    fs::write(&unexpected, b"not a bootstrap source").unwrap();
+    start("pg_wspd.bootstrap=on", Some("unexpected local WAL file"));
+    assert_eq!(fs::read(&unexpected).unwrap(), b"not a bootstrap source");
+    fs::remove_file(unexpected).unwrap();
+    start("pg_wspd.bootstrap=off", None);
+    assert_eq!(binding().identity.generation, first.identity.generation + 1);
+    assert_eq!(sql("SELECT i FROM proof"), "1");
+    sql("INSERT INTO proof VALUES (2)");
+    let before_reset = binding();
+    crash_session(&pg, pg.interactive());
+    assert_eq!(
+        binding().identity.generation,
+        before_reset.identity.generation + 1
+    );
+    assert_eq!(sql("SELECT i FROM proof ORDER BY i"), "1\n2");
+    Binding::require_empty(&data).unwrap();
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    service.crash();
+    let _replacement = service_with_capacity(path, 8 * BASE);
+    start("wal_storage_provider=native", Some("cannot use native WAL"));
+    let active = path.join("target/external.active");
+    fs::rename(&active, path.join("missing")).unwrap();
+    start(
+        "pg_wspd.bootstrap=on",
+        Some("missing service WAL verification receipt"),
+    );
+    fs::rename(path.join("missing"), active).unwrap();
+    start("pg_wspd.bootstrap=on", None);
+    assert_eq!(binding().identity.store_id, first.identity.store_id);
+    assert_eq!(sql("SELECT i FROM proof ORDER BY i"), "1\n2");
+    run(pg.ctl().args(["-m", "smart", "stop"]));
+    Binding::require_empty(&data).unwrap();
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn interrupted_cutover() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let wal = data.join("pg_wal");
+    let unused = wal.join(name(128 * BASE));
+    fs::File::create_new(&unused)
+        .unwrap()
+        .set_len(BASE)
+        .unwrap();
+    let pg = Postgres(path);
+    let first = service_with_capacity(path, 8 * BASE);
+    let enabled = "pg_wspd.bootstrap=on";
+    import_attempt(&pg, enabled, "verified external WAL generation 1;");
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let original = binding();
+    let manifest = path.join("target/images/segments");
+    let imported = fs::read(&manifest).unwrap();
+    owner_start(
+        &pg,
+        enabled,
+        "cutover",
+        true,
+        Some("test interruption after native WAL unlink"),
+    );
+    assert_eq!(binding().phase(&data).unwrap(), Conversion::Retiring);
+    assert!(!wal.join(name(original.start_lsn)).exists());
+    assert!(unused.exists());
+    assert!(!binding().retired(&data).unwrap());
+    first.crash();
+
+    let _replacement = service_with_capacity(path, 8 * BASE);
+    let retry = |error| owner_start(&pg, "pg_wspd.bootstrap=off", "cutover", false, error);
+    let held = path.join("held");
+    let file = fs::OpenOptions::new().write(true).open(&unused).unwrap();
+    file.write_all_at(b"x", 128).unwrap();
+    retry(Some("retirement inventory changed"));
+    assert!(unused.exists());
+    file.write_all_at(&[0], 128).unwrap();
+    drop(file);
+    fs::rename(&unused, &held).unwrap();
+    fs::copy(&held, &unused).unwrap();
+    retry(Some("retirement inventory changed"));
+    assert!(unused.exists());
+    fs::rename(&held, &unused).unwrap();
+    let blocker = data.join(Binding::GUARD).with_added_extension("next");
+    fs::create_dir(&blocker).unwrap();
+    retry(Some("pg_wspd external WAL import:"));
+    fs::remove_dir(blocker).unwrap();
+    Binding::require_empty(&data).unwrap();
+    assert_eq!(binding().phase(&data).unwrap(), Conversion::Retiring);
+    assert!(binding().retired(&data).unwrap());
+    assert!(path.join("target/external.active").is_file());
+    assert_eq!(fs::read(&manifest).unwrap(), imported);
+    fs::rename(data.join(Binding::RETIRED), &held).unwrap();
+    retry(Some("service activation without local WAL retirement"));
+    fs::rename(&held, data.join(Binding::RETIRED)).unwrap();
+    retry(None);
+    assert_eq!(binding().phase(&data).unwrap(), Conversion::Active);
+    assert_eq!(binding().identity.store_id, original.identity.store_id);
+    run(pg.psql().args(["-c", "CREATE TABLE after_cutover (i int)"]));
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    Binding::require_empty(&data).unwrap();
 }
 
 fn fixture(test: &str, case: &str, capacity: u64) {

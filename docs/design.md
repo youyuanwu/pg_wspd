@@ -6,7 +6,7 @@ uses `pg-wspd-pg19`, based on `REL_19_STABLE` at `5fb01666854e`.
 writes, flushes and startup reads through the [Rust/pgrx adapter](README.md#rust-pass-through-provider).
 The [IPC service](architecture/ipc.md) owns a separate POSIX store.
 [First-start staging](architecture/recovery.md#run-the-staging-prototype) supplies the
-[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. [External writes, redo and removal](architecture/recovery.md#live-ipc-test) are test-only.
+[fresh checkpoint](architecture/recovery.md#fresh-checkpoint-startup) only. [External cutover, writes and redo](architecture/recovery.md#postmaster-cutover-test) are test-only.
 
 ## Decision
 
@@ -25,8 +25,8 @@ is a separate proposal, not a prerequisite or part of this WAL patch.
 
 The first external primary is fresh, disposable and single-timeline.
 Use native `initdb`, an empty target and explicit first-start
-authorization. [External mode](architecture/recovery.md#external-activation-design-future)
-is proposed, not enabled by today's `pg_wspd.bootstrap=on`.
+authorization. [External mode](architecture/recovery.md#external-activation-design)
+requires the disposable test adapter. The installed `pg_wspd.bootstrap=on` only stages WAL.
 
 ### External-only lifecycle
 
@@ -137,7 +137,7 @@ turn `pg_wal` into a virtual filesystem.
    cluster and verify every one after killing PostgreSQL, the service or
    both. Inject lost replies, missing segments and wrong-store startup.
    Require bounded failure, no fallback and no missing acknowledged commit.
-   **Stop here for initial functional scope.** Keep activation disabled
+   **Stop here for initial functional scope.** Keep production activation disabled
    until the entire path passes, not just individual callbacks.
 4. **Performance.** Compare latency, throughput, WAL lock waits, IPC,
    flush and recovery costs at equal durability before pipelining or SPDK.

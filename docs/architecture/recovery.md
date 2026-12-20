@@ -1,12 +1,13 @@
 # Bootstrap and recovery
 
-**Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
+**Installed extension:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
 supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
 Subsequent startup reads and crash redo still use local files.
-**Local WAL remains authoritative.** The external recovery protocol
-below is not yet enabled. The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
+**Local WAL remains authoritative in normal installations.** Only the
+[disposable cutover test](#postmaster-cutover-test) converts a cluster.
+The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
 and [append-store tail cut](wal-storage.md#recovery-tail-publication) are
-prototype mechanisms. External recovery will use segment images and leave
+prototype mechanisms. External recovery uses segment images and leaves
 the end-of-WAL decision in PostgreSQL.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
@@ -17,7 +18,7 @@ disposable, single-timeline cluster. It uses three
 
 ## First-start bootstrap
 
-Both staging and the [proposed external mode](#external-activation-design-future)
+Both staging and the [test-only external mode](#external-activation-design)
 start with native `initdb`, the preloaded provider, the
 [external profile](../design.md#external-mode-admission) and an empty target.
 Start the service before PostgreSQL. Use the same first-start import in
@@ -172,7 +173,8 @@ During shared-memory initialization, before children start, the postmaster:
 2. Syncs the [Pending guard](#external-admission-guard), `global/pg_wal.inventory`
    and an unassigned `global/pg_wal.binding`. The inventory records each
    segment's start LSN, device, inode, size and CRC32, including unused
-   preallocations and recycled files. The binding ties its checksum to
+   preallocations and recycled files, plus the original `pg_control` CRC32.
+   The binding ties the inventory checksum to
    the physical directory, conversion ID, source checkpoint, validated
    end and range checksum. The Pending guard has a zero store ID.
 3. Uses the [reservation protocol](ipc.md#external-service-protocol) to
@@ -197,7 +199,44 @@ After it, retry is read-only: reverify the same snapshot without a second
 upload, including if only the service recorded verification. An unpaired
 initial guard, missing inventory, missing assigned target or Verified
 guard without its service receipt fails closed. Use fresh disposable
-fixtures; the earlier reservation-only format has no source inventory.
+fixtures; earlier test formats lack the complete source inventory.
+
+### Postmaster cutover test
+
+**This test deletes native WAL segments.** `just recovery-test` creates
+isolated disposable clusters. Only the uninstalled `recovery-test` build
+with `PG_WSPD_TEST_OWNER=cutover` continues past Verified. The synthetic
+handoff and live-test switch are incompatible with this mode. The installed
+provider cannot activate a cluster or reopen one after cutover.
+
+The [postmaster](../../crates/core/src/bootstrap.rs) completes the
+[ordered conversion](#import-and-activation) before launching children:
+
+- **Retiring:** Recheck the entire local inventory and control file, then
+  durably publish intent. Recheck each file's identity, length and CRC32,
+  unlink in segment order and sync the directory after each removal.
+  Preserve `pg_wal`, `archive_status` and `summaries`. Publish
+  `global/pg_wal.retired` only after verifying that the directory contains
+  just those two subdirectories.
+- **Active:** The service checks that receipt and the pinned import,
+  renames `external.verified` to `external.active` and syncs its target.
+  Only after the acknowledgement does the postmaster publish its Active
+  guard. Startup must pin the snapshot and complete ordinary recovery
+  before `resume` authorizes the first external write.
+
+On a Retiring retry, validate the full service image through the original
+shutdown checkpoint without relying on any missing native segment. Only
+a missing prefix of the inventoried names is explainable. Reject modified
+or replaced survivors. If the service is already Active, require the
+local retirement receipt and unchanged import before completing activation.
+
+Active restarts use the latest retained service snapshot, not the import
+end or local files. No second upload occurs even with bootstrap still on.
+After a backend crash, the postmaster can surrender its generation to the
+same service during shared-memory recreation. A replacement service
+requires a new postmaster. The [fixtures](../../crates/io/tests/service/recovery.rs)
+exercise both transitions, interrupted unlink and activation, checkpoint
+reclamation of the original segment, crash redo and clean shutdown.
 
 ### Recovery-only IPC test
 
@@ -259,7 +298,7 @@ automatic crash restart. They do not implement permanent binding,
 automatic cutover or postmaster supervision, and do
 not prove power-loss durability.
 
-### External activation design (future)
+### External activation design
 
 Use the [core-owned selector](#external-admission-guard) `wal_storage_provider=pg_wspd`
 and a dedicated [external service](ipc.md#external-service-protocol).
@@ -444,8 +483,9 @@ postmaster startup. The fork checks for paired metadata, validates the
 guard if present and enforces the [startup profile](../design.md#external-mode-admission).
 After preload, it rejects both missing registration and native-only API v3
 before staging can claim a target. **No production path creates these
-files or admits external startup yet.** Only the [import test](#postmaster-import-test)
-publishes and reconciles Pending and Verified records. Reloads cannot
+files or admits external startup yet.** The [import test](#postmaster-import-test)
+stops at Verified; the [cutover test](#postmaster-cutover-test) proceeds
+through Active. Reloads cannot
 turn off `fsync` or enable WAL summarization or slot synchronization
 while the external selector is active.
 

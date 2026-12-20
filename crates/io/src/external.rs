@@ -6,7 +6,9 @@ use std::{
 
 use pg_wspd_protocol::{
     Grant, Identity,
-    external::{Binding, Completion, Context, Operation, Pending, Server, Snapshot, Start},
+    external::{
+        Binding, Completion, Context, Conversion, Operation, Pending, Server, Snapshot, Start,
+    },
     load_record, publish_record,
 };
 use pg_wspd_storage::{SegmentStore, StoreConfig};
@@ -46,6 +48,7 @@ impl LocalBinding for Binding {
             Self::GUARD,
             Self::LOCAL,
             Self::INVENTORY,
+            Self::RETIRED,
             pg_wspd_protocol::Binding::PENDING,
             pg_wspd_protocol::Binding::COMPLETED,
             "pg_wspd.stage",
@@ -74,7 +77,9 @@ fn present(path: &Path) -> io::Result<bool> {
 }
 
 enum Phase {
-    Pending,
+    Pending {
+        reservation: bool,
+    },
     Importing {
         next: u64,
         checksum: crc32fast::Hasher,
@@ -89,6 +94,7 @@ enum Phase {
 }
 
 const VERIFIED: &str = "external.verified";
+const ACTIVE: &str = "external.active";
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +106,18 @@ struct Receipt {
 }
 
 impl Receipt {
+    fn load(target: &Path) -> io::Result<Option<(Self, bool)>> {
+        match (
+            load_record(&target.join(VERIFIED))?,
+            load_record(&target.join(ACTIVE))?,
+        ) {
+            (None, None) => Ok(None),
+            (Some(receipt), None) => Ok(Some((receipt, false))),
+            (None, Some(receipt)) => Ok(Some((receipt, true))),
+            (Some(_), Some(_)) => Err(reject("conflicting WAL conversion receipts")),
+        }
+    }
+
     fn new(binding: Binding, source: Pending, snapshot: Snapshot) -> Self {
         Self {
             store_id: binding.identity.store_id,
@@ -107,6 +125,49 @@ impl Receipt {
             source,
             snapshot,
         }
+    }
+
+    fn check(target: &Path, data: &Path, binding: Binding, snapshot: Snapshot) -> io::Result<()> {
+        let receipt = Self::load(target)?;
+        let Some(source) = binding.pending else {
+            return if receipt.is_none() {
+                Ok(())
+            } else {
+                Err(reject(
+                    "converted WAL target cannot serve a synthetic primary",
+                ))
+            };
+        };
+        let phase = binding.phase(data)?;
+        if phase != Conversion::Active {
+            binding.check_import(snapshot)?;
+        }
+        let Some((saved, active)) = receipt else {
+            return if phase == Conversion::Pending {
+                Ok(())
+            } else {
+                Err(reject("missing service WAL verification receipt"))
+            };
+        };
+        binding.check_import(saved.snapshot)?;
+        if saved != Self::new(binding, source, saved.snapshot)
+            || saved.snapshot.through != source.end
+            || (phase != Conversion::Active && snapshot != saved.snapshot)
+        {
+            return Err(reject("mismatched verified WAL import"));
+        }
+        if phase == Conversion::Active {
+            if !active
+                || snapshot.id < saved.snapshot.id
+                || snapshot.through < source.end
+                || snapshot.next_segno < saved.snapshot.next_segno
+            {
+                return Err(reject("missing or inconsistent active WAL store"));
+            }
+        } else if active && (phase != Conversion::Retiring || !binding.retired(data)?) {
+            return Err(reject("service activation without local WAL retirement"));
+        }
+        Ok(())
     }
 }
 
@@ -138,14 +199,6 @@ impl Session {
         start: Start,
     ) -> io::Result<Completion> {
         let create = start.binding.identity.generation == 0;
-        if start.binding.pending.is_some() {
-            if start.reset {
-                return Err(reject("cannot reset a pending WAL reservation"));
-            }
-            if capacity < start.binding.import_bytes()? {
-                return Err(reject("insufficient external WAL capacity"));
-            }
-        }
         let owner = Owner::prepare(
             target,
             current.as_ref().map(|s| &s.owner),
@@ -154,8 +207,13 @@ impl Session {
             create,
             start.reset,
         )?;
-        let data = PathBuf::from(format!("/proc/{}/cwd", start.pid));
+        let data = owner.data_path();
         start.binding.verify(&data)?;
+        let reservation =
+            start.binding.pending.is_some() && start.binding.phase(&data)? != Conversion::Active;
+        if reservation && (start.reset || capacity < start.binding.import_bytes()?) {
+            return Err(reject("invalid WAL reservation reset or capacity"));
+        }
         let binding = owner.binding();
         let id = binding.identity;
         let config = StoreConfig {
@@ -183,27 +241,11 @@ impl Session {
             coordinator: client,
             checkpointer_ticket: random_id()?,
             checkpointer: None,
-            phase: Phase::Pending,
+            phase: Phase::Pending { reservation },
             store,
         };
         let snapshot = session.snapshot()?;
-        let receipt = load_record::<Receipt>(&target.join(VERIFIED))?;
-        if let Some(source) = binding.pending {
-            binding.check_import(snapshot)?;
-            if receipt.is_some() {
-                if snapshot.through != source.end
-                    || receipt != Some(Receipt::new(binding, source, snapshot))
-                {
-                    return Err(reject("mismatched verified WAL import"));
-                }
-            } else if start.binding.verified(&data)? {
-                return Err(reject("missing service WAL verification receipt"));
-            }
-        } else if receipt.is_some() {
-            return Err(reject(
-                "verified WAL target cannot serve a synthetic primary",
-            ));
-        }
+        Receipt::check(target, &data, binding, snapshot)?;
         session.owner.publish(target)?;
         current.replace(session);
         Ok(Completion {
@@ -213,6 +255,20 @@ impl Session {
                 generation: id.generation,
                 transition: binding.transition,
             },
+            ..Default::default()
+        })
+    }
+
+    fn handoff(&mut self, snapshot: Snapshot) -> io::Result<Completion> {
+        let ticket = random_id()?;
+        self.phase = Phase::Recovering {
+            ticket,
+            startup: None,
+        };
+        Ok(Completion {
+            snapshot,
+            ticket,
+            checkpointer_ticket: self.checkpointer_ticket,
             ..Default::default()
         })
     }
@@ -233,8 +289,7 @@ impl Session {
         } = op
         {
             if ctx.client != self.coordinator
-                || !matches!(self.phase, Phase::Pending)
-                || reservation != self.owner.binding().pending.is_some()
+                || !matches!(self.phase, Phase::Pending { reservation: expected } if reservation == expected)
             {
                 return Err(reject("wrong external WAL confirmation port"));
             }
@@ -255,24 +310,40 @@ impl Session {
                     ..Default::default()
                 });
             }
-            let ticket = random_id()?;
             self.owner.confirm(target, transition)?;
-            self.phase = Phase::Recovering {
-                ticket,
-                startup: None,
-            };
-            return Ok(Completion {
-                snapshot,
-                ticket,
-                checkpointer_ticket: self.checkpointer_ticket,
-                ..Default::default()
-            });
+            return self.handoff(snapshot);
         }
         self.owner.check()?;
         let binding = self.owner.binding();
-        if let Some(source) = binding.pending {
+        if let Some(source) = binding.pending
+            && matches!(
+                self.phase,
+                Phase::Importing { .. } | Phase::Verifying | Phase::Verified
+            )
+        {
             if ctx.client != self.coordinator {
                 return Err(reject("only the importing postmaster may access WAL"));
+            }
+            if let Operation::Activate { conversion_id } = op {
+                let data = self.owner.data_path();
+                binding.verify(&data)?;
+                if !matches!(self.phase, Phase::Verified)
+                    || ctx.snapshot != snapshot.id
+                    || binding.conversion_id != conversion_id
+                    || binding.phase(&data)? != Conversion::Retiring
+                    || !binding.retired(&data)?
+                {
+                    return Err(reject(
+                        "external WAL activation requires durable retirement",
+                    ));
+                }
+                Receipt::check(target, &data, binding, snapshot)?;
+                if !present(&target.join(ACTIVE))? {
+                    fs::rename(target.join(VERIFIED), target.join(ACTIVE))?;
+                }
+                File::open(target)?.sync_all()?;
+                self.owner.check()?;
+                return self.handoff(snapshot);
             }
             if !matches!(op, Operation::Read { .. }) {
                 self.import(target, ctx, op, source, snapshot)?;
@@ -298,6 +369,14 @@ impl Session {
                     && startup.is_none()
                     && ctx.client != self.coordinator =>
             {
+                if binding.pending.is_some() {
+                    let data = self.owner.data_path();
+                    binding.verify(&data)?;
+                    if binding.phase(&data)? != Conversion::Active {
+                        return Err(reject("cannot pin WAL before local activation"));
+                    }
+                    Receipt::check(target, &data, binding, snapshot)?;
+                }
                 *startup = Some(ctx.client);
                 Ok(())
             }
@@ -416,7 +495,12 @@ impl Session {
                     && *next == source.end
                     && checksum.clone().finalize() == source.checksum =>
             {
-                self.store.flush(through)?;
+                let published = self.store.flush(through)?;
+                // Revoke the import writer under the lock. Startup must
+                // resume a read-only snapshot even on uninterrupted cutover.
+                if self.store.recover()? != published {
+                    return Err(reject("WAL import changed before verification"));
+                }
                 self.phase = Phase::Verifying;
             }
             (
@@ -434,8 +518,8 @@ impl Session {
             {
                 let path = target.join(VERIFIED);
                 let receipt = Receipt::new(binding, source, snapshot);
-                match load_record::<Receipt>(&path)? {
-                    Some(saved) if saved == receipt => (),
+                match Receipt::load(target)? {
+                    Some((saved, _)) if saved == receipt => (),
                     Some(_) => return Err(reject("mismatched WAL verification receipt")),
                     None => publish_record(&path, &receipt)?,
                 }
@@ -461,8 +545,13 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
         populated = true;
         let kind = entry.file_type()?;
         match entry.file_name().to_str() {
-            Some(Binding::RECORD | "external.owner.next" | VERIFIED | "external.verified.next")
-                if kind.is_file() => {}
+            Some(
+                Binding::RECORD
+                | "external.owner.next"
+                | VERIFIED
+                | "external.verified.next"
+                | ACTIVE,
+            ) if kind.is_file() => {}
             Some("images") if kind.is_dir() => (),
             _ => return Err(reject("not an external WAL target")),
         }

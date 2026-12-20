@@ -20,7 +20,7 @@ use pgrx::prelude::*;
 
 use super::{format_lsn, ipc, shared};
 
-const _: () = assert!(pg_sys::WAL_STORAGE_RECOVERY_API_VERSION == 1);
+const _: () = assert!(pg_sys::WAL_STORAGE_RECOVERY_API_VERSION == 2);
 const _: () = assert!(pg_sys::WAL_STORAGE_WRITER_API_VERSION == 2);
 const _: () = assert!(MAX_PAYLOAD.is_multiple_of(pg_sys::XLOG_BLCKSZ as usize));
 
@@ -42,7 +42,14 @@ thread_local! {
 }
 
 pub(super) fn owner_test() -> bool {
-    std::env::var_os("PG_WSPD_TEST_OWNER").as_deref() == Some(std::ffi::OsStr::new("1"))
+    matches!(
+        std::env::var("PG_WSPD_TEST_OWNER").as_deref(),
+        Ok("1" | "cutover")
+    )
+}
+
+fn cutover() -> bool {
+    std::env::var_os("PG_WSPD_TEST_OWNER").as_deref() == Some(std::ffi::OsStr::new("cutover"))
 }
 
 pub(super) fn register() {
@@ -54,12 +61,15 @@ pub(super) fn register() {
     }
     let provider = pg_sys::WalStorageRecoveryProvider {
         api_version: pg_sys::WAL_STORAGE_RECOVERY_API_VERSION,
+        require_binding: owner_test(),
         startup: Some(startup),
         read_page: Some(read_page),
         resume: Some(resume),
     };
     unsafe { pg_sys::RegisterWalStorageRecoveryProvider(&provider) };
-    if std::env::var_os("PG_WSPD_TEST_LIVE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if cutover()
+        || std::env::var_os("PG_WSPD_TEST_LIVE").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
         let writer = pg_sys::WalStorageWriter {
             api_version: pg_sys::WAL_STORAGE_WRITER_API_VERSION,
             init_process: Some(init_process),
@@ -79,16 +89,14 @@ pub(super) fn init() -> State {
             "pg_wspd needs {slots} external WAL clients; service limit is {MAX_CLIENTS}"
         );
     }
-    if owner_test() {
-        let verified =
-            ipc::import().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL import: {e}"));
-        pg_sys::FATAL!(
-            "pg_wspd verified external WAL generation {}; retirement and activation are disabled",
-            verified.identity.generation
-        );
-    }
+    let handoff = if owner_test() {
+        ipc::start_external(cutover())
+            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL import: {e}"))
+    } else {
+        handoff().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}"))
+    };
     State {
-        handoff: handoff().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}")),
+        handoff,
         writable: AtomicBool::new(false),
         fenced: AtomicBool::new(false),
     }

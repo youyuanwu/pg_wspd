@@ -20,6 +20,7 @@ installed headers and extension build.
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
 | Enabled | Import test | The [postmaster](recovery.md#postmaster-import-test) imports and verifies shutdown WAL, stopping before local retirement. |
+| Enabled | Cutover test | The [postmaster](recovery.md#postmaster-cutover-test) retires local segments, activates the service and issues a recovery handoff. |
 | Enabled | Recovery test | Use the separate [recovery-only provider](#recovery-only-provider). Stop after `resume`, before WAL insertion. |
 | Enabled | Live test | Register the [external writer](#external-writer) as well. Use IPC for all primary WAL writes and barriers. |
 | Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
@@ -28,8 +29,8 @@ Both builds include the [admission guard](recovery.md#external-admission-guard)
 and the postmaster-only `wal_storage_provider` selector. The default `native`
 also covers pass-through and staging. `pg_wspd` requests external storage;
 neither a missing provider nor API v3 can satisfy it. Preload registration
-allows Pending and Verified reconciliation before children start. Core still refuses
-writer registration and recovery on clusters with external metadata.
+allows reconciliation before children start. An unbound provider cannot
+register a writer or enter recovery on a cluster with external metadata.
 
 Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
 and future recovery helpers separate. Use `#ifdef USE_WAL_STORAGE_MANAGER` at narrow
@@ -204,8 +205,11 @@ distinction between the PG19 tests and enabled IPC behavior.
 
 ## Recovery-only provider
 
-`RegisterWalStorageRecoveryProvider` registers a versioned table separately
-from API v3. It requires the external selector and exclusive preload
+`RegisterWalStorageRecoveryProvider` registers recovery API v2 separately
+from native API v3. Its `require_binding` flag makes core recheck the
+Active guard and binding at startup, after postmaster conversion. A
+synthetic recovery provider instead requires both files to be absent.
+It requires the external selector and exclusive preload
 registration. It cannot authorize writes. The [PG19 implementation](../../postgres/src/backend/access/transam/walexternal.c)
 calls `startup` for the pinned inventory, `read_page` for full physical
 pages and their coverage bitmaps, then `resume` with the snapshot ID

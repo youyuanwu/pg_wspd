@@ -631,14 +631,17 @@ impl Postgres<'_> {
         cmd
     }
 
-    fn session(&self, expected: &str) -> Child {
-        let mut child = self
-            .psql()
+    pub(super) fn interactive(&self) -> Child {
+        self.psql()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn session(&self, expected: &str) -> Child {
+        let mut child = self.interactive();
         writeln!(child.stdin.as_mut().unwrap(), "{STATUS};").unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.as_mut().unwrap())
@@ -745,7 +748,10 @@ fn pins_service_across_backends_and_fences_on_failure() {
 }
 
 fn crash_backend(pg: &Postgres<'_>, expected: &str) {
-    let mut victim = pg.session(expected);
+    crash_session(pg, pg.session(expected));
+}
+
+pub(super) fn crash_session(pg: &Postgres<'_>, mut victim: Child) {
     writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
     let mut pid = String::new();
     BufReader::new(victim.stdout.as_mut().unwrap())

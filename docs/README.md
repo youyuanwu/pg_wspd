@@ -20,15 +20,16 @@ Leave `wal_storage_provider=native` (the default), including for staging.
 The installed provider cannot satisfy the [external selector](architecture/recovery.md#external-admission-guard).
 Selecting `pg_wspd` does not convert a cluster.
 
-**External WAL is test-only.** The [standalone external service](architecture/ipc.md#external-service-protocol)
-supplies [PG19 recovery tests](architecture/recovery.md#recovery-only-ipc-test)
-with immutable WAL over IPC. Separate [live tests](architecture/recovery.md#live-ipc-test)
-exercise commits, checkpoint-driven reclamation, crash redo and shutdown
-without local segments.
-They require a disposable cluster and a synthetic owner, not a real conversion.
-The [postmaster import test](architecture/recovery.md#postmaster-import-test)
-reserves an empty target, uploads and verifies fresh shutdown WAL over IPC,
-then deliberately stops with all native files intact. **Verified is not Active.**
+**External WAL is test-only.** The [postmaster cutover tests](architecture/recovery.md#postmaster-cutover-test)
+start from disposable native `initdb` clusters. The real postmaster imports
+and verifies WAL, retires local segments, activates the
+[standalone service](architecture/ipc.md#external-service-protocol) and
+starts PostgreSQL with external-only WAL. Run `just recovery-test` rather
+than pointing the uninstalled adapter at an existing cluster.
+The [import-only test](architecture/recovery.md#postmaster-import-test)
+stops before deletion. The [recovery-only](architecture/recovery.md#recovery-only-ipc-test)
+and [live writer](architecture/recovery.md#live-ipc-test) fixtures still
+use synthetic ownership to inject specific WAL images and faults.
 The `wal/v2` service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the

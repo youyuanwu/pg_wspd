@@ -10,10 +10,10 @@ use super::{client::Channel, *};
 mod requester;
 mod reservation;
 pub use requester::{Client, Handoff};
-pub use reservation::{Inventory, NativeSegment, Pending};
+pub use reservation::{Conversion, Inventory, NativeSegment, Pending};
 
-const NAME: &str = "pg_wspd/segments/v2";
-const VERSION: u32 = 2;
+const NAME: &str = "pg_wspd/segments/v3";
+const VERSION: u32 = 3;
 const START: u32 = 10;
 const PIN: u32 = 11;
 const CHECKPOINTER: u32 = 12;
@@ -21,6 +21,7 @@ const REMOVE: u32 = 13;
 const CHECK_EMPTY: u32 = 14;
 const CONFIRM_RESERVATION: u32 = 15;
 const VERIFY_IMPORT: u32 = 16;
+const ACTIVATE: u32 = 17;
 const UNALLOCATED: u32 = 7;
 const MAX_REPLY: usize = MAX_PAYLOAD + MAX_PAYLOAD / 8;
 const ORDINARY: Duration = Duration::from_secs(30);
@@ -136,6 +137,9 @@ pub enum Operation<'a> {
         end: u64,
         checksum: u32,
     },
+    Activate {
+        conversion_id: u128,
+    },
     Attach,
     Checkpointer {
         ticket: u128,
@@ -212,10 +216,16 @@ impl Header {
             || (!matches!(operation, READ | WRITE) && offset != 0)
             || (matches!(
                 operation,
-                PIN | RESUME | CONFIRM | CONFIRM_RESERVATION | CHECKPOINTER | VERIFY_IMPORT
+                PIN | RESUME
+                    | CONFIRM
+                    | CONFIRM_RESERVATION
+                    | CHECKPOINTER
+                    | VERIFY_IMPORT
+                    | ACTIVATE
             ) != (token != 0))
-            || (!matches!(operation, READ | PIN | RESUME | VERIFY_IMPORT) && self.snapshot != 0)
-            || (matches!(operation, PIN | RESUME | VERIFY_IMPORT) && self.snapshot == 0)
+            || (!matches!(operation, READ | PIN | RESUME | VERIFY_IMPORT | ACTIVATE)
+                && self.snapshot != 0)
+            || (matches!(operation, PIN | RESUME | VERIFY_IMPORT | ACTIVATE) && self.snapshot == 0)
         {
             return Err(invalid("invalid external WAL header"));
         }
@@ -247,6 +257,9 @@ impl Header {
                 conversion_id: token,
                 end: lsn,
                 checksum: u32::from_le_bytes(bytes.try_into().unwrap()),
+            }),
+            (ACTIVATE, 0, 0) if lsn == 0 => Ok(Operation::Activate {
+                conversion_id: token,
             }),
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (CHECKPOINTER, 0, 0) if lsn == 0 => Ok(Operation::Checkpointer { ticket: token }),

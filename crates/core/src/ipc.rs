@@ -105,13 +105,21 @@ fn cluster_identity() -> Identity {
 }
 
 #[cfg(feature = "recovery-test")]
-pub(super) fn import() -> io::Result<pg_wspd_protocol::external::Binding> {
+pub(super) fn start_external(cutover: bool) -> io::Result<pg_wspd_protocol::external::Handoff> {
     if GENERATION.get().is_some() || STORE_ID.get().is_some() {
         return Err(io::Error::other(
             "external WAL ownership cannot use manual IDs",
         ));
     }
-    bootstrap::import(cluster_identity(), BOOTSTRAP.get(), &directory())
+    let handoff = bootstrap::start_external(
+        cluster_identity(),
+        BOOTSTRAP.get(),
+        &directory(),
+        cutover,
+        PIN.get(),
+    )?;
+    PIN.set(Some(handoff.server));
+    Ok(handoff)
 }
 
 pub(super) fn init_probe() -> Option<Probe> {

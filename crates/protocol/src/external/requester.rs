@@ -49,13 +49,40 @@ impl Client {
             ));
         }
         let (client, binding, confirmed) = Self::claim(root, start, server, wait, None, persist)?;
-        Ok(Handoff {
+        Ok(client.handoff(binding, confirmed))
+    }
+
+    fn handoff(&self, binding: Binding, confirmed: Completion) -> Handoff {
+        Handoff {
             binding,
-            server: client.channel.server,
+            server: self.channel.server,
             snapshot: confirmed.snapshot,
             ticket: confirmed.ticket,
             checkpointer_ticket: confirmed.checkpointer_ticket,
-        })
+        }
+    }
+
+    pub fn restart(
+        root: &Path,
+        binding: Binding,
+        server: Option<u128>,
+        wait: Wait,
+    ) -> io::Result<Handoff> {
+        let data = Path::new(".");
+        if Binding::load_import(data)? != Some(binding)
+            || binding.phase(data)? != Conversion::Active
+        {
+            return Err(invalid("external WAL restart requires active ownership"));
+        }
+        let start = Start {
+            binding,
+            pid: std::process::id(),
+            reset: server.is_some(),
+        };
+        let (client, binding, confirmed) = Self::claim(root, start, server, wait, None, |next| {
+            publish_record(Path::new(Binding::LOCAL), &next)
+        })?;
+        Ok(client.handoff(binding, confirmed))
     }
 
     /// Caller holds the PGDATA lock and has validated the native source.
@@ -82,7 +109,7 @@ impl Client {
         Ok((client, binding, confirmed.snapshot))
     }
 
-    pub fn verify_import(mut self, binding: Binding) -> io::Result<()> {
+    pub fn verify_import(&mut self, binding: Binding) -> io::Result<()> {
         let source = binding
             .pending
             .ok_or_else(|| invalid("missing WAL import evidence"))?;
@@ -94,6 +121,17 @@ impl Client {
         header.token = binding.conversion_id;
         self.send(header, &source.checksum.to_le_bytes(), &mut [], &mut [])?;
         binding.publish_verified()
+    }
+
+    pub fn activate(mut self, binding: Binding) -> io::Result<Handoff> {
+        if self.identity != binding.identity || !binding.retired(Path::new("."))? {
+            return Err(invalid("missing native WAL retirement receipt"));
+        }
+        let mut header = self.header(ACTIVATE, 0, 0)?;
+        header.token = binding.conversion_id;
+        let confirmed = self.send(header, &[], &mut [], &mut [])?;
+        binding.publish_active()?;
+        Ok(self.handoff(binding, confirmed))
     }
 
     fn claim(
@@ -110,7 +148,7 @@ impl Client {
             return Err(invalid("cannot surrender without a pinned WAL server"));
         }
         let mut client = Self::open(root, binding.identity, server, wait)?;
-        let reservation = binding.pending.is_some();
+        let reservation = inventory.is_some();
         if let Some(inventory) = inventory {
             match Binding::load_import(Path::new("."))? {
                 None if binding.identity.generation == 0 => {
@@ -142,9 +180,15 @@ impl Client {
         }
         if reservation {
             binding.check_import(reserved.snapshot)?;
-            if reserved.snapshot.through == 0 && binding.verified(Path::new("."))? {
+            if reserved.snapshot.through == 0
+                && binding.phase(Path::new("."))? != Conversion::Pending
+            {
                 return Err(corrupt("verified WAL import is missing"));
             }
+        } else if let Some(source) = binding.pending
+            && reserved.snapshot.through < source.end
+        {
+            return Err(corrupt("active WAL snapshot precedes import"));
         }
         binding.identity.store_id = grant.store_id;
         binding.identity.generation = grant.generation;
@@ -276,7 +320,9 @@ impl Client {
         } else if let Some(snapshot) = self.import {
             match op {
                 WRITE | FLUSH if snapshot.through == 0 => (),
-                READ | VERIFY_IMPORT if snapshot.through != 0 => header.snapshot = snapshot.id,
+                READ | VERIFY_IMPORT | ACTIVATE if snapshot.through != 0 => {
+                    header.snapshot = snapshot.id
+                }
                 _ => return Err(invalid("invalid WAL import operation")),
             }
         }
@@ -359,9 +405,10 @@ impl Client {
                         && (snap.first_segno >= snap.next_segno
                             || header.base.lsn.checked_add(u64::from(result.deferred == 0))
                                 != Some(snap.first_segno)))
-                    || (op == CONFIRM) != (result.ticket != 0)
-                    || (op == CONFIRM) != (result.checkpointer_ticket != 0)
-                    || (op == CONFIRM && result.ticket == result.checkpointer_ticket)
+                    || matches!(op, CONFIRM | ACTIVATE) != (result.ticket != 0)
+                    || matches!(op, CONFIRM | ACTIVATE) != (result.checkpointer_ticket != 0)
+                    || (matches!(op, CONFIRM | ACTIVATE)
+                        && result.ticket == result.checkpointer_ticket)
                     || (op != START && result.grant != Grant::default())
                     || payload.len() != out.len() + coverage.len()
                 {
