@@ -105,13 +105,13 @@ fn cluster_identity() -> Identity {
 }
 
 #[cfg(feature = "recovery-test")]
-pub(super) fn reservation() -> io::Result<pg_wspd_protocol::external::Binding> {
+pub(super) fn import() -> io::Result<pg_wspd_protocol::external::Binding> {
     if GENERATION.get().is_some() || STORE_ID.get().is_some() {
         return Err(io::Error::other(
             "external WAL ownership cannot use manual IDs",
         ));
     }
-    bootstrap::reservation(cluster_identity(), BOOTSTRAP.get())
+    bootstrap::import(cluster_identity(), BOOTSTRAP.get(), &directory())
 }
 
 pub(super) fn init_probe() -> Option<Probe> {

@@ -147,15 +147,20 @@ complete disposable coordinator and client example. Run it directly with
 
 There are two mutually exclusive claim types:
 
-**Postmaster reservation.** The [ownership fixture](recovery.md#postmaster-reservation-test)
+**Postmaster import.** The [import fixture](recovery.md#postmaster-import-test)
 uses `CheckEmpty` on the pinned service before creating the local intent.
-This is a preflight, not a lock: `Start` repeats admission against the
+This is a preflight, not a lock: `Start` repeats admission and capacity checks against the
 target and requires a matching [Pending binding](../../crates/protocol/src/external/reservation.rs)
 in the claimant's physical PGDATA. `ConfirmReservation` on the same port
 checks the published grant again and commits the generation. It returns
-neither startup nor checkpointer tickets. The reserved state rejects all
-WAL clients, including ordinary attaches, and cannot be reset into the
-synthetic protocol. The service does not parse PostgreSQL WAL records.
+neither startup nor checkpointer tickets. Ordinary attaches are rejected.
+Only this postmaster port can issue contiguous `Write` requests without
+zero suffixes followed by one `Flush` at the bound end and CRC32. After
+the barrier, only snapshot-bound reads and `VerifyImport` are allowed.
+The latter echoes the conversion ID, snapshot ID, end and checksum. The
+service syncs the verification receipt before replying and seals the port.
+Every import request uses the startup deadline. The service never parses
+PostgreSQL WAL records or converts an import claim to a synthetic one.
 
 **Synthetic primary.** This claim reserves an empty segment store for the
 [live tests](recovery.md#live-ipc-test).
@@ -173,10 +178,10 @@ WAL or retires local files. The test coordinator can pass a pinned startup
 ticket to a disposable PostgreSQL instance for reads and `resume`.
 The live fixture also uses that generation for writes, barriers and
 [checkpoint-driven removal](wal-storage.md#durable-segment-removal).
-[PostgreSQL conversion](recovery.md#import-and-activation) remains disabled.
+[PostgreSQL activation](recovery.md#import-and-activation) remains disabled.
 Empty synthetic snapshots must not authorize a PostgreSQL startup.
 
-Confirmation issues a separate random checkpointer ticket. The test adapter
+Synthetic confirmation issues a separate random checkpointer ticket. The test adapter
 redeems it at checkpointer attachment, binding one port for the generation.
 An ordinary attach cannot retire WAL. This is cooperative role separation,
 not authentication against the database user. The port can attach during
@@ -197,7 +202,7 @@ A successful flush returns the published version and exact requested LSN.
 ### PostgreSQL integration contract
 
 The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership)
-only for Pending reservations today.
+through Verified today, not for active external recovery or writing.
 `start` is a conditional transaction, not a backend attach. Its internal
 grant, local publication and confirmation steps reuse generation fencing.
 `start` on a new target also drives the [one-time import](recovery.md#import-and-activation).

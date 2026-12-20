@@ -361,9 +361,42 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
         .unwrap()
 }
 
+fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
+    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    let log = pg.0.join("postgres.log");
+    let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
+    let options = format!(
+        "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
+        library.display()
+    );
+    let output = pg
+        .ctl()
+        .env("PG_WSPD_TEST_OWNER", "1")
+        .env_remove("PG_WSPD_TEST_HANDOFF")
+        .env_remove("PG_WSPD_TEST_LIVE")
+        .arg("-l")
+        .arg(&log)
+        .args(["-o", &options, "start"])
+        .output()
+        .unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[offset..];
+    assert!(
+        !output.status.success() && messages.contains(expected),
+        "{messages}"
+    );
+    assert!(!pg.0.join("data/postmaster.pid").exists());
+    if expected.starts_with("verified external WAL") {
+        assert!(
+            messages.contains("imported WAL records over IPC"),
+            "{messages}"
+        );
+    }
+}
+
 #[test]
-#[ignore = "requires the PG19 postmaster reservation adapter; run just recovery-test"]
-fn postmaster_reservation() {
+#[ignore = "requires the PG19 postmaster import adapter; run just recovery-test"]
+fn postmaster_import() {
     #[derive(serde::Deserialize)]
     struct Owner {
         pending: bool,
@@ -382,7 +415,7 @@ fn postmaster_reservation() {
             .unwrap()
             .unwrap()
     };
-    let binding = || Binding::load_pending(&data).unwrap().unwrap();
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
     let control = fs::read(data.join("global/pg_control")).unwrap();
     let native = || {
         let mut files = std::collections::BTreeMap::new();
@@ -397,36 +430,15 @@ fn postmaster_reservation() {
     let original = native();
     assert!(!original.is_empty());
     let pg = Postgres(path);
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
-    let attempt = |settings: &str, expected: &str| {
-        let log = path.join("postgres.log");
-        let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
-        let options = format!(
-            "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
-            library.display()
-        );
-        let output = pg
-            .ctl()
-            .env("PG_WSPD_TEST_OWNER", "1")
-            .env_remove("PG_WSPD_TEST_HANDOFF")
-            .env_remove("PG_WSPD_TEST_LIVE")
-            .arg("-l")
-            .arg(&log)
-            .args(["-o", &options, "start"])
-            .output()
-            .unwrap();
-        let text = fs::read_to_string(&log).unwrap();
-        let messages = &text[offset..];
-        assert!(
-            !output.status.success() && messages.contains(expected),
-            "{messages}"
-        );
-        assert!(!data.join("postmaster.pid").exists());
-    };
+    let attempt = |settings: &str, expected: &str| import_attempt(&pg, settings, expected);
     let enabled = "pg_wspd.bootstrap=on";
     attempt("pg_wspd.bootstrap=off", "requires pg_wspd.bootstrap=on");
-    attempt(enabled, "pg_wspd external WAL reservation:");
+    attempt(enabled, "pg_wspd external WAL import:");
     assert!(!guard.exists() && !local.exists());
+    let small = service_with_capacity(path, BASE - 1);
+    attempt(enabled, "insufficient external WAL capacity");
+    assert!(!guard.exists() && !local.exists());
+    drop(small);
     let first = service(path);
     let staged = data.join(pg_wspd_protocol::Binding::COMPLETED);
     fs::write(&staged, b"not a conversion").unwrap();
@@ -437,14 +449,55 @@ fn postmaster_reservation() {
     attempt(enabled, "target is not empty");
     assert!(!guard.exists() && !local.exists());
     fs::remove_file(sentinel).unwrap();
-    attempt(
-        enabled,
-        "reserved external WAL generation 1; import and activation are disabled",
-    );
+    drop(first);
+
+    // Interrupt the first claim just after PGDATA's unassigned intent.
+    // The real service can then take over that exact intent.
+    use pg_wspd_protocol::external::{Completion, Operation, Server};
+    let mut preflight = Server::bind(&path.join("ipc")).unwrap();
+    thread::scope(|scope| {
+        let child = scope.spawn(|| attempt(enabled, "interrupted before grant"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !child.is_finished() {
+            assert!(Instant::now() < deadline);
+            if !preflight
+                .serve_one(|_, op| match op {
+                    Operation::CheckEmpty { .. } => Ok(Completion::default()),
+                    Operation::Start(_) => Err(io::Error::other("interrupted before grant")),
+                    _ => panic!("unexpected WAL access before grant"),
+                })
+                .unwrap()
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    });
+    drop(preflight);
+    let intent = binding();
+    assert_eq!(intent.identity.generation, 0);
+    assert!(!intent.verified(&data).unwrap());
+    assert_eq!(intent.inventory(&data).unwrap().0.len(), original.len());
+
+    // Stop after service verification but before the local phase change.
+    let first = service(path);
+    let promotion = guard.with_added_extension("next");
+    fs::create_dir(&promotion).unwrap();
+    attempt(enabled, "imported WAL records over IPC");
+    fs::remove_dir(promotion).unwrap();
     let initial = binding();
     assert_eq!(initial.identity.generation, 1);
     assert_eq!(initial, owner().binding);
     assert!(!owner().pending);
+    assert!(!initial.verified(&data).unwrap());
+    let receipt = target.join("external.verified");
+    assert!(
+        receipt.is_file(),
+        "{}",
+        fs::read_to_string(path.join("postgres.log")).unwrap()
+    );
+    let verified = fs::read(&receipt).unwrap();
+    let manifest = fs::read(target.join("images/segments")).unwrap();
+    assert_eq!(native(), original);
     assert_eq!(fs::metadata(&guard).unwrap().len(), 72);
     attempt("wal_storage_provider=native", "cannot use native WAL");
     attempt("pg_wspd.generation=1", "cannot use manual IDs");
@@ -453,7 +506,7 @@ fn postmaster_reservation() {
     // binding must remain at 1 and retry must finish the exact proposal.
     let blocker = local.with_added_extension("next");
     fs::create_dir(&blocker).unwrap();
-    attempt(enabled, "pg_wspd external WAL reservation:");
+    attempt(enabled, "pg_wspd external WAL import:");
     fs::remove_dir(blocker).unwrap();
     let proposed = owner();
     assert!(proposed.pending);
@@ -462,11 +515,17 @@ fn postmaster_reservation() {
     let replacement = service(path);
     attempt(
         "pg_wspd.bootstrap=off",
-        "reserved external WAL generation 2;",
+        "verified external WAL generation 2;",
     );
     let second = binding();
     assert_eq!(second, proposed.binding);
     assert!(!owner().pending);
+    assert!(second.verified(&data).unwrap());
+    assert_eq!(fs::read(&receipt).unwrap(), verified);
+    assert_eq!(fs::read(target.join("images/segments")).unwrap(), manifest);
+    fs::rename(&receipt, path.join("withheld-receipt")).unwrap();
+    attempt(enabled, "missing service WAL verification receipt");
+    fs::rename(path.join("withheld-receipt"), &receipt).unwrap();
     assert_eq!(second.identity.store_id, initial.identity.store_id);
     assert_ne!(second.transition, initial.transition);
     publish_record(&local, &initial).unwrap();
@@ -487,10 +546,36 @@ fn postmaster_reservation() {
     fs::rename(&data, path.join("copy")).unwrap();
     fs::rename(&original_dir, &data).unwrap();
     assert_eq!(owner().binding, second);
-    attempt(enabled, "reserved external WAL generation 3;");
+    let file = data.join("pg_wal").join(name(initial.start_lsn));
+    let withheld = path.join("original-segment");
+    fs::rename(&file, &withheld).unwrap();
+    fs::copy(&withheld, &file).unwrap();
+    attempt(enabled, "reservation or native source changed");
+    fs::rename(withheld, &file).unwrap();
+    attempt(
+        enabled,
+        "verified external WAL generation 3; retirement and activation are disabled",
+    );
     assert_eq!(binding(), owner().binding);
     let third = binding();
     drop(replacement);
+    assert_eq!(fs::read(target.join("images/segments")).unwrap(), manifest);
+    let end = third.pending.unwrap().end;
+    let wal = target.join("images/pg_wal");
+    assert_eq!(
+        fs::read_dir(&wal).unwrap().count() as u64,
+        end.div_ceil(BASE) - third.start_lsn / BASE
+    );
+    for base in (third.start_lsn..end).step_by(BASE as usize) {
+        let bytes = fs::read(wal.join(name(base))).unwrap();
+        let len = (end - base).min(BASE) as usize;
+        assert_eq!(bytes.len(), BASE as usize);
+        assert_eq!(
+            &bytes[..len],
+            &fs::read(data.join("pg_wal").join(name(base))).unwrap()[..len]
+        );
+        assert!(bytes[len..].iter().all(|&b| b == 0));
+    }
     fs::rename(&target, path.join("withheld-target")).unwrap();
     fs::create_dir(&target).unwrap();
     let _empty = service(path);
@@ -499,12 +584,104 @@ fn postmaster_reservation() {
     assert!(fs::read_dir(&target).unwrap().next().is_none());
     assert_eq!(native(), original);
     assert_eq!(fs::read(data.join("global/pg_control")).unwrap(), control);
-    assert_eq!(
-        fs::read_dir(path.join("withheld-target/images/pg_wal"))
-            .unwrap()
-            .count(),
-        0
+}
+
+#[test]
+#[ignore = "requires the PG19 postmaster import adapter; run just recovery-test"]
+fn verified_import_rechecks_coverage_and_decodes_over_ipc() {
+    use pg_wspd_protocol::{
+        Grant,
+        external::{Completion, Operation, Server, Snapshot},
+    };
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let real = service(path);
+    import_attempt(
+        &pg,
+        "pg_wspd.bootstrap=on",
+        "verified external WAL generation 1;",
     );
+    drop(real);
+    let initial = Binding::load_import(&data).unwrap().unwrap();
+    assert!(initial.verified(&data).unwrap());
+    let source = initial.pending.unwrap();
+    let snapshot = Snapshot {
+        id: 2,
+        first_segno: initial.start_lsn / BASE,
+        next_segno: source.end.div_ceil(BASE),
+        through: source.end,
+    };
+    let mut server = Server::bind(&path.join("ipc")).unwrap();
+    for (bad_suffix, expected) in [
+        (true, "unexpected imported WAL coverage"),
+        (false, "incorrect resource manager data checksum"),
+    ] {
+        let mut injected = false;
+        let mut comparing = true;
+        thread::scope(|scope| {
+            let child = scope.spawn(|| import_attempt(&pg, "pg_wspd.bootstrap=on", expected));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !child.is_finished() {
+                assert!(Instant::now() < deadline);
+                if !server
+                    .serve_one(|ctx, op| {
+                        let mut reply = Completion {
+                            snapshot,
+                            ..Default::default()
+                        };
+                        match op {
+                            Operation::Start(start) => {
+                                reply.grant = Grant {
+                                    store_id: ctx.identity.store_id,
+                                    generation: ctx.identity.generation + 1,
+                                    transition: start.binding.transition.wrapping_add(1).max(1),
+                                };
+                            }
+                            Operation::Confirm {
+                                reservation: true, ..
+                            } => (),
+                            Operation::Read {
+                                segno,
+                                offset,
+                                out,
+                                coverage,
+                            } => {
+                                assert_eq!(ctx.snapshot, snapshot.id);
+                                let pos = segno * BASE + u64::from(offset);
+                                let end = pos + out.len() as u64;
+                                let file = path.join("target/images/pg_wal").join(name(pos));
+                                fs::File::open(file)
+                                    .unwrap()
+                                    .read_exact_at(out, u64::from(offset))
+                                    .unwrap();
+                                if end <= source.end {
+                                    coverage.fill(0xff);
+                                }
+                                if bad_suffix && pos == source.end {
+                                    coverage[0] = 1;
+                                    injected = true;
+                                } else if !comparing && (pos..end).contains(&source.checkpoint) {
+                                    // The byte comparison succeeds; only PG's decoder sees the damage.
+                                    out[(source.checkpoint - pos) as usize + 4] ^= 1;
+                                    injected = true;
+                                }
+                                comparing &= end != snapshot.next_segno * BASE;
+                            }
+                            _ => panic!("unexpected mutation of a published import"),
+                        }
+                        Ok(reply)
+                    })
+                    .unwrap()
+                {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        assert!(injected);
+    }
 }
 
 fn fixture(test: &str, case: &str, capacity: u64) {

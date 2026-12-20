@@ -863,6 +863,7 @@ name = "pg_wspd_io"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "crc32fast",
  "getrandom 0.4.4",
  "iceoryx2",
  "libc",

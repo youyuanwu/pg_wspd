@@ -80,13 +80,11 @@ pub(super) fn init() -> State {
         );
     }
     if owner_test() {
-        let directory = ipc::directory();
-        let reserved = ipc::reservation()
-            .and_then(|binding| Client::reserve(&directory, binding, ipc::wait))
-            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL reservation: {e}"));
+        let verified =
+            ipc::import().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL import: {e}"));
         pg_sys::FATAL!(
-            "pg_wspd reserved external WAL generation {}; import and activation are disabled",
-            reserved.identity.generation
+            "pg_wspd verified external WAL generation {}; retirement and activation are disabled",
+            verified.identity.generation
         );
     }
     State {
@@ -97,7 +95,7 @@ pub(super) fn init() -> State {
 }
 
 fn handoff() -> io::Result<Handoff> {
-    if Binding::load_pending(Path::new("."))?.is_some() {
+    if Binding::load_import(Path::new("."))?.is_some() {
         return Err(io::Error::other(
             "cannot use a test handoff with reserved WAL",
         ));

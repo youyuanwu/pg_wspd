@@ -134,7 +134,7 @@ pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn load_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    let Some(bytes) = load_bytes(path)? else {
+    let Some(bytes) = load_bytes(path, 4096)? else {
         return Ok(None);
     };
     let (payload, crc) = bytes.split_at(bytes.len() - 4);
@@ -147,7 +147,7 @@ pub fn load_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     Ok(Some(serde_json::from_slice(payload)?))
 }
 
-pub(super) fn load_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn load_bytes(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -157,7 +157,7 @@ pub(super) fn load_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
         other => other?,
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || !(5..=4096).contains(&meta.len()) {
+    if !meta.is_file() || !(5..=limit).contains(&meta.len()) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "invalid WAL metadata file",

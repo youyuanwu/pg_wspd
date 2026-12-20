@@ -154,7 +154,7 @@ An existing completed binding never restores the fresh flag, even with
 reset the postmaster still validates the fixed snapshot via IPC, but
 PostgreSQL reads the current checkpoint and replays WAL from native files.
 
-### Postmaster reservation test
+### Postmaster import test
 
 `just recovery-test` includes a separate [ownership fixture](../../crates/io/tests/service/recovery.rs)
 using a real PG19 postmaster and an independently started service.
@@ -168,23 +168,36 @@ During shared-memory initialization, before children start, the postmaster:
 
 1. Validates the fresh shutdown checkpoint and source range using the
    native bootstrap reader. For a new claim it checks that the service is
-   available and the target empty before writing any guard.
-2. Syncs the [Pending guard](#external-admission-guard) and an unassigned
-   `global/pg_wal.binding` with the physical directory identity, conversion ID,
-   source checkpoint, validated end and range checksum. The guard stays
-   stable with a zero store ID in this phase. The binding acquires the
-   service-assigned store ID, generation and transition ID on publication.
+   available and the target empty with room for the required whole segments.
+2. Syncs the [Pending guard](#external-admission-guard), `global/pg_wal.inventory`
+   and an unassigned `global/pg_wal.binding`. The inventory records each
+   segment's start LSN, device, inode, size and CRC32, including unused
+   preallocations and recycled files. The binding ties its checksum to
+   the physical directory, conversion ID, source checkpoint, validated
+   end and range checksum. The Pending guard has a zero store ID.
 3. Uses the [reservation protocol](ipc.md#external-service-protocol) to
-   confirm ownership. The service checks the local records against the
-   requesting process and its durable proposal. It grants no WAL access.
-   The test adapter deliberately raises `FATAL` before import.
+   obtain the store ID, generation and transition ID and confirm the
+   published binding. Only the importing postmaster can upload bytes
+   from the checkpoint segment start through the shutdown record end.
+4. Flushes once at that exact end. Compares all bytes and coverage against
+   the source and verifies the remaining segment suffix is unwritten zero
+   space. Runs [PG19's decoder](../../crates/core/src/reader.rs) again on
+   the pinned IPC snapshot, not local files. Reopens the native inventory
+   and rejects any replacement or modification before confirming verification.
+5. Requires the service's durable `external.verified` receipt before
+   publishing the local Verified guard with the assigned store ID.
+   **The test adapter deliberately raises `FATAL` here.** It does not
+   retire files, launch children or grant a recovery or live writer ticket.
 
 A retry revalidates the source and both records, even if the bootstrap
 flag remains set. A confirmed generation advances; an interrupted proposal
 with the old local generation is reissued exactly after owner death.
-An unpaired initial guard or a missing assigned target fails closed.
-This step does not implement the full source inventory, import,
-retirement, activation or shared-memory reset of a live external primary.
+Before the single barrier, recovery discards uncommitted images via undo.
+After it, retry is read-only: reverify the same snapshot without a second
+upload, including if only the service recorded verification. An unpaired
+initial guard, missing inventory, missing assigned target or Verified
+guard without its service receipt fails closed. Use fresh disposable
+fixtures; the earlier reservation-only format has no source inventory.
 
 ### Recovery-only IPC test
 
@@ -431,8 +444,8 @@ postmaster startup. The fork checks for paired metadata, validates the
 guard if present and enforces the [startup profile](../design.md#external-mode-admission).
 After preload, it rejects both missing registration and native-only API v3
 before staging can claim a target. **No production path creates these
-files or admits external startup yet.** Only the [reservation test](#postmaster-reservation-test)
-publishes and reconciles Pending records. Reloads cannot
+files or admits external startup yet.** Only the [import test](#postmaster-import-test)
+publishes and reconciles Pending and Verified records. Reloads cannot
 turn off `fsync` or enable WAL summarization or slot synchronization
 while the external selector is active.
 

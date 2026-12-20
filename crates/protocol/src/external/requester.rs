@@ -15,6 +15,7 @@ pub struct Client {
     channel: Channel<Header, Response>,
     identity: Identity,
     recovery: Option<Handoff>,
+    import: Option<Snapshot>,
 }
 
 fn corrupt(message: &'static str) -> io::Error {
@@ -29,6 +30,7 @@ impl Client {
             channel,
             identity,
             recovery: None,
+            import: None,
         })
     }
 
@@ -46,10 +48,10 @@ impl Client {
                 "pending WAL ownership cannot issue a startup handoff",
             ));
         }
-        let (server, binding, confirmed) = Self::claim(root, start, server, wait, persist)?;
+        let (client, binding, confirmed) = Self::claim(root, start, server, wait, None, persist)?;
         Ok(Handoff {
             binding,
-            server,
+            server: client.channel.server,
             snapshot: confirmed.snapshot,
             ticket: confirmed.ticket,
             checkpointer_ticket: confirmed.checkpointer_ticket,
@@ -57,8 +59,13 @@ impl Client {
     }
 
     /// Caller holds the PGDATA lock and has validated the native source.
-    /// No connection or startup capability survives the reservation.
-    pub fn reserve(root: &Path, binding: Binding, wait: Wait) -> io::Result<Binding> {
+    /// Only the confirming port may import; it receives no startup ticket.
+    pub fn reserve(
+        root: &Path,
+        binding: Binding,
+        inventory: &Inventory,
+        wait: Wait,
+    ) -> io::Result<(Self, Binding, Snapshot)> {
         if binding.pending.is_none() {
             return Err(invalid("expected pending external WAL ownership"));
         }
@@ -67,10 +74,26 @@ impl Client {
             pid: std::process::id(),
             reset: false,
         };
-        let (_, binding, _) = Self::claim(root, start, None, wait, |next| {
-            publish_record(Path::new(Binding::LOCAL), &next)
-        })?;
-        Ok(binding)
+        let (mut client, binding, confirmed) =
+            Self::claim(root, start, None, wait, Some(inventory), |next| {
+                publish_record(Path::new(Binding::LOCAL), &next)
+            })?;
+        client.import = Some(confirmed.snapshot);
+        Ok((client, binding, confirmed.snapshot))
+    }
+
+    pub fn verify_import(mut self, binding: Binding) -> io::Result<()> {
+        let source = binding
+            .pending
+            .ok_or_else(|| invalid("missing WAL import evidence"))?;
+        if self.identity != binding.identity || self.import.is_none_or(|s| s.through != source.end)
+        {
+            return Err(invalid("cannot verify an incomplete WAL import"));
+        }
+        let mut header = self.header(VERIFY_IMPORT, source.end, 4)?;
+        header.token = binding.conversion_id;
+        self.send(header, &source.checksum.to_le_bytes(), &mut [], &mut [])?;
+        binding.publish_verified()
     }
 
     fn claim(
@@ -78,8 +101,9 @@ impl Client {
         start: Start,
         server: Option<u128>,
         wait: Wait,
+        inventory: Option<&Inventory>,
         persist: impl FnOnce(Binding) -> io::Result<()>,
-    ) -> io::Result<(u128, Binding, Completion)> {
+    ) -> io::Result<(Self, Binding, Completion)> {
         let mut binding = start.binding;
         binding.validate()?;
         if start.reset && server.is_none() {
@@ -87,14 +111,14 @@ impl Client {
         }
         let mut client = Self::open(root, binding.identity, server, wait)?;
         let reservation = binding.pending.is_some();
-        if reservation {
-            match Binding::load_pending(Path::new("."))? {
+        if let Some(inventory) = inventory {
+            match Binding::load_import(Path::new("."))? {
                 None if binding.identity.generation == 0 => {
                     // Do not guard a fresh cluster for an unavailable or
                     // occupied target. Start repeats the check under the lock.
-                    let header = client.header(CHECK_EMPTY, 0, 0)?;
+                    let header = client.header(CHECK_EMPTY, binding.import_bytes()?, 0)?;
                     client.send(header, &[], &mut [], &mut [])?;
-                    binding.publish_intent()?;
+                    binding.publish_intent(inventory)?;
                 }
                 Some(saved) if saved == binding => (),
                 _ => return Err(invalid("external WAL reservation changed")),
@@ -112,9 +136,15 @@ impl Client {
             || binding.identity.generation.checked_add(1) != Some(grant.generation)
             || reserved.snapshot.first_segno < imported
             || (reserved.snapshot.through == 0 && reserved.snapshot.first_segno != imported)
-            || ((reservation || binding.identity.generation == 0) && reserved.snapshot.through != 0)
+            || (binding.identity.generation == 0 && reserved.snapshot.through != 0)
         {
             return Err(corrupt("invalid external WAL ownership proposal"));
+        }
+        if reservation {
+            binding.check_import(reserved.snapshot)?;
+            if reserved.snapshot.through == 0 && binding.verified(Path::new("."))? {
+                return Err(corrupt("verified WAL import is missing"));
+            }
         }
         binding.identity.store_id = grant.store_id;
         binding.identity.generation = grant.generation;
@@ -132,7 +162,7 @@ impl Client {
         if confirmed.snapshot != reserved.snapshot {
             return Err(corrupt("external WAL changed during confirmation"));
         }
-        Ok((client.channel.server, binding, confirmed))
+        Ok((client, binding, confirmed))
     }
 
     /// Claim the one startup port before reading any recovery pages.
@@ -211,7 +241,11 @@ impl Client {
 
     pub fn flush(&mut self, through: u64) -> io::Result<Snapshot> {
         let header = self.header(FLUSH, through, 0)?;
-        Ok(self.send(header, &[], &mut [], &mut [])?.snapshot)
+        let snapshot = self.send(header, &[], &mut [], &mut [])?.snapshot;
+        if self.import.is_some() {
+            self.import = Some(snapshot);
+        }
+        Ok(snapshot)
     }
 
     /// Return the confirmed new lower bound, unchanged only on deferral.
@@ -239,6 +273,12 @@ impl Client {
                 STATUS => (),
                 _ => return Err(invalid("read-only WAL recovery port")),
             }
+        } else if let Some(snapshot) = self.import {
+            match op {
+                WRITE | FLUSH if snapshot.through == 0 => (),
+                READ | VERIFY_IMPORT if snapshot.through != 0 => header.snapshot = snapshot.id,
+                _ => return Err(invalid("invalid WAL import operation")),
+            }
         }
         Ok(header)
     }
@@ -253,12 +293,15 @@ impl Client {
         header.check_range()?;
         let op = header.base.operation;
         let pin = self.recovery;
-        let timeout =
-            if pin.is_some() || matches!(op, START | CONFIRM | CONFIRM_RESERVATION | CHECK_EMPTY) {
-                RECOVERY
-            } else {
-                ORDINARY
-            };
+        let import = self.import;
+        let timeout = if pin.is_some()
+            || import.is_some()
+            || matches!(op, START | CONFIRM | CONFIRM_RESERVATION | CHECK_EMPTY)
+        {
+            RECOVERY
+        } else {
+            ORDINARY
+        };
         self.channel
             .exchange(header, bytes, timeout, |reply, payload| {
                 if reply.request != header {
@@ -298,6 +341,15 @@ impl Client {
                         && !(snap.first_segno * size..=snap.next_segno * size)
                             .contains(&snap.through))
                     || pin.is_some_and(|p| p.snapshot != snap)
+                    || import.is_some_and(|s| {
+                        if op == FLUSH {
+                            s.id.checked_add(1) != Some(snap.id)
+                                || s.first_segno != snap.first_segno
+                                || snap.next_segno != snap.through.div_ceil(size)
+                        } else {
+                            s != snap
+                        }
+                    })
                     || (pin.is_some()
                         && op == READ
                         && !(snap.first_segno..snap.next_segno).contains(&header.base.lsn))

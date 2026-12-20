@@ -10,7 +10,7 @@ use super::{client::Channel, *};
 mod requester;
 mod reservation;
 pub use requester::{Client, Handoff};
-pub use reservation::Pending;
+pub use reservation::{Inventory, NativeSegment, Pending};
 
 const NAME: &str = "pg_wspd/segments/v2";
 const VERSION: u32 = 2;
@@ -20,6 +20,7 @@ const CHECKPOINTER: u32 = 12;
 const REMOVE: u32 = 13;
 const CHECK_EMPTY: u32 = 14;
 const CONFIRM_RESERVATION: u32 = 15;
+const VERIFY_IMPORT: u32 = 16;
 const UNALLOCATED: u32 = 7;
 const MAX_REPLY: usize = MAX_PAYLOAD + MAX_PAYLOAD / 8;
 const ORDINARY: Duration = Duration::from_secs(30);
@@ -57,6 +58,10 @@ impl Binding {
             && (source.checkpoint < self.start_lsn
                 || source.checkpoint - self.start_lsn >= u64::from(id.segment_size)
                 || source.end <= source.checkpoint
+                || source
+                    .end
+                    .checked_next_multiple_of(id.segment_size.into())
+                    .is_none()
                 || source.end - source.checkpoint > u64::from(id.block_size))
         {
             return Err(invalid("invalid pending WAL checkpoint range"));
@@ -118,11 +123,18 @@ pub struct Context {
 }
 
 pub enum Operation<'a> {
-    CheckEmpty,
+    CheckEmpty {
+        required: u64,
+    },
     Start(Start),
     Confirm {
         transition: u128,
         reservation: bool,
+    },
+    VerifyImport {
+        conversion_id: u128,
+        end: u64,
+        checksum: u32,
     },
     Attach,
     Checkpointer {
@@ -200,22 +212,23 @@ impl Header {
             || (!matches!(operation, READ | WRITE) && offset != 0)
             || (matches!(
                 operation,
-                PIN | RESUME | CONFIRM | CONFIRM_RESERVATION | CHECKPOINTER
+                PIN | RESUME | CONFIRM | CONFIRM_RESERVATION | CHECKPOINTER | VERIFY_IMPORT
             ) != (token != 0))
-            || (!matches!(operation, READ | PIN | RESUME) && self.snapshot != 0)
-            || (matches!(operation, PIN | RESUME) && self.snapshot == 0)
+            || (!matches!(operation, READ | PIN | RESUME | VERIFY_IMPORT) && self.snapshot != 0)
+            || (matches!(operation, PIN | RESUME | VERIFY_IMPORT) && self.snapshot == 0)
         {
             return Err(invalid("invalid external WAL header"));
         }
         self.check_range()?;
         match (operation, len, bytes.len()) {
             (CHECK_EMPTY, 0, 0)
-                if lsn == 0
+                if lsn != 0
                     && identity.valid_primary()
+                    && lsn.is_multiple_of(identity.segment_size.into())
                     && identity.generation == 0
                     && identity.store_id == 0 =>
             {
-                Ok(Operation::CheckEmpty)
+                Ok(Operation::CheckEmpty { required: lsn })
             }
             (START, 1..=1024, n) if n == len && lsn == 0 => {
                 let start: Start =
@@ -229,6 +242,11 @@ impl Header {
             (CONFIRM | CONFIRM_RESERVATION, 0, 0) if lsn == 0 => Ok(Operation::Confirm {
                 transition: token,
                 reservation: operation == CONFIRM_RESERVATION,
+            }),
+            (VERIFY_IMPORT, 4, 4) => Ok(Operation::VerifyImport {
+                conversion_id: token,
+                end: lsn,
+                checksum: u32::from_le_bytes(bytes.try_into().unwrap()),
             }),
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (CHECKPOINTER, 0, 0) if lsn == 0 => Ok(Operation::Checkpointer { ticket: token }),

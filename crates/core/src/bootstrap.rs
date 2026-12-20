@@ -1,4 +1,4 @@
-//! Postmaster-only snapshot staging. Nothing here changes the native WAL path.
+//! Postmaster-only snapshot staging and test-only import. Native WAL is read-only.
 
 use std::{
     collections::BTreeMap,
@@ -59,6 +59,26 @@ struct Source {
 }
 
 impl Source {
+    #[cfg(feature = "recovery-test")]
+    fn inventory(&self) -> io::Result<pg_wspd_protocol::external::Inventory> {
+        use pg_wspd_protocol::external::{Inventory, NativeSegment};
+
+        let mut files = Vec::with_capacity(self.segments.len());
+        for (&start, file) in &self.segments {
+            let meta = file.metadata()?;
+            files.push(NativeSegment {
+                start,
+                device: meta.dev(),
+                inode: meta.ino(),
+                size: meta.len(),
+                checksum: chunks(0, self.size, |offset, bytes| {
+                    file.read_exact_at(bytes, offset)
+                })?,
+            });
+        }
+        Ok(Inventory(files))
+    }
+
     fn open(identity: Identity) -> io::Result<Self> {
         let size = u64::from(identity.segment_size);
         let mut segments = BTreeMap::new();
@@ -256,14 +276,16 @@ fn fresh_source(identity: Identity, token: Option<u128>) -> io::Result<(Source, 
 }
 
 #[cfg(feature = "recovery-test")]
-pub(super) fn reservation(
+pub(super) fn import(
     mut identity: Identity,
     allow_create: bool,
+    directory: &Path,
 ) -> io::Result<pg_wspd_protocol::external::Binding> {
-    use pg_wspd_protocol::external::{Binding, Pending};
+    use pg_wspd_protocol::external::{Binding, Client, Pending};
 
     check_profile()?;
-    let saved = Binding::load_pending(Path::new("."))?;
+    let data = Path::new(".");
+    let saved = Binding::load_import(data)?;
     if let Some(binding) = saved {
         identity.store_id = binding.identity.store_id;
         identity.generation = binding.identity.generation;
@@ -272,7 +294,8 @@ pub(super) fn reservation(
             "unbound external WAL requires pg_wspd.bootstrap=on",
         ));
     }
-    let (_, plan) = fresh_source(identity, saved.map(|b| b.conversion_id))?;
+    let (source, mut plan) = fresh_source(identity, saved.map(|b| b.conversion_id))?;
+    let inventory = source.inventory()?;
     let binding = Binding {
         identity,
         device: plan.device,
@@ -284,11 +307,67 @@ pub(super) fn reservation(
             checkpoint: plan.checkpoint,
             end: plan.end,
             checksum: plan.checksum,
+            inventory_crc: inventory.checksum()?,
         }),
     };
-    if saved.is_some_and(|previous| previous != binding) {
+    if let Some(previous) = saved
+        && (previous != binding || previous.inventory(data)? != inventory)
+    {
         return Err(invalid("external WAL reservation or native source changed"));
     }
+
+    let (mut client, binding, snapshot) =
+        Client::reserve(directory, binding, &inventory, super::ipc::wait)?;
+    plan.identity = binding.identity;
+    let size = source.size;
+    if snapshot.through == 0 {
+        let checksum = chunks(plan.start(), plan.end, |pos, bytes| {
+            source.read(pos, bytes)?;
+            client.write(pos / size, (pos % size) as u32, bytes, 0)
+        })?;
+        if checksum != plan.checksum {
+            return Err(invalid("native WAL changed during upload"));
+        }
+        binding.check_import(client.flush(plan.end)?)?;
+    }
+
+    let mut remote = vec![0; MAX_PAYLOAD];
+    let mut coverage = vec![0; MAX_PAYLOAD / 8];
+    let mut read = |pos: u64, bytes: &mut [u8]| {
+        let bits = &mut coverage[..bytes.len().div_ceil(8)];
+        client.read(pos / size, (pos % size) as u32, bytes, bits)?;
+        for (i, &mask) in bits.iter().enumerate() {
+            let written = plan
+                .end
+                .saturating_sub(pos + (i * 8) as u64)
+                .min((bytes.len() - i * 8).min(8) as u64);
+            if mask != ((1u16 << written) - 1) as u8 {
+                return Err(invalid("unexpected imported WAL coverage"));
+            }
+        }
+        Ok(())
+    };
+    let checksum = chunks(plan.start(), plan.end, |pos, bytes| {
+        source.read(pos, bytes)?;
+        let image = &mut remote[..bytes.len()];
+        read(pos, image)?;
+        if image != bytes {
+            return Err(invalid("imported WAL differs from native source"));
+        }
+        Ok(())
+    })?;
+    chunks(plan.end, plan.end.next_multiple_of(size), |pos, bytes| {
+        read(pos, bytes)?;
+        if bytes.iter().any(|&b| b != 0) {
+            return Err(invalid("nonzero initialized WAL suffix"));
+        }
+        Ok(())
+    })?;
+    super::reader::validate_from(plan, "imported", read)?;
+    if checksum != plan.checksum || Source::open(identity)?.inventory()? != inventory {
+        return Err(invalid("native WAL changed during import verification"));
+    }
+    client.verify_import(binding)?;
     Ok(binding)
 }
 

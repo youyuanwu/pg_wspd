@@ -19,7 +19,7 @@ installed headers and extension build.
 | Enabled | Native (default) | Use existing PostgreSQL WAL I/O without requiring the extension or service. |
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
-| Enabled | Reservation test | The [postmaster](recovery.md#postmaster-reservation-test) confirms Pending ownership and stops before import. |
+| Enabled | Import test | The [postmaster](recovery.md#postmaster-import-test) imports and verifies shutdown WAL, stopping before local retirement. |
 | Enabled | Recovery test | Use the separate [recovery-only provider](#recovery-only-provider). Stop after `resume`, before WAL insertion. |
 | Enabled | Live test | Register the [external writer](#external-writer) as well. Use IPC for all primary WAL writes and barriers. |
 | Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
@@ -28,7 +28,7 @@ Both builds include the [admission guard](recovery.md#external-admission-guard)
 and the postmaster-only `wal_storage_provider` selector. The default `native`
 also covers pass-through and staging. `pg_wspd` requests external storage;
 neither a missing provider nor API v3 can satisfy it. Preload registration
-allows Pending reconciliation before children start. Core still refuses
+allows Pending and Verified reconciliation before children start. Core still refuses
 writer registration and recovery on clusters with external metadata.
 
 Keep registration in [walstorage.c](../../postgres/src/backend/access/transam/walstorage.c)
