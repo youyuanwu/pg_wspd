@@ -16,9 +16,13 @@ do not establish power-loss durability or authorize production use.
 
 ### Phase 6: validate durability and performance
 
-- [ ] **Review [critical-section safety](architecture/wal-storage.md#critical-sections-and-failures).**
-  Check allocation, IPC waits, interrupt handling and Rust error paths while
-  holding `WALWriteLock`. Verify that ambiguous I/O fences the generation.
+- [x] **Review [critical-section safety](architecture/wal-storage.md#critical-sections-and-failures).**
+  Checked allocation, IPC waits, interrupt handling and Rust error paths under
+  `WALWriteLock`. Tested cancellation, unwinding and lost mutation replies.
+- [ ] **Resolve the remaining allocation risk.** iceoryx2 allocates a request
+  handle for each loan and error construction can allocate. Eliminate those
+  allocations or demonstrate safe generation recovery after allocator aborts
+  before production activation.
 - [ ] **Validate power-loss durability.** Interrupt power around data sync,
   manifest publication and barrier acknowledgement on the target storage.
   Compare recovered transactions with a separately persisted client log.

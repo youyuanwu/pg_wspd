@@ -119,13 +119,7 @@ fn process_readiness_and_first_eviction() {
     .unwrap();
     check_acks(&pg);
     sql(&pg, "SET debug_parallel_query=on; SELECT count(*) FROM ack");
-    let mut session = pg.interactive();
-    writeln!(session.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
-    let mut pid = String::new();
-    BufReader::new(session.stdout.as_mut().unwrap())
-        .read_line(&mut pid)
-        .unwrap();
-    let pid: u32 = pid.trim().parse().unwrap();
+    let (mut session, pid) = connected(&pg);
     let ready = format!(
         "external WAL ready for client backend pid {pid} generation {}",
         binding.identity.generation

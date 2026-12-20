@@ -24,6 +24,16 @@ fn sql(pg: &Postgres<'_>, query: &str) -> String {
     run(pg.psql().args(["-c", query]))
 }
 
+fn connected(pg: &Postgres<'_>) -> (std::process::Child, u32) {
+    let mut session = pg.interactive();
+    writeln!(session.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
+    let mut line = String::new();
+    BufReader::new(session.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    (session, line.trim().parse().unwrap())
+}
+
 fn open_store(path: &Path, binding: Binding, capacity_bytes: u64) -> SegmentStore {
     let id = binding.identity;
     SegmentStore::open(
@@ -248,13 +258,7 @@ fn lost_mutation_replies() {
     }
 
     // Also disconnect a backend which has already attached to a live service.
-    let mut session = pg.interactive();
-    writeln!(session.stdin.as_mut().unwrap(), "SELECT 1;").unwrap();
-    let mut line = String::new();
-    BufReader::new(session.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert_eq!(line.trim(), "1");
+    let (mut session, _) = connected(&pg);
     let offset = fs::metadata(path.join("postgres.log")).unwrap().len() as usize;
     service.crash();
     writeln!(
@@ -265,6 +269,107 @@ fn lost_mutation_replies() {
     assert!(!session.wait_with_output().unwrap().status.success());
     wait_for_exit(&pg, offset, "external WAL write failed");
     let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn cancel_during_critical_write() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    start(&pg);
+    seed_commits(&pg);
+    let data = path.join("data");
+    let binding = Binding::load_import(&data).unwrap();
+    let (mut writer, pid) = connected(&pg);
+    let (mut monitor, _) = connected(&pg);
+    let mut output = BufReader::new(monitor.stdout.take().unwrap());
+    let service_pid = service.child.id() as i32;
+    assert_eq!(unsafe { libc::kill(service_pid, libc::SIGSTOP) }, 0);
+    writeln!(
+        writer.stdin.as_mut().unwrap(),
+        "SELECT pg_logical_emit_message(false, 'cancel', repeat('x', 350000), true), pg_sleep(5);"
+    )
+    .unwrap();
+    // Both sessions attached before the stop. Cancel only once the writer
+    // is polling for an IPC reply, not while it is preparing the statement.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        writeln!(
+            monitor.stdin.as_mut().unwrap(),
+            "SELECT CASE WHEN wait_event_type = 'Extension' THEN pg_cancel_backend(pid) \
+             ELSE false END FROM pg_stat_activity WHERE pid = {pid};"
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        if line.trim() == "t" {
+            break;
+        }
+        assert!(line.trim() == "f" && Instant::now() < deadline, "{line}");
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(50));
+    assert!(writer.try_wait().unwrap().is_none());
+    assert_eq!(unsafe { libc::kill(service_pid, libc::SIGCONT) }, 0);
+    let result = writer.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && error.contains("due to user request"),
+        "{error}"
+    );
+    assert!(monitor.wait().unwrap().success());
+    assert_eq!(Binding::load_import(&data).unwrap(), binding);
+    commit_batch(&pg, 5);
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn rust_unwind_fences_attached_writers() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let _service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    start(&pg);
+    sql(
+        &pg,
+        &format!(
+            "CREATE FUNCTION io_unwind() RETURNS void AS '{}', \
+         'pg_wspd_test_io_unwind_wrapper' LANGUAGE C",
+            test_library().display()
+        ),
+    );
+    seed_commits(&pg);
+    let (mut writer, _) = connected(&pg);
+    let offset = fs::metadata(path.join("postgres.log")).unwrap().len() as usize;
+    for (statement, expected) in [
+        ("SELECT io_unwind()", "test unwind during external WAL I/O"),
+        ("SELECT 1", "external WAL generation is fenced"),
+    ] {
+        let result = pg.psql().args(["-c", statement]).output().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{error}"
+        );
+    }
+    writeln!(
+        writer.stdin.as_mut().unwrap(),
+        "INSERT INTO ack VALUES (5);"
+    )
+    .unwrap();
+    assert!(!writer.wait_with_output().unwrap().status.success());
+    wait_for_exit(&pg, offset, "external WAL write failed");
     start(&pg);
     check_acks(&pg);
     run(pg.ctl().args(["-m", "fast", "stop"]));

@@ -46,6 +46,13 @@ fn pg_wspd_test_background_flush() -> bool {
 }
 
 #[pg_extern]
+fn pg_wspd_test_io_unwind() {
+    // Exercise the Rust failure path outside a PG critical section so a
+    // second backend can observe the fence before core terminates the cluster.
+    critical::<()>(|_| panic!("test unwind during external WAL I/O"));
+}
+
+#[pg_extern]
 fn pg_wspd_test_io() -> TableIterator<
     'static,
     (
@@ -328,10 +335,19 @@ unsafe extern "C-unwind" fn resume(
     true
 }
 
-// Core treats a zero completion as PANIC. Never reconnect, retry a split
-// batch, or report PostgreSQL errors from inside a critical I/O callback.
+struct FenceOnFailure(&'static AtomicBool);
+
+impl Drop for FenceOnFailure {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+// Fence even on Rust unwinding, before pg_guard converts a panic into a
+// PostgreSQL error. Ordinary failures return zero to core without a retry.
 fn critical<T>(operation: impl FnOnce(&mut Client) -> io::Result<T>) -> Option<T> {
     let state = state();
+    let guard = FenceOnFailure(&state.fenced);
     if state.writable.load(SeqCst)
         && !state.fenced.load(SeqCst)
         && let Some(mut client) = CLIENT.take()
@@ -341,10 +357,10 @@ fn critical<T>(operation: impl FnOnce(&mut Client) -> io::Result<T>) -> Option<T
         if let Ok(value) = result
             && !state.fenced.load(SeqCst)
         {
+            std::mem::forget(guard);
             return Some(value);
         }
     }
-    state.fenced.store(true, SeqCst);
     None
 }
 
@@ -356,6 +372,10 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
     critical(|client| {
         let mut offset = request.offset;
         for part in image.chunks(MAX_PAYLOAD) {
+            // Checkpoint cleanup can fence us while an earlier chunk is in flight.
+            if state().fenced.load(SeqCst) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             let suffix = if part.len() < MAX_PAYLOAD {
                 (request.nbytes - stable) as u32
             } else {

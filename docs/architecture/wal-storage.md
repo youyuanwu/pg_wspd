@@ -387,12 +387,35 @@ inside a critical section. The tests also check:
 
 ## Critical sections and failures
 
-The [Rust writer](../../crates/core/src/external.rs) checks the shared
-write grant and generation fence before I/O and rechecks the fence before
-returning success. Critical waits use PG's preallocated latch wait set
-with timeout and postmaster-death events only. They neither reset the
-backend latch nor run interrupt handlers while holding the write lock.
-Any failed chunk or barrier sets the shared fence and returns zero to core.
+The [PG19 writer](../../postgres/src/backend/access/transam/xlog.c) holds
+`WALWriteLock` across buffer eviction, commit or background write batches
+and their required barriers. It publishes progress only after the callbacks
+return successfully. The [Rust writer](../../crates/core/src/external.rs)
+checks the write grant and generation fence on entry, checks the fence
+between chunks (checkpoint cleanup can run concurrently), and checks again
+before returning success. A failed operation returns zero to core. A drop
+guard also fences the generation on Rust unwind before `pg_guard` translates
+the panic into a PostgreSQL error.
+
+Critical waits use PG's preallocated latch wait set with 1 ms timeouts and
+postmaster-death events only. They neither reset the backend latch nor run
+interrupt handlers. The [failure tests](../../crates/io/tests/service/failures.rs)
+pause the service and cancel a backend during a split write. Cancellation
+must take effect after the critical wait, without losing the generation.
+A separate test induces a Rust unwind outside PG's critical section so
+another session can observe the shared fence before the next write panics.
+
+**Allocation review.** [Attachment](../../crates/protocol/src/client.rs)
+preallocates a static payload pool and pins the service process and port.
+External exchanges check the pidfd and single-server count rather than
+allocating a fresh server list. The server rejects a mismatched port before
+dispatch; the client verifies the response origin and echoed request.
+The [IPC test](../../crates/io/tests/service/external.rs) measured nine
+Rust heap allocations for two writes and a flush before this change and
+three afterward. iceoryx2 0.10.1 still allocates one `Rc` per loan; error
+construction can also allocate. This is **not** an allocation-free path.
+Allocator aborts do not unwind or run the fence guard. Resolve this risk
+before production activation.
 
 `XLogWrite()` runs in a critical section while holding `WALWriteLock`.
 Assert client readiness at entry; missing state is a critical failure.

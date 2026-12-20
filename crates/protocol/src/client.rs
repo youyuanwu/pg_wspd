@@ -387,7 +387,14 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "WAL deadline overflow"))?;
-        if owner(&self.service)? != self.server {
+        // list_servers allocates a fresh snapshot. External clients already
+        // pin the service process at attach; both endpoints check the port
+        // ID on every exchange, including a replacement racing this check.
+        let present = match &self.watch {
+            Some(watch) => watch.alive()? && self.service.dynamic_config().number_of_servers() == 1,
+            None => owner(&self.service)? == self.server,
+        };
+        if !present {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
                 "WAL storage owner changed",

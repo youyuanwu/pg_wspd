@@ -1,4 +1,9 @@
-use std::{env, io, os::unix::fs::MetadataExt};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    env, io,
+    os::unix::fs::MetadataExt,
+};
 
 use pg_wspd_protocol::{
     external::{Binding, Client, Handoff, Start},
@@ -15,6 +20,27 @@ use super::{
 
 const BASE: u64 = 1 << 20;
 const CHILD: &str = "PG_WSPD_SEGMENT_OWNER";
+
+#[global_allocator]
+static ALLOCATOR: CountAllocations = CountAllocations;
+
+struct CountAllocations;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+// Count only the requesting thread, not the harness or service process.
+unsafe impl GlobalAlloc for CountAllocations {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get().wrapping_add(1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 
 fn wait(remaining: Duration) -> io::Result<()> {
     thread::sleep(remaining.min(Duration::from_millis(1)));
@@ -111,10 +137,17 @@ fn claim(role: &str) {
             assert!(writer.write(1, 0, b"bad", 3).is_err());
             assert!(writer.write(1, ID.segment_size - 1, b"bad", 0).is_err());
             assert!(writer.write(u64::MAX, 0, b"bad", 0).is_err());
+            assert!(writer.write(1, 0, &[0; MAX_PAYLOAD + 1], 0).is_err());
+            // iceoryx2 allocates one Rc per loan, independent of payload size.
+            let allocations = ALLOCATIONS.get();
             writer.write(1, 0, b"wal\0", 8188).unwrap();
             writer.write(1, 8192, &[7; MAX_PAYLOAD], 0).unwrap();
-            assert!(writer.write(1, 0, &[0; MAX_PAYLOAD + 1], 0).is_err());
             let snap = early.flush(BASE + 4).unwrap();
+            let count = ALLOCATIONS.get() - allocations;
+            assert!(
+                count <= 3,
+                "{count} allocations for three live WAL requests"
+            );
             assert_eq!(snap.through, BASE + 4);
             writer.write(1, 0, b"wal\0tail", 8184).unwrap();
             writer.write(2, 0, b"new", 0).unwrap();
