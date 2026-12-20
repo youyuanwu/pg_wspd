@@ -1,18 +1,16 @@
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::FileExt,
     path::Path,
 };
 
 use super::{Manifest, SegmentStore, StoreConfig, corrupt, open_directory, open_file, read_exact};
 use crate::remove_if_present;
 
-const MAGIC: &[u8; 8] = b"WSPDSEG2";
+const MAGIC: &[u8; 8] = b"WSPDSEG3";
 const MANIFEST: &str = "segments";
 const RETENTION: &str = "retention";
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
-const UNDO_HEADER: usize = 32;
 
 fn publish_record(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let next = dir.join("next");
@@ -44,6 +42,11 @@ fn record(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 
 pub(super) fn load_manifest(root: &Path, config: StoreConfig) -> io::Result<Manifest> {
     let bytes = record(&root.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+    if bytes.starts_with(b"WSPDSEG2") {
+        return Err(corrupt(
+            "WSPDSEG2 uses a legacy undo directory; create a fresh segment store",
+        ));
+    }
     let body = bytes
         .strip_prefix(MAGIC)
         .ok_or_else(|| corrupt("unknown WAL segment format"))?;
@@ -90,9 +93,7 @@ impl SegmentStore {
         bytes
     }
 
-    pub(super) fn publish_retention(&mut self, first: u64) -> io::Result<()> {
-        // Reclaim runs before undo validation. No old record may survive below L.
-        self.sync_undo_cleanup()?;
+    pub(super) fn publish_retention(&self, first: u64) -> io::Result<()> {
         let mut bytes = self.retention_identity();
         bytes.extend_from_slice(&first.to_le_bytes());
         publish_record(&self.root, RETENTION, &bytes)
@@ -136,9 +137,7 @@ impl SegmentStore {
         feature = "telemetry",
         tracing::instrument(name = "wal.publish_manifest", skip_all)
     )]
-    pub(super) fn publish(&mut self) -> io::Result<()> {
-        // A receipt-only barrier can advance the snapshot without a new undo record.
-        self.sync_undo_cleanup()?;
+    pub(super) fn publish(&self) -> io::Result<()> {
         let mut bytes = MAGIC.to_vec();
         serde_json::to_writer(&mut bytes, &self.manifest)?;
         if bytes.len() as u64 + 4 > MAX_MANIFEST_BYTES {
@@ -150,110 +149,19 @@ impl SegmentStore {
         publish_record(&self.root, MANIFEST, &bytes)
     }
 
-    // One immutable record per published unit. Empty payloads are creation
-    // intents for new segments; they never stand for missing preimages.
-    #[cfg_attr(
-        feature = "telemetry",
-        tracing::instrument(name = "wal.save_undo", skip_all)
-    )]
-    pub(super) fn save_undo(&mut self, lsn: u64, block: &[u8]) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(UNDO_HEADER + block.len());
-        bytes.extend_from_slice(&self.manifest.config.store_id.to_le_bytes());
-        bytes.extend_from_slice(&self.manifest.snapshot.id.to_le_bytes());
-        bytes.extend_from_slice(&lsn.to_le_bytes());
-        bytes.extend_from_slice(block);
-        publish_record(&self.root.join("undo"), &format!("{lsn:016X}"), &bytes)?;
-        // The same directory sync also persists the previous barrier's unlinks.
-        self.undo_unlinks_pending = false;
-        Ok(())
-    }
-
-    #[cfg_attr(
-        feature = "telemetry",
-        tracing::instrument(name = "wal.clear_undo", skip_all)
-    )]
-    pub(super) fn clear_undo(&mut self) -> io::Result<()> {
-        for entry in fs::read_dir(self.root.join("undo"))? {
-            fs::remove_file(entry?.path())?;
-        }
-        // After manifest publication, restore ignores exactly the previous version.
-        self.undo_unlinks_pending = true;
-        Ok(())
-    }
-
-    fn sync_undo_cleanup(&mut self) -> io::Result<()> {
-        if self.undo_unlinks_pending {
-            wal_io!(
-                "directory.sync",
-                open_directory(&self.root.join("undo"))?.sync_all()
-            )?;
-            self.undo_unlinks_pending = false;
-        }
-        Ok(())
-    }
-
-    pub(super) fn restore(&self, path: &Path) -> io::Result<()> {
-        let bytes = record(path, (UNDO_HEADER + self.unit() as usize + 4) as u64)?;
-        if bytes.len() < UNDO_HEADER {
-            return Err(corrupt("short WAL undo header"));
-        }
-        let store_id = u128::from_le_bytes(bytes[..16].try_into().unwrap());
-        let version = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let lsn = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        let block = &bytes[UNDO_HEADER..];
-        let config = self.manifest.config;
-        let snap = self.manifest.snapshot;
-        let segno = lsn / self.size();
-        if store_id != config.store_id
-            || version == 0
-            || path.file_name().unwrap() != format!("{lsn:016X}").as_str()
-            || !lsn.is_multiple_of(self.unit().into())
-            || segno < snap.first_segno
-            || segno >= u64::MAX / self.size()
-            || segno - snap.first_segno >= config.capacity_bytes / self.size()
-        {
-            return Err(corrupt("invalid WAL undo identity"));
-        }
-        if version == snap.id - 1 {
-            return Ok(());
-        }
-        if version != snap.id {
-            return Err(corrupt("unexpected WAL undo version"));
-        }
-        let offset = lsn % self.size();
-        if segno >= snap.next_segno {
-            if !block.is_empty() || offset != 0 {
-                return Err(corrupt("invalid WAL creation intent"));
-            }
-            return remove_if_present(&self.path(segno));
-        }
-        let index = self.index(segno)?;
-        let expected =
-            self.manifest.segments[index].checksums[(offset / u64::from(self.unit())) as usize];
-        if block.len() != self.unit() as usize || crc32fast::hash(block) != expected {
-            return Err(corrupt("invalid WAL block preimage"));
-        }
-        let file = self.file(segno)?;
-        file.write_all_at(block, offset)?;
-        file.sync_all()
-    }
-
     pub(super) fn reconcile(&mut self) -> io::Result<()> {
         let wal = self.root.join("pg_wal");
         let wal_dir = open_directory(&wal)?;
-        let undo = self.root.join("undo");
-        open_directory(&undo)?;
+        let undo = self.undo_file()?;
         // A rename observed after process death may not yet be durable.
         // Stabilize that choice before touching the journal.
         remove_if_present(&self.root.join("next"))?;
         self.directory.sync_all()?;
+        // A complete last slot can be visible after process death before its
+        // sync. Stabilize it before recovery itself can tear a segment write.
+        undo.sync_all()?;
         self.reclaim_retired()?;
-        for entry in fs::read_dir(undo)? {
-            let entry = entry?;
-            if entry.file_name() != "next" {
-                self.restore(&entry.path())?;
-            }
-        }
+        let reset = self.restore_undo(&undo)?;
         let snapshot = self.manifest.snapshot;
         let mut buf = vec![0; self.unit() as usize];
         for segno in snapshot.first_segno..snapshot.next_segno {
@@ -268,7 +176,13 @@ impl SegmentStore {
             return Err(corrupt("unexpected WAL segment in inventory"));
         }
         wal_dir.sync_all()?;
-        self.clear_undo()?;
-        self.sync_undo_cleanup()
+        // A new writer can reuse the same snapshot ID after rollback. Retire
+        // the old prefix only after the entire image and inventory are stable.
+        if reset {
+            undo.set_len(0)?;
+            undo.sync_all()?;
+        }
+        self.undo_slots = 0;
+        Ok(())
     }
 }

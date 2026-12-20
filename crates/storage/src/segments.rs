@@ -29,6 +29,7 @@ macro_rules! wal_io {
 #[cfg(test)]
 mod crash_tests;
 mod journal;
+mod undo;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +45,8 @@ pub struct SegmentSnapshot {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     config: StoreConfig,
+    undo_device: u64,
+    undo_inode: u64,
     snapshot: SegmentSnapshot,
     segments: VecDeque<Image>,
 }
@@ -85,7 +88,7 @@ pub struct SegmentStore {
     directory: File,
     manifest: Manifest,
     dirty: BTreeSet<u64>,
-    undo_unlinks_pending: bool,
+    undo_slots: u64,
     protect_before: Option<u64>,
     write_end: u64,
     fenced: bool,
@@ -113,11 +116,13 @@ impl SegmentStore {
         Self::validate(config)?;
         DirBuilder::new().mode(0o700).create(path.as_ref())?;
         let (root, directory) = lock_directory(path.as_ref())?;
-        DirBuilder::new().mode(0o700).create(root.join("undo"))?;
+        let undo = undo::create(&root)?;
         init_wal_directory(&root, &directory)?;
         let first = config.start_lsn / u64::from(config.segment_size);
         let manifest = Manifest {
             config,
+            undo_device: undo.dev(),
+            undo_inode: undo.ino(),
             snapshot: SegmentSnapshot {
                 id: 1,
                 first_segno: first,
@@ -126,7 +131,7 @@ impl SegmentStore {
             },
             segments: VecDeque::new(),
         };
-        let mut store = Self::new(root, directory, manifest);
+        let store = Self::new(root, directory, manifest);
         store.publish_retention(first)?;
         store.publish()?;
         Ok(store)
@@ -162,7 +167,7 @@ impl SegmentStore {
             directory,
             manifest,
             dirty: BTreeSet::new(),
-            undo_unlinks_pending: false,
+            undo_slots: 0,
             protect_before: None,
             write_end: 0,
             fenced: false,
@@ -454,9 +459,8 @@ impl SegmentStore {
         self.sync_dirty()?;
         self.advance(through)?;
         self.publish()?;
-        if !self.dirty.is_empty() {
-            self.clear_undo()?;
-        }
+        // Only the durable manifest makes the previous undo slots reusable.
+        self.undo_slots = 0;
         self.dirty.clear();
         self.protect_before = Some(through);
         self.fenced = false;

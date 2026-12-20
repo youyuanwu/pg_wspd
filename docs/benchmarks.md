@@ -257,10 +257,9 @@ cleanup together took 14.40 ms per transaction, including their syncs.
 
 ### Combining undo directory syncs
 
-The [journal](architecture/wal-storage.md#crash-safe-offset-writes) now
-persists superseded undo unlinks with the next undo publication when possible.
-This changes neither preimage durability before overwrite nor manifest
-durability before acknowledgement.
+The previous `WSPDSEG2` implementation combined superseded undo unlinks
+with the next undo publication when possible. This changed neither preimage
+durability before overwrite nor manifest durability before acknowledgement.
 
 Three matched `diagnose` pairs on the baseline host compared the service
 at `768cbeb` with this change, alternating which ran first. Both were
@@ -285,3 +284,30 @@ window. Only the `undo/` directory count changed, from 6,181 to 3,109.
 Total store syncs fell from 21,578 to 18,506: one fewer per transaction.
 These results cover single-client inserts, not the full comparison matrix
 or hardware power-loss behavior.
+
+### Reusable undo file
+
+Three more alternating `diagnose` pairs compared `2fd3946` (combined
+directory syncs) with the [reusable journal](architecture/wal-storage.md#reusable-undo-journal).
+Only the release service binary differed. The SDK was disabled. Each
+single-client case used a fresh store, 128 warmup inserts and 3,072
+measured inserts. Every case produced 302,643 WAL bytes and 3,072 durable
+snapshot advances. All 18,432 measured transactions and restart checks passed.
+
+| Median per run | Directory (`WSPDSEG2`) | File (`WSPDSEG3`) |
+| --- | ---: | ---: |
+| TPS | 60.62 | 73.73 |
+| Transaction p50 (ms) | 16.13 | 12.97 |
+| Transaction p95 (ms) | 19.21 | 16.05 |
+| Transaction p99 (ms) | 21.50 | 17.52 |
+| Mean WAL write (ms) | 6.48 | 3.68 |
+| Mean WAL flush (ms) | 9.87 | 9.76 |
+| Server CPU (s) | 3.34 | 2.62 |
+
+Median throughput increased **21.6%** (paired gains 20.9-24.0%). The
+improvement was primarily in writes, not manifest publication. Separate
+`strace` runs counted 18,506 versus 15,397 successful store syncs during
+the measured window. Both synced 3,109 undo records. The new file removed
+all 3,109 undo directory syncs, 3,109 renames and 3,109 unlinks. The
+3,072 manifest renames and their directory syncs remained. This is a
+single-client insert comparison, not a new full-matrix baseline.

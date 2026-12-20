@@ -392,7 +392,7 @@ fn otlp_export() {
                 "wal.save_undo",
                 "wal.sync_dirty",
                 "wal.publish_manifest",
-                "wal.clear_undo",
+                "wal.write_block",
             ] {
                 assert!(traces.contains(name), "missing {name}");
             }
