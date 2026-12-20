@@ -94,6 +94,26 @@ fn id<T: std::str::FromStr + Default + PartialEq>(
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.{name} must be a nonzero unsigned integer"))
 }
 
+fn cluster_identity() -> Identity {
+    Identity {
+        system_id: unsafe { pg_sys::GetSystemIdentifier() },
+        timeline: unsafe { pg_sys::WalStorageCheckpointTimeLine() },
+        segment_size: unsafe { pg_sys::wal_segment_size } as u32,
+        block_size: pg_sys::XLOG_BLCKSZ,
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "recovery-test")]
+pub(super) fn reservation() -> io::Result<pg_wspd_protocol::external::Binding> {
+    if GENERATION.get().is_some() || STORE_ID.get().is_some() {
+        return Err(io::Error::other(
+            "external WAL ownership cannot use manual IDs",
+        ));
+    }
+    bootstrap::reservation(cluster_identity(), BOOTSTRAP.get())
+}
+
 pub(super) fn init_probe() -> Option<Probe> {
     let bound = [Binding::PENDING, Binding::COMPLETED].iter().any(|path| {
         Path::new(path)
@@ -124,15 +144,12 @@ pub(super) fn init_probe() -> Option<Probe> {
         } else {
             id(&STORE_ID, "store_id")
         },
-        system_id: unsafe { pg_sys::GetSystemIdentifier() },
         generation: if staging {
             0
         } else {
             id(&GENERATION, "generation")
         },
-        timeline: unsafe { pg_sys::WalStorageCheckpointTimeLine() },
-        segment_size: unsafe { pg_sys::wal_segment_size } as u32,
-        block_size: pg_sys::XLOG_BLCKSZ,
+        ..cluster_identity()
     };
     let (client, fresh) = if staging {
         bootstrap::stage(identity, BOOTSTRAP.get(), |binding, mode, path| {

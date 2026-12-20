@@ -26,6 +26,9 @@ with immutable WAL over IPC. Separate [live tests](architecture/recovery.md#live
 exercise commits, checkpoint-driven reclamation, crash redo and shutdown
 without local segments.
 They require a disposable cluster and a synthetic owner, not a real conversion.
+The separate [postmaster reservation test](architecture/recovery.md#postmaster-reservation-test)
+persists Pending ownership on a fresh disposable cluster, then deliberately
+stops before importing WAL or starting any backend.
 The `wal/v2` service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the

@@ -30,17 +30,27 @@ impl LocalBinding for Binding {
     }
 
     fn verify(&self, data: &Path) -> io::Result<()> {
-        // Standalone coordinators only. A real cluster needs the separate
-        // verified import, guard and retirement protocol before admission.
+        if self.pending.is_some() {
+            if !fs::symlink_metadata(data.join("global/pg_control"))?.is_file()
+                || !fs::symlink_metadata(data.join("PG_VERSION"))?.is_file()
+                || fs::read_to_string(data.join("PG_VERSION"))?.trim() != "19"
+                || Self::load_pending(data)? != Some(*self)
+            {
+                return Err(reject("missing or mismatched PostgreSQL WAL reservation"));
+            }
+            return Ok(());
+        }
         for name in [
             "PG_VERSION",
             "global/pg_control",
-            "global/pg_wal.guard",
-            "global/pg_wal.binding",
+            Self::GUARD,
+            Self::LOCAL,
             pg_wspd_protocol::Binding::PENDING,
             pg_wspd_protocol::Binding::COMPLETED,
+            "pg_wspd.stage",
+            "pg_wspd.stage.pending",
         ] {
-            if data.join(name).try_exists()? {
+            if present(&data.join(name))? {
                 return Err(reject(
                     "external standalone coordinator cannot be a PostgreSQL cluster",
                 ));
@@ -54,8 +64,17 @@ impl LocalBinding for Binding {
     }
 }
 
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 enum Phase {
     Pending,
+    Reserved,
     Recovering { ticket: u128, startup: Option<u128> },
     Writable,
 }
@@ -88,6 +107,9 @@ impl Session {
         start: Start,
     ) -> io::Result<Completion> {
         let create = start.binding.identity.generation == 0;
+        if start.binding.pending.is_some() && start.reset {
+            return Err(reject("cannot reset a pending WAL reservation"));
+        }
         let owner = Owner::prepare(
             target,
             current.as_ref().map(|s| &s.owner),
@@ -121,6 +143,9 @@ impl Session {
         } else {
             SegmentStore::open(path, config)?
         };
+        if binding.pending.is_some() && store.snapshot()?.through.is_some() {
+            return Err(reject("pending WAL reservation requires an empty store"));
+        }
         owner.publish(target)?;
         let session = current.insert(Self {
             owner,
@@ -151,9 +176,24 @@ impl Session {
             return Err(reject("stale external WAL generation or store"));
         }
         let snapshot = self.snapshot()?;
-        if let Operation::Confirm { transition } = op {
-            if ctx.client != self.coordinator || !matches!(self.phase, Phase::Pending) {
+        if let Operation::Confirm {
+            transition,
+            reservation,
+        } = op
+        {
+            if ctx.client != self.coordinator
+                || !matches!(self.phase, Phase::Pending)
+                || reservation != self.owner.binding().pending.is_some()
+            {
                 return Err(reject("wrong external WAL confirmation port"));
+            }
+            if reservation {
+                self.owner.confirm(target, transition)?;
+                self.phase = Phase::Reserved;
+                return Ok(Completion {
+                    snapshot,
+                    ..Default::default()
+                });
             }
             let ticket = random_id()?;
             self.owner.confirm(target, transition)?;
@@ -169,6 +209,11 @@ impl Session {
             });
         }
         self.owner.check()?;
+        if matches!(self.phase, Phase::Reserved) {
+            return Err(reject(
+                "pending WAL reservation does not authorize WAL access",
+            ));
+        }
         let mut deferred = false;
         let result = match (&mut self.phase, op) {
             (_, Operation::Attach | Operation::Status) => Ok(()),
@@ -293,7 +338,15 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
     let mut current = None;
     super::serve_loop(|| {
         server.serve_one(|ctx, op| {
-            if let Operation::Start(start) = op {
+            if let Operation::CheckEmpty = op {
+                if current.is_some() || fs::read_dir(&target)?.next().transpose()?.is_some() {
+                    return Err(reject("external WAL target is not empty"));
+                }
+                if capacity < u64::from(ctx.identity.segment_size) {
+                    return Err(reject("insufficient external WAL capacity"));
+                }
+                Ok(Completion::default())
+            } else if let Operation::Start(start) = op {
                 Session::start(&mut current, &target, capacity, ctx.client, start)
             } else {
                 current

@@ -154,6 +154,38 @@ An existing completed binding never restores the fresh flag, even with
 reset the postmaster still validates the fixed snapshot via IPC, but
 PostgreSQL reads the current checkpoint and replays WAL from native files.
 
+### Postmaster reservation test
+
+`just recovery-test` includes a separate [ownership fixture](../../crates/io/tests/service/recovery.rs)
+using a real PG19 postmaster and an independently started service.
+The uninstalled `recovery-test` adapter requires `PG_WSPD_TEST_OWNER=1`,
+`wal_storage_provider=pg_wspd` and, for a new reservation, `pg_wspd.bootstrap=on`.
+It refuses the synthetic handoff, live writer, manual store/generation IDs
+and staging markers. **Use only disposable clusters:** the reservation
+blocks native startup even though every local WAL file remains intact.
+
+During shared-memory initialization, before children start, the postmaster:
+
+1. Validates the fresh shutdown checkpoint and source range using the
+   native bootstrap reader. For a new claim it checks that the service is
+   available and the target empty before writing any guard.
+2. Syncs the [Pending guard](#external-admission-guard) and an unassigned
+   `global/pg_wal.binding` with the physical directory identity, conversion ID,
+   source checkpoint, validated end and range checksum. The guard stays
+   stable with a zero store ID in this phase. The binding acquires the
+   service-assigned store ID, generation and transition ID on publication.
+3. Uses the [reservation protocol](ipc.md#external-service-protocol) to
+   confirm ownership. The service checks the local records against the
+   requesting process and its durable proposal. It grants no WAL access.
+   The test adapter deliberately raises `FATAL` before import.
+
+A retry revalidates the source and both records, even if the bootstrap
+flag remains set. A confirmed generation advances; an interrupted proposal
+with the old local generation is reissued exactly after owner death.
+An unpaired initial guard or a missing assigned target fails closed.
+This step does not implement the full source inventory, import,
+retirement, activation or shared-memory reset of a live external primary.
+
 ### Recovery-only IPC test
 
 `just recovery-test` builds a separate, uninstalled [adapter](../../crates/core/src/external.rs)
@@ -399,8 +431,8 @@ postmaster startup. The fork checks for paired metadata, validates the
 guard if present and enforces the [startup profile](../design.md#external-mode-admission).
 After preload, it rejects both missing registration and native-only API v3
 before staging can claim a target. **No production path creates these
-files or admits external startup yet.** Detailed binding validation,
-service reconciliation and cutover remain future work. Reloads cannot
+files or admits external startup yet.** Only the [reservation test](#postmaster-reservation-test)
+publishes and reconciles Pending records. Reloads cannot
 turn off `fsync` or enable WAL summarization or slot synchronization
 while the external selector is active.
 

@@ -41,12 +41,65 @@ impl Client {
         wait: Wait,
         persist: impl FnOnce(Binding) -> io::Result<()>,
     ) -> io::Result<Handoff> {
+        if start.binding.pending.is_some() {
+            return Err(invalid(
+                "pending WAL ownership cannot issue a startup handoff",
+            ));
+        }
+        let (server, binding, confirmed) = Self::claim(root, start, server, wait, persist)?;
+        Ok(Handoff {
+            binding,
+            server,
+            snapshot: confirmed.snapshot,
+            ticket: confirmed.ticket,
+            checkpointer_ticket: confirmed.checkpointer_ticket,
+        })
+    }
+
+    /// Caller holds the PGDATA lock and has validated the native source.
+    /// No connection or startup capability survives the reservation.
+    pub fn reserve(root: &Path, binding: Binding, wait: Wait) -> io::Result<Binding> {
+        if binding.pending.is_none() {
+            return Err(invalid("expected pending external WAL ownership"));
+        }
+        let start = Start {
+            binding,
+            pid: std::process::id(),
+            reset: false,
+        };
+        let (_, binding, _) = Self::claim(root, start, None, wait, |next| {
+            publish_record(Path::new(Binding::LOCAL), &next)
+        })?;
+        Ok(binding)
+    }
+
+    fn claim(
+        root: &Path,
+        start: Start,
+        server: Option<u128>,
+        wait: Wait,
+        persist: impl FnOnce(Binding) -> io::Result<()>,
+    ) -> io::Result<(u128, Binding, Completion)> {
         let mut binding = start.binding;
         binding.validate()?;
         if start.reset && server.is_none() {
             return Err(invalid("cannot surrender without a pinned WAL server"));
         }
         let mut client = Self::open(root, binding.identity, server, wait)?;
+        let reservation = binding.pending.is_some();
+        if reservation {
+            match Binding::load_pending(Path::new("."))? {
+                None if binding.identity.generation == 0 => {
+                    // Do not guard a fresh cluster for an unavailable or
+                    // occupied target. Start repeats the check under the lock.
+                    let header = client.header(CHECK_EMPTY, 0, 0)?;
+                    client.send(header, &[], &mut [], &mut [])?;
+                    binding.publish_intent()?;
+                }
+                Some(saved) if saved == binding => (),
+                _ => return Err(invalid("external WAL reservation changed")),
+            }
+        }
         let bytes = serde_json::to_vec(&start)?;
         let header = client.header(START, 0, bytes.len())?;
         let reserved = client.send(header, &bytes, &mut [], &mut [])?;
@@ -59,7 +112,7 @@ impl Client {
             || binding.identity.generation.checked_add(1) != Some(grant.generation)
             || reserved.snapshot.first_segno < imported
             || (reserved.snapshot.through == 0 && reserved.snapshot.first_segno != imported)
-            || (binding.identity.generation == 0 && reserved.snapshot.through != 0)
+            || ((reservation || binding.identity.generation == 0) && reserved.snapshot.through != 0)
         {
             return Err(corrupt("invalid external WAL ownership proposal"));
         }
@@ -68,19 +121,18 @@ impl Client {
         binding.transition = grant.transition;
         persist(binding)?;
         client.identity = binding.identity;
-        let mut header = client.header(CONFIRM, 0, 0)?;
+        let op = if reservation {
+            CONFIRM_RESERVATION
+        } else {
+            CONFIRM
+        };
+        let mut header = client.header(op, 0, 0)?;
         header.token = grant.transition;
         let confirmed = client.send(header, &[], &mut [], &mut [])?;
         if confirmed.snapshot != reserved.snapshot {
             return Err(corrupt("external WAL changed during confirmation"));
         }
-        Ok(Handoff {
-            binding,
-            server: client.channel.server,
-            snapshot: confirmed.snapshot,
-            ticket: confirmed.ticket,
-            checkpointer_ticket: confirmed.checkpointer_ticket,
-        })
+        Ok((client.channel.server, binding, confirmed))
     }
 
     /// Claim the one startup port before reading any recovery pages.
@@ -201,11 +253,12 @@ impl Client {
         header.check_range()?;
         let op = header.base.operation;
         let pin = self.recovery;
-        let timeout = if pin.is_some() || matches!(op, START | CONFIRM) {
-            RECOVERY
-        } else {
-            ORDINARY
-        };
+        let timeout =
+            if pin.is_some() || matches!(op, START | CONFIRM | CONFIRM_RESERVATION | CHECK_EMPTY) {
+                RECOVERY
+            } else {
+                ORDINARY
+            };
         self.channel
             .exchange(header, bytes, timeout, |reply, payload| {
                 if reply.request != header {
@@ -227,6 +280,12 @@ impl Client {
                         ));
                     }
                     return Err(client::remote_error(reply.error, payload));
+                }
+                if op == CHECK_EMPTY {
+                    if result != Completion::default() || !payload.is_empty() {
+                        return Err(corrupt("invalid WAL target preflight reply"));
+                    }
+                    return Ok(result);
                 }
                 let snap = result.snapshot;
                 let size = u64::from(header.base.identity.segment_size);

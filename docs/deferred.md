@@ -40,6 +40,10 @@ staging snapshot or restoring local segments is not an intermediate step.
 - [x] Test the [admission guard](architecture/recovery.md#external-admission-guard)
   independently of the service: feature-disabled binaries, missing preload,
   native-only provider, damaged or unpaired metadata and offline mutators.
+- [x] Exercise a real [postmaster reservation](architecture/recovery.md#postmaster-reservation-test)
+  without importing WAL. Interrupt generation publication, restart the
+  service and finish the same proposal. Reject a stale binding, copied
+  PGDATA, changed source evidence, missing store and native fallback.
 - [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future)
   with the external provider: keep native and staging tests passing. Reject
   a staged target, standalone service, wrong provider version and any

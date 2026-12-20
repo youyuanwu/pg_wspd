@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{client::Channel, *};
 
 mod requester;
+mod reservation;
 pub use requester::{Client, Handoff};
+pub use reservation::Pending;
 
 const NAME: &str = "pg_wspd/segments/v2";
 const VERSION: u32 = 2;
@@ -16,6 +18,8 @@ const START: u32 = 10;
 const PIN: u32 = 11;
 const CHECKPOINTER: u32 = 12;
 const REMOVE: u32 = 13;
+const CHECK_EMPTY: u32 = 14;
+const CONFIRM_RESERVATION: u32 = 15;
 const UNALLOCATED: u32 = 7;
 const MAX_REPLY: usize = MAX_PAYLOAD + MAX_PAYLOAD / 8;
 const ORDINARY: Duration = Duration::from_secs(30);
@@ -30,6 +34,8 @@ pub struct Binding {
     pub conversion_id: u128,
     pub start_lsn: u64,
     pub transition: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
 }
 
 impl Binding {
@@ -46,6 +52,14 @@ impl Binding {
             || !self.start_lsn.is_multiple_of(id.segment_size.into())
         {
             return Err(invalid("invalid external WAL binding"));
+        }
+        if let Some(source) = self.pending
+            && (source.checkpoint < self.start_lsn
+                || source.checkpoint - self.start_lsn >= u64::from(id.segment_size)
+                || source.end <= source.checkpoint
+                || source.end - source.checkpoint > u64::from(id.block_size))
+        {
+            return Err(invalid("invalid pending WAL checkpoint range"));
         }
         Ok(())
     }
@@ -104,9 +118,11 @@ pub struct Context {
 }
 
 pub enum Operation<'a> {
+    CheckEmpty,
     Start(Start),
     Confirm {
         transition: u128,
+        reservation: bool,
     },
     Attach,
     Checkpointer {
@@ -178,10 +194,14 @@ impl Header {
         if id == 0
             || version != VERSION
             || len > MAX_PAYLOAD
-            || (operation != START && (identity.generation == 0 || identity.store_id == 0))
+            || (!matches!(operation, START | CHECK_EMPTY)
+                && (identity.generation == 0 || identity.store_id == 0))
             || (operation != WRITE && self.zero_suffix != 0)
             || (!matches!(operation, READ | WRITE) && offset != 0)
-            || (matches!(operation, PIN | RESUME | CONFIRM | CHECKPOINTER) != (token != 0))
+            || (matches!(
+                operation,
+                PIN | RESUME | CONFIRM | CONFIRM_RESERVATION | CHECKPOINTER
+            ) != (token != 0))
             || (!matches!(operation, READ | PIN | RESUME) && self.snapshot != 0)
             || (matches!(operation, PIN | RESUME) && self.snapshot == 0)
         {
@@ -189,6 +209,14 @@ impl Header {
         }
         self.check_range()?;
         match (operation, len, bytes.len()) {
+            (CHECK_EMPTY, 0, 0)
+                if lsn == 0
+                    && identity.valid_primary()
+                    && identity.generation == 0
+                    && identity.store_id == 0 =>
+            {
+                Ok(Operation::CheckEmpty)
+            }
             (START, 1..=1024, n) if n == len && lsn == 0 => {
                 let start: Start =
                     serde_json::from_slice(bytes).map_err(|_| invalid("invalid WAL start"))?;
@@ -198,7 +226,10 @@ impl Header {
                 }
                 Ok(Operation::Start(start))
             }
-            (CONFIRM, 0, 0) if lsn == 0 => Ok(Operation::Confirm { transition: token }),
+            (CONFIRM | CONFIRM_RESERVATION, 0, 0) if lsn == 0 => Ok(Operation::Confirm {
+                transition: token,
+                reservation: operation == CONFIRM_RESERVATION,
+            }),
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
             (CHECKPOINTER, 0, 0) if lsn == 0 => Ok(Operation::Checkpointer { ticket: token }),
             (STATUS, 0, 0) if lsn == 0 => Ok(Operation::Status),
@@ -311,7 +342,7 @@ impl Server {
         // A lost mutation reply is not a cancellation. Stop serving this
         // generation rather than admitting unrelated writes after ambiguity.
         if !active.is_connected() {
-            if reply.error != 0 || matches!(base.operation, ATTACH | STATUS | READ) {
+            if reply.error != 0 || matches!(base.operation, ATTACH | STATUS | READ | CHECK_EMPTY) {
                 eprintln!("external WAL requester disconnected before reply");
                 return Ok(true);
             }

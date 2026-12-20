@@ -33,6 +33,7 @@ fn external_per_exchange_deadlines() {
             conversion_id: 1,
             start_lsn: 1 << 20,
             transition: 0,
+            pending: None,
         },
         pid: std::process::id(),
         reset: false,

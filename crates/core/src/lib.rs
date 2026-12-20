@@ -132,7 +132,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     ipc::register_settings();
     #[cfg(feature = "recovery-test")]
-    if std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
+    if external::owner_test() || std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
         external::register();
         register_shared();
         return;

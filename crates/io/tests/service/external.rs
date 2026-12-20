@@ -45,6 +45,7 @@ fn claim(role: &str) {
                 conversion_id: 42,
                 start_lsn: BASE,
                 transition: 0,
+                pending: None,
             }),
         pid,
         reset: false,

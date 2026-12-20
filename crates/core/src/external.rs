@@ -1,5 +1,5 @@
-//! Test-only adapter. The standalone coordinator owns the generation and
-//! supplies a one-shot handoff for a disposable, segment-free PGDATA.
+//! Test-only adapter. Postmaster reservations and synthetic live handoffs
+//! are mutually exclusive. A pending reservation cannot enter recovery.
 
 use std::{
     cell::Cell,
@@ -13,7 +13,7 @@ use std::{
 
 use pg_wspd_protocol::{
     MAX_CLIENTS, MAX_PAYLOAD,
-    external::{Client, Handoff},
+    external::{Binding, Client, Handoff},
     load_record,
 };
 use pgrx::prelude::*;
@@ -41,7 +41,17 @@ thread_local! {
     static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
 }
 
+pub(super) fn owner_test() -> bool {
+    std::env::var_os("PG_WSPD_TEST_OWNER").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(super) fn register() {
+    if owner_test()
+        && (std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some()
+            || std::env::var_os("PG_WSPD_TEST_LIVE").is_some())
+    {
+        pg_sys::FATAL!("external WAL reservation cannot use a test handoff or writer");
+    }
     let provider = pg_sys::WalStorageRecoveryProvider {
         api_version: pg_sys::WAL_STORAGE_RECOVERY_API_VERSION,
         startup: Some(startup),
@@ -69,6 +79,16 @@ pub(super) fn init() -> State {
             "pg_wspd needs {slots} external WAL clients; service limit is {MAX_CLIENTS}"
         );
     }
+    if owner_test() {
+        let directory = ipc::directory();
+        let reserved = ipc::reservation()
+            .and_then(|binding| Client::reserve(&directory, binding, ipc::wait))
+            .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL reservation: {e}"));
+        pg_sys::FATAL!(
+            "pg_wspd reserved external WAL generation {}; import and activation are disabled",
+            reserved.identity.generation
+        );
+    }
     State {
         handoff: handoff().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}")),
         writable: AtomicBool::new(false),
@@ -77,15 +97,10 @@ pub(super) fn init() -> State {
 }
 
 fn handoff() -> io::Result<Handoff> {
-    for marker in [
-        pg_wspd_protocol::Binding::PENDING,
-        pg_wspd_protocol::Binding::COMPLETED,
-    ] {
-        if Path::new(marker).try_exists()? {
-            return Err(io::Error::other(
-                "cannot recover a staged cluster as external WAL",
-            ));
-        }
+    if Binding::load_pending(Path::new("."))?.is_some() {
+        return Err(io::Error::other(
+            "cannot use a test handoff with reserved WAL",
+        ));
     }
     let path = PathBuf::from(
         std::env::var_os("PG_WSPD_TEST_HANDOFF")
@@ -98,7 +113,8 @@ fn handoff() -> io::Result<Handoff> {
     let snap = handoff.snapshot;
     let size = u64::from(id.segment_size);
     handoff.binding.validate()?;
-    if (device, inode) != (data.dev(), data.ino())
+    if handoff.binding.pending.is_some()
+        || (device, inode) != (data.dev(), data.ino())
         || id.system_id != unsafe { pg_sys::GetSystemIdentifier() }
         || id.segment_size != unsafe { pg_sys::wal_segment_size } as u32
         || id.block_size != pg_sys::XLOG_BLCKSZ

@@ -3,7 +3,7 @@
 
 use std::{io::Write, os::unix::fs::FileExt};
 
-use super::super::postgres::{Postgres, run};
+use super::super::postgres::{Postgres, init_bootstrap, run};
 use super::*;
 
 const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
@@ -166,6 +166,7 @@ fn exercise(case: &str, live: bool) {
             conversion_id: 123,
             start_lsn: first,
             transition: 0,
+            pending: None,
         },
         pid,
         reset: false,
@@ -349,6 +350,7 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
     );
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_HANDOFF", pg.0.join("handoff"))
+        .env_remove("PG_WSPD_TEST_OWNER")
         .env_remove("PG_WSPD_TEST_LIVE");
     if let Some(method) = live_method {
         cmd.env("PG_WSPD_TEST_LIVE", "1");
@@ -357,6 +359,152 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
     cmd.args(["-l", "postgres.log", "-o", &options, "start"])
         .output()
         .unwrap()
+}
+
+#[test]
+#[ignore = "requires the PG19 postmaster reservation adapter; run just recovery-test"]
+fn postmaster_reservation() {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        pending: bool,
+        binding: Binding,
+    }
+
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let data = path.join("data");
+    let target = path.join("target");
+    let local = data.join(Binding::LOCAL);
+    let guard = data.join(Binding::GUARD);
+    let owner = || {
+        load_record::<Owner>(&target.join("external.owner"))
+            .unwrap()
+            .unwrap()
+    };
+    let binding = || Binding::load_pending(&data).unwrap().unwrap();
+    let control = fs::read(data.join("global/pg_control")).unwrap();
+    let native = || {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(data.join("pg_wal")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                files.insert(entry.file_name(), fs::read(entry.path()).unwrap());
+            }
+        }
+        files
+    };
+    let original = native();
+    assert!(!original.is_empty());
+    let pg = Postgres(path);
+    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    let attempt = |settings: &str, expected: &str| {
+        let log = path.join("postgres.log");
+        let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
+        let options = format!(
+            "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
+            library.display()
+        );
+        let output = pg
+            .ctl()
+            .env("PG_WSPD_TEST_OWNER", "1")
+            .env_remove("PG_WSPD_TEST_HANDOFF")
+            .env_remove("PG_WSPD_TEST_LIVE")
+            .arg("-l")
+            .arg(&log)
+            .args(["-o", &options, "start"])
+            .output()
+            .unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        let messages = &text[offset..];
+        assert!(
+            !output.status.success() && messages.contains(expected),
+            "{messages}"
+        );
+        assert!(!data.join("postmaster.pid").exists());
+    };
+    let enabled = "pg_wspd.bootstrap=on";
+    attempt("pg_wspd.bootstrap=off", "requires pg_wspd.bootstrap=on");
+    attempt(enabled, "pg_wspd external WAL reservation:");
+    assert!(!guard.exists() && !local.exists());
+    let first = service(path);
+    let staged = data.join(pg_wspd_protocol::Binding::COMPLETED);
+    fs::write(&staged, b"not a conversion").unwrap();
+    attempt(enabled, "cannot recover a staged cluster");
+    fs::remove_file(staged).unwrap();
+    let sentinel = target.join("occupied");
+    fs::write(&sentinel, b"existing").unwrap();
+    attempt(enabled, "target is not empty");
+    assert!(!guard.exists() && !local.exists());
+    fs::remove_file(sentinel).unwrap();
+    attempt(
+        enabled,
+        "reserved external WAL generation 1; import and activation are disabled",
+    );
+    let initial = binding();
+    assert_eq!(initial.identity.generation, 1);
+    assert_eq!(initial, owner().binding);
+    assert!(!owner().pending);
+    assert_eq!(fs::metadata(&guard).unwrap().len(), 72);
+    attempt("wal_storage_provider=native", "cannot use native WAL");
+    attempt("pg_wspd.generation=1", "cannot use manual IDs");
+
+    // Fail after the service durably proposes generation 2. The local
+    // binding must remain at 1 and retry must finish the exact proposal.
+    let blocker = local.with_added_extension("next");
+    fs::create_dir(&blocker).unwrap();
+    attempt(enabled, "pg_wspd external WAL reservation:");
+    fs::remove_dir(blocker).unwrap();
+    let proposed = owner();
+    assert!(proposed.pending);
+    assert_eq!(binding(), initial);
+    first.crash();
+    let replacement = service(path);
+    attempt(
+        "pg_wspd.bootstrap=off",
+        "reserved external WAL generation 2;",
+    );
+    let second = binding();
+    assert_eq!(second, proposed.binding);
+    assert!(!owner().pending);
+    assert_eq!(second.identity.store_id, initial.identity.store_id);
+    assert_ne!(second.transition, initial.transition);
+    publish_record(&local, &initial).unwrap();
+    attempt(enabled, "stale or mismatched WAL binding");
+    let mut wrong = second;
+    wrong.conversion_id ^= 1;
+    publish_record(&local, &wrong).unwrap();
+    attempt(enabled, "does not match guard or PGDATA");
+    let mut changed = second;
+    changed.pending.as_mut().unwrap().checksum ^= 1;
+    publish_record(&local, &changed).unwrap();
+    attempt(enabled, "reservation or native source changed");
+    publish_record(&local, &second).unwrap();
+    let original_dir = path.join("original");
+    fs::rename(&data, &original_dir).unwrap();
+    run(Command::new("cp").arg("-a").arg(&original_dir).arg(&data));
+    attempt(enabled, "does not match guard or PGDATA");
+    fs::rename(&data, path.join("copy")).unwrap();
+    fs::rename(&original_dir, &data).unwrap();
+    assert_eq!(owner().binding, second);
+    attempt(enabled, "reserved external WAL generation 3;");
+    assert_eq!(binding(), owner().binding);
+    let third = binding();
+    drop(replacement);
+    fs::rename(&target, path.join("withheld-target")).unwrap();
+    fs::create_dir(&target).unwrap();
+    let _empty = service(path);
+    attempt(enabled, "missing or mismatched bootstrap claim");
+    assert_eq!(binding(), third);
+    assert!(fs::read_dir(&target).unwrap().next().is_none());
+    assert_eq!(native(), original);
+    assert_eq!(fs::read(data.join("global/pg_control")).unwrap(), control);
+    assert_eq!(
+        fs::read_dir(path.join("withheld-target/images/pg_wal"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 fn fixture(test: &str, case: &str, capacity: u64) {

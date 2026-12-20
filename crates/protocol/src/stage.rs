@@ -111,6 +111,12 @@ impl Start {
 /// The caller holds the data-directory or target lock. Never rely on a
 /// temporary file for recovery, including after a failed directory sync.
 pub fn publish_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+    publish_bytes(path, &bytes)
+}
+
+pub(super) fn publish_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let next = path.with_added_extension("next");
     match fs::remove_file(&next) {
         Err(e) if e.kind() == ErrorKind::NotFound => (),
@@ -121,15 +127,27 @@ pub fn publish_record(path: &Path, value: &impl Serialize) -> io::Result<()> {
         .write(true)
         .mode(0o600)
         .open(&next)?;
-    let bytes = serde_json::to_vec(value)?;
-    file.write_all(&bytes)?;
-    file.write_all(&crc32fast::hash(&bytes).to_le_bytes())?;
+    file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(next, path)?;
     File::open(path.parent().expect("record has a directory"))?.sync_all()
 }
 
 pub fn load_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let Some(bytes) = load_bytes(path)? else {
+        return Ok(None);
+    };
+    let (payload, crc) = bytes.split_at(bytes.len() - 4);
+    if crc32fast::hash(payload).to_le_bytes() != crc {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "WAL metadata checksum mismatch",
+        ));
+    }
+    Ok(Some(serde_json::from_slice(payload)?))
+}
+
+pub(super) fn load_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let file = match File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -147,12 +165,5 @@ pub fn load_record<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
     let mut bytes = vec![0; meta.len() as usize];
     (&file).read_exact(&mut bytes)?;
-    let (payload, crc) = bytes.split_at(bytes.len() - 4);
-    if crc32fast::hash(payload).to_le_bytes() != crc {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "WAL metadata checksum mismatch",
-        ));
-    }
-    Ok(Some(serde_json::from_slice(payload)?))
+    Ok(Some(bytes))
 }

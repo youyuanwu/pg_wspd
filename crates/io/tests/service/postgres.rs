@@ -99,7 +99,7 @@ pub(super) fn staging_service(root: &Path) -> Service {
     }
 }
 
-fn init_bootstrap(root: &Path, size: u32) {
+pub(super) fn init_bootstrap(root: &Path, size: u32) {
     let data = root.join("data");
     run(Command::new("initdb")
         .args([

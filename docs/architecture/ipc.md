@@ -127,7 +127,7 @@ WAL. Rebuild client and service together for these additional v2 operations.
 
 ## External service protocol
 
-**Standalone ownership, with [PostgreSQL test integration](recovery.md#live-ipc-test).** Launch the
+**Standalone service, with [PostgreSQL test integration](recovery.md#live-ipc-test).** Launch the
 [segment service](../../crates/io/src/external.rs) independently:
 
 ```sh
@@ -145,7 +145,20 @@ Use the [process test](../../crates/io/tests/service/external.rs) for a
 complete disposable coordinator and client example. Run it directly with
 `cargo test --locked -p pg_wspd_io --test service external::`.
 
-The first claim reserves an empty segment store for a **synthetic** primary.
+There are two mutually exclusive claim types:
+
+**Postmaster reservation.** The [ownership fixture](recovery.md#postmaster-reservation-test)
+uses `CheckEmpty` on the pinned service before creating the local intent.
+This is a preflight, not a lock: `Start` repeats admission against the
+target and requires a matching [Pending binding](../../crates/protocol/src/external/reservation.rs)
+in the claimant's physical PGDATA. `ConfirmReservation` on the same port
+checks the published grant again and commits the generation. It returns
+neither startup nor checkpointer tickets. The reserved state rejects all
+WAL clients, including ordinary attaches, and cannot be reset into the
+synthetic protocol. The service does not parse PostgreSQL WAL records.
+
+**Synthetic primary.** This claim reserves an empty segment store for the
+[live tests](recovery.md#live-ipc-test).
 The coordinator has a private working directory, a matching `postmaster.pid`
 and a conversion ID. It persists `external.binding` there before confirmation.
 The service stores the checksummed owner proposal in `external.owner` and
@@ -183,7 +196,8 @@ A successful flush returns the published version and exact requested LSN.
 
 ### PostgreSQL integration contract
 
-The postmaster will coordinate [binding and ownership](recovery.md#binding-and-ownership).
+The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership)
+only for Pending reservations today.
 `start` is a conditional transaction, not a backend attach. Its internal
 grant, local publication and confirmation steps reuse generation fencing.
 `start` on a new target also drives the [one-time import](recovery.md#import-and-activation).

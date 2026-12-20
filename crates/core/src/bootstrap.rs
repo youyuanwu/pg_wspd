@@ -227,6 +227,71 @@ impl FreshCheckpoint {
     }
 }
 
+fn fresh_source(identity: Identity, token: Option<u128>) -> io::Result<(Source, Stage)> {
+    if Path::new("postmaster.opts").try_exists()? {
+        return Err(invalid("bootstrap requires a fresh initdb cluster"));
+    }
+    let data = fs::metadata(".")?;
+    let source = Source::open(identity)?;
+    let mut checkpoint = 0;
+    let end = unsafe { pg_sys::WalStorageBootstrapEnd(&mut checkpoint) };
+    let mut plan = Stage {
+        identity,
+        device: data.dev(),
+        inode: data.ino(),
+        checkpoint,
+        end,
+        token: token.unwrap_or_default(),
+        checksum: 0,
+    };
+    source.validate_inventory(plan)?;
+    plan.checksum = chunks(plan.start(), end, |lsn, buf| source.read(lsn, buf))?;
+    if token.is_none()
+        && (!unsafe { pg_sys::pg_strong_random((&raw mut plan.token).cast(), size_of::<u128>()) }
+            || plan.token == 0)
+    {
+        return Err(io::Error::other("cannot generate bootstrap transition ID"));
+    }
+    Ok((source, plan))
+}
+
+#[cfg(feature = "recovery-test")]
+pub(super) fn reservation(
+    mut identity: Identity,
+    allow_create: bool,
+) -> io::Result<pg_wspd_protocol::external::Binding> {
+    use pg_wspd_protocol::external::{Binding, Pending};
+
+    check_profile()?;
+    let saved = Binding::load_pending(Path::new("."))?;
+    if let Some(binding) = saved {
+        identity.store_id = binding.identity.store_id;
+        identity.generation = binding.identity.generation;
+    } else if !allow_create {
+        return Err(invalid(
+            "unbound external WAL requires pg_wspd.bootstrap=on",
+        ));
+    }
+    let (_, plan) = fresh_source(identity, saved.map(|b| b.conversion_id))?;
+    let binding = Binding {
+        identity,
+        device: plan.device,
+        inode: plan.inode,
+        conversion_id: plan.token,
+        start_lsn: plan.start(),
+        transition: saved.map_or(0, |b| b.transition),
+        pending: Some(Pending {
+            checkpoint: plan.checkpoint,
+            end: plan.end,
+            checksum: plan.checksum,
+        }),
+    };
+    if saved.is_some_and(|previous| previous != binding) {
+        return Err(invalid("external WAL reservation or native source changed"));
+    }
+    Ok(binding)
+}
+
 pub(super) fn stage(
     mut identity: Identity,
     allow_create: bool,
@@ -272,33 +337,14 @@ pub(super) fn stage(
         super::reader::validate(&mut client, current.stage)?;
         return Ok((client, None));
     }
-    if Path::new("postmaster.opts").try_exists()? {
-        return Err(invalid("bootstrap requires a fresh initdb cluster"));
-    }
-    let source = Source::open(identity)?;
-    let mut checkpoint = 0;
-    let end = unsafe { pg_sys::WalStorageBootstrapEnd(&mut checkpoint) };
-    let mut plan = Stage {
-        identity,
-        device: data.dev(),
-        inode: data.ino(),
-        checkpoint,
-        end,
-        token: 0,
-        checksum: 0,
-    };
-    source.validate_inventory(plan)?;
-    plan.checksum = chunks(plan.start(), end, |lsn, buf| source.read(lsn, buf))?;
+    let (source, plan) = fresh_source(identity, interrupted.map(|b| b.stage.token))?;
+    let end = plan.end;
     let (binding, mode) = if let Some(previous) = interrupted {
-        plan.token = previous.stage.token;
         if plan != previous.stage {
             return Err(invalid("bootstrap WAL changed during import"));
         }
         (previous, StageMode::Continue)
     } else {
-        if !unsafe { pg_sys::pg_strong_random((&raw mut plan.token).cast(), size_of::<u128>()) } {
-            return Err(io::Error::other("cannot generate bootstrap transition ID"));
-        }
         (
             Binding {
                 stage: plan,
