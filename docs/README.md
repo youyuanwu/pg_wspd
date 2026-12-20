@@ -44,6 +44,7 @@ Do not remove native WAL or use a staged target for crash recovery.
 | How do multiple clients write, flush and read WAL? | [Standalone IPC service and client](architecture/ipc.md) |
 | How does a cluster start and recover without local segments? | [Bootstrap and recovery](architecture/recovery.md) |
 | Which PostgreSQL consumers need to use the provider? | [WAL access paths](architecture/wal-access-paths.md) |
+| How can I compare native and external WAL? | [Fixed-work WAL benchmarks](benchmarks.md) |
 | What must be checked before enabling each feature? | [Deferred work and acceptance checklist](deferred.md) |
 
 ## Standalone POSIX WAL store

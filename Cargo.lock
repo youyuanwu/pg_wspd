@@ -859,6 +859,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg_wspd_bench"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "iceoryx2",
+ "libc",
+ "pg_wspd_protocol",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+]
+
+[[package]]
 name = "pg_wspd_io"
 version = "0.0.1"
 dependencies = [

@@ -28,7 +28,9 @@ do not establish power-loss durability or authorize production use.
   Process-kill tests alone do not establish this guarantee.
 - [ ] **Benchmark native and external WAL** with the same workload and
   durability settings. Compare commit latency, throughput, WAL lock waits,
-  IPC and flush costs, and recovery time.
+  IPC and flush costs, and recovery time. The [fixed-work runner](benchmarks.md)
+  measures whole transactions, WAL I/O, CPU and clean restart. Collect an
+  optimized baseline and add commit-only, lock, IPC and crash-redo measurements.
 - [ ] **Decide whether to enable production activation.** Review the
   acceptance results, durability evidence, benchmarks and unresolved risks,
   including any changes to [startup WAL ordering](#end-of-recovery-crash-window).

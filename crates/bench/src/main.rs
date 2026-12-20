@@ -1,0 +1,335 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Instant,
+};
+
+use clap::{Parser, ValueEnum};
+use serde::Serialize;
+use serde_json::json;
+
+mod fixture;
+mod process;
+mod results;
+
+use fixture::Fixture;
+use process::Processes;
+use results::{Counters, Cpu, Latency, Wal};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(about = "Compare PG19 WAL providers on fresh, disk-backed clusters")]
+struct Args {
+    #[arg(value_enum)]
+    profile: Profile,
+    #[arg(long)]
+    pg_bin: PathBuf,
+    #[arg(long, default_value = "target/wal-bench")]
+    root: PathBuf,
+}
+
+#[derive(Clone, Copy, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Profile {
+    Smoke,
+    Compare,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    Native,
+    NativeAdapter,
+    PosixService,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Workload {
+    Insert,
+    Update,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Case {
+    mode: Mode,
+    workload: Workload,
+    clients: usize,
+    repetition: usize,
+    transactions: usize,
+    warmup: usize,
+}
+
+impl Case {
+    fn prepare(self, f: &Fixture) -> Result<()> {
+        match self.workload {
+            Workload::Insert => {
+                f.sql("CREATE TABLE inserts (client int NOT NULL, seq int NOT NULL)")?;
+                fs::write(
+                    f.dir.join("insert.sql"),
+                    "\\set seq :seq + 1\nINSERT INTO inserts VALUES (:client_id, :seq);\n",
+                )?;
+            }
+            Workload::Update => {
+                f.pgbench(&["-i", "-s", "1", "-q"], "init.out")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run(self, f: &Fixture, warmup: bool) -> Result<f64> {
+        let (count, seed, out) = if warmup {
+            (self.warmup, "--random-seed=41", "warmup.out")
+        } else {
+            (self.transactions, "--random-seed=42", "measured.out")
+        };
+        let clients = self.clients.to_string();
+        let per_client = (count / self.clients).to_string();
+        let mut args = vec![
+            "-n",
+            "-M",
+            "prepared",
+            "-j",
+            "1",
+            "-c",
+            &clients,
+            "-t",
+            &per_client,
+            seed,
+        ];
+        if !warmup {
+            args.extend(["-l", "--log-prefix=transactions"]);
+        }
+        let seq = format!(
+            "seq={}",
+            if warmup {
+                0
+            } else {
+                self.warmup / self.clients
+            }
+        );
+        match self.workload {
+            Workload::Insert => args.extend(["-D", &seq, "-f", "insert.sql"]),
+            Workload::Update => args.push("-N"),
+        }
+        results::throughput(&f.pgbench(&args, out)?, count)
+    }
+
+    fn verify(self, f: &Fixture) -> Result<String> {
+        let count = self.transactions + self.warmup;
+        let sql = match self.workload {
+            Workload::Insert => format!(
+                "SELECT count(*) = {count} AND count(DISTINCT (client, seq)) = {count}
+                        AND bool_and(client BETWEEN 0 AND {} AND seq BETWEEN 1 AND {})
+                 FROM inserts", self.clients - 1, count / self.clients
+            ),
+            Workload::Update => format!(
+                "WITH changes AS (SELECT aid, sum(delta) AS balance FROM pgbench_history GROUP BY aid)
+                 SELECT (SELECT count(*) FROM pgbench_history) = {count}
+                        AND count(*) = 100000 AND count(a.aid) = 100000
+                        AND bool_and(a.abalance = coalesce(c.balance, 0)),
+                        bit_xor(hash_record_extended(row(a.aid, a.abalance), 0))
+                 FROM pgbench_accounts a FULL JOIN changes c USING (aid)"
+            ),
+        };
+        let result = f.sql(&sql)?;
+        if result.split('|').next() != Some("t") {
+            return Err(format!("workload verification failed: {result}").into());
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Serialize)]
+struct Measurement {
+    case: Case,
+    tps: f64,
+    latency: Latency,
+    pgbench_s: f64,
+    checkpoint_s: f64,
+    restart_s: f64,
+    postgres_cpu_s: f64,
+    service_cpu_s: f64,
+    wal_delta: Wal,
+    before: Counters,
+    after: Counters,
+    verified: String,
+}
+
+fn measure(case: Case, dir: &Path, bin: &Path, processes: &Processes) -> Result<Measurement> {
+    let mut f = Fixture::create(dir, case.mode, bin, processes)?;
+    case.prepare(&f)?;
+    case.run(&f, true)?;
+    // Warm catalog lookups (especially adapter_stats) before the FPI boundary.
+    Counters::read(&f)?;
+    f.sql("CHECKPOINT")?;
+    let before = Counters::read(&f)?;
+    let start_cpu = Cpu::read(&f, None)?;
+    let start = Instant::now();
+    let tps = case.run(&f, false)?;
+    let pgbench_s = start.elapsed().as_secs_f64();
+    let (postgres_cpu_s, service_cpu_s) = Cpu::read(&f, Some(&start_cpu))?.seconds(&start_cpu)?;
+    let after = Counters::read(&f)?;
+    let wal_delta = after.delta(&before)?;
+    let checkpoint_s = f.checkpoint_seconds()?;
+    let latency = results::latency(dir, case.clients, case.transactions)?;
+    let verified = case.verify(&f)?;
+    let restart_s = f.restart()?.as_secs_f64();
+    if case.verify(&f)? != verified {
+        return Err("data changed across restart".into());
+    }
+    f.stop()?;
+    Ok(Measurement {
+        case,
+        tps,
+        latency,
+        pgbench_s,
+        checkpoint_s,
+        restart_s,
+        postgres_cpu_s,
+        service_cpu_s,
+        wal_delta,
+        before,
+        after,
+        verified,
+    })
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(format!("{cmd:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn preflight(root: &Path) -> Result<String> {
+    let stat = output(
+        Command::new("stat")
+            .args(["-f", "-c", "%T %a %S"])
+            .arg(root),
+    )?;
+    let mut fields = stat.split_whitespace();
+    let fs = fields.next().ok_or("unknown filesystem")?;
+    let blocks: u64 = fields.next().ok_or("missing available blocks")?.parse()?;
+    let size: u64 = fields.next().ok_or("missing block size")?.parse()?;
+    if matches!(fs, "tmpfs" | "ramfs") || blocks * size < 1 << 30 {
+        return Err(
+            "WAL benchmark requires a disk-backed root with at least 1 GiB available".into(),
+        );
+    }
+    Ok(fs.to_owned())
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let processes = Processes::new()?;
+    let bin = args.pg_bin.canonicalize()?;
+    let exe = env::current_exe()?;
+    let configure = output(Command::new(bin.join("pg_config")).arg("--configure"))?;
+    let flags = output(Command::new(bin.join("pg_config")).arg("--cflags"))?;
+    let (clients, repetitions, transactions, warmup): (&[usize], _, _, _) = match args.profile {
+        Profile::Smoke => (&[1, 4], 1, 16, 4),
+        Profile::Compare => {
+            if cfg!(debug_assertions)
+                || configure.contains("--enable-cassert")
+                || !flags.split_whitespace().any(|s| matches!(s, "-O2" | "-O3"))
+            {
+                return Err("compare requires optimized Rust and PostgreSQL builds; run just bench-init and just bench-compare".into());
+            }
+            (&[1, 2, 4], 3, 3072, 128)
+        }
+    };
+    fs::create_dir_all(&args.root)?;
+    let root = args.root.canonicalize()?;
+    for path in [&root, &exe] {
+        if !path.to_str().is_some_and(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/-._".contains(&b))
+        }) {
+            return Err("use simple paths without spaces or configuration metacharacters".into());
+        }
+    }
+    let filesystem = preflight(&root)?;
+    let run = tempfile::Builder::new()
+        .prefix("run-")
+        .tempdir_in(root)?
+        .keep();
+    println!("Results: {}", run.display());
+    let mut hashes = Command::new("sha256sum");
+    hashes
+        .arg(&exe)
+        .arg(exe.with_file_name("libpg_wspd.so"))
+        .arg(exe.with_file_name("pg_wspd_io"));
+    for name in ["postgres", "pgbench", "initdb", "psql"] {
+        hashes.arg(bin.join(name));
+    }
+    let manifest = json!({
+        "profile": args.profile, "transactions": transactions, "warmup": warmup,
+        "clients": clients, "repetitions": repetitions, "seeds": [41,42],
+        "postgres": output(Command::new(bin.join("postgres")).arg("--version"))?,
+        "pgbench": output(Command::new(bin.join("pgbench")).arg("--version"))?,
+        "configure": configure, "cflags": flags, "rust_debug_assertions": cfg!(debug_assertions),
+        "sha256": output(&mut hashes)?, "filesystem": filesystem,
+        "revision": output(Command::new("git").args(["rev-parse", "HEAD"]))?,
+        "postgres_revision": output(Command::new("git").args(["-C", "postgres", "rev-parse", "HEAD"]))?,
+        "worktree": output(Command::new("git").args(["status", "--short"]))?,
+        "kernel": output(Command::new("uname").arg("-srmo"))?,
+        "cpus": output(Command::new("lscpu").arg("-J"))?.parse::<serde_json::Value>()?,
+        "affinity": fs::read_to_string("/proc/self/status")?.lines().find_map(|s| s.strip_prefix("Cpus_allowed_list:")),
+    });
+    fs::write(
+        run.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    let mut report = results::Report::new(&run)?;
+    let mut modes = [Mode::Native, Mode::NativeAdapter, Mode::PosixService];
+    let mut index = 0;
+    for repetition in 1..=repetitions {
+        for workload in [Workload::Insert, Workload::Update] {
+            for &clients in clients {
+                for mode in modes {
+                    processes.check()?;
+                    preflight(&run)?;
+                    index += 1;
+                    let dir = run.join(format!("{index:02}"));
+                    fs::create_dir(&dir)?;
+                    let case = Case {
+                        mode,
+                        workload,
+                        clients,
+                        repetition,
+                        transactions,
+                        warmup,
+                    };
+                    println!("{index:02}: {}", serde_json::to_string(&case)?);
+                    fs::write(dir.join("case.json"), serde_json::to_vec_pretty(&case)?)?;
+                    let measured = measure(case, &dir, &bin, &processes);
+                    if let Err(e) = fixture::cleanup_ipc(&dir) {
+                        eprintln!("IPC cleanup failed: {e}");
+                        measured?;
+                        return Err(e);
+                    }
+                    let m = measured?;
+                    fs::write(dir.join("result.json"), serde_json::to_vec_pretty(&m)?)?;
+                    for name in ["data", "ipc", "store"] {
+                        let path = dir.join(name);
+                        if path.try_exists()? {
+                            fs::remove_dir_all(path)?;
+                        }
+                    }
+                    report.record(index, &m)?;
+                }
+            }
+        }
+        modes.rotate_left(1);
+    }
+    report.finish(&run)?;
+    println!(
+        "Verified {index} cases; see {}",
+        run.join("summary.csv").display()
+    );
+    Ok(())
+}
