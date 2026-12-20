@@ -20,6 +20,7 @@ installed headers and extension build.
 | Enabled | Pass-through | Preload a version 3 provider. It must delegate to local WAL storage. |
 | Enabled | Fresh bootstrap | Use the [bootstrap reader](#bootstrap-reader) for the verified shutdown checkpoint only. Writes and flushes still delegate. |
 | Enabled | Recovery test | Use the separate [recovery-only provider](#recovery-only-provider). Stop after `resume`, before WAL insertion. |
+| Enabled | Live test | Register the [external writer](#external-writer) as well. Use IPC for all primary WAL writes and barriers. |
 | Enabled | External (future) | Require the external ABI, explicit selection and a matching binding or an authorized [first-start bootstrap](recovery.md#first-start-bootstrap). |
 
 Both builds include the [admission guard](recovery.md#external-admission-guard)
@@ -207,8 +208,8 @@ registration. It cannot authorize writes. The [PG19 implementation](../../postgr
 calls `startup` for the pinned inventory, `read_page` for full physical
 pages and their coverage bitmaps, then `resume` with the snapshot ID
 and PG's recovery result. The [test adapter](recovery.md#recovery-only-ipc-test)
-must acknowledge that exact handoff. Core stops before initializing
-insertion; attempting a native write in this mode is a panic.
+must acknowledge that exact handoff. Without a registered external
+writer, core stops before initializing insertion.
 
 Before redo, scan from the redo segment through the retained upper bound
 and index the written prefix and last nonzero byte per segment. This is
@@ -220,6 +221,23 @@ have written the whole remainder. Reject a failed decode before the
 checkpoint, later WAL after an unexplained gap, or a conflict with a
 clean shutdown. Use the independent evidence reader on the same snapshot
 before handing off. Native and staging readers retain their original rules.
+
+## External writer
+
+`RegisterWalStorageWriter` requires a registered external recovery
+provider during preload. Writer API v1 requires `init_process`, `write`
+and `flush`; it cannot be combined with native v3 delegation.
+[Core dispatch](../../postgres/src/backend/access/transam/walstorage.c)
+keeps the exactly-once native checks separate from the
+[external completions](../../postgres/src/backend/access/transam/walexternal.c).
+
+The write callback receives the physical batch and a checked stable byte
+count starting at the batch's first page. Only that prefix can be borrowed.
+The callback returns its exact length after all IPC chunks complete.
+The flush callback returns the exact requested LSN after a service barrier,
+even with `open_sync` or `open_datasync`. A wrong completion is a `PANIC`
+before publication of shared WAL progress. The [live test](recovery.md#live-ipc-test)
+uses these callbacks without enabling the production selector.
 
 ## Testing the native provider
 
@@ -288,10 +306,10 @@ native path where applicable. The external store creates segments on first
 write and retains them until an explicit `remove`. Do not infer retention
 from an empty `pg_wal`. The service must never evict WAL autonomously.
 
-### External dispatch (proposed)
+### External dispatch
 
-Add a versioned external provider contract rather than changing v3
-delegation semantics. Select the route once per server generation after
+Recovery and writing use separate versioned contracts in the test build.
+Select the route once per server generation after
 checking the guard and provider capabilities. All processes inherit the
 same route; no per-request choice or fallback. Reject incomplete callback
 sets before import. Expose checked completions, not `void` callbacks that
@@ -304,7 +322,7 @@ can silently skip I/O. Keep the v3 native delegation checks intact.
 | `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
 | `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |
 | `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
-| `RemoveOldXlogFiles()` | Keep PG's cutoff calculation. Replace the local scan and unlink/recycle loop with ordered `remove` calls from the provider's oldest retained segment. Update removal accounting only on durable confirmation. |
+| `RemoveOldXlogFiles()` | Currently skip local cleanup. Next, retain PG's cutoff calculation and issue ordered `remove` calls from the provider's oldest retained segment. Update removal accounting only on durable confirmation. |
 | Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
 
 For an existing segment, request a full `XLOG_BLCKSZ` page at its

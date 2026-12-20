@@ -12,7 +12,7 @@
 **After cutover, no server process opens a native WAL segment**, even for
 read-only existence checks. Keep path formatting and LSN arithmetic in
 PostgreSQL. Apply these rules to the [PG19 WAL manager](../../postgres/src/backend/access/transam/xlog.c)
-in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch-proposed):
+in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch):
 
 - Keep `ValidateXLOGDirectoryStructure()` for local scaffolding and
   `SyncDataDirectory()` for local data. Check inventory before cleanup;

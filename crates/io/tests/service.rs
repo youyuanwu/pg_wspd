@@ -164,15 +164,20 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        use iceoryx2::prelude::{CallbackProgression, Node, NodeState, ipc};
+
         let config = pg_wspd_protocol::endpoint_config(&self.path().join("ipc")).unwrap();
+        // Neither side can clean up after a joint service and PostgreSQL crash.
+        Node::<ipc::Service>::list(&config, |node| {
+            if let NodeState::Dead(view) = node {
+                view.try_remove_stale_resources().unwrap();
+            }
+            CallbackProgression::Continue
+        })
+        .unwrap();
         // The fixture owns the namespace. All clients, threads and the child
         // service are gone before the temporary directory is released.
-        unsafe {
-            iceoryx2::testing::remove_global_mgmt_segment::<iceoryx2::prelude::ipc::Service>(
-                &config,
-            )
-        }
-        .unwrap();
+        unsafe { iceoryx2::testing::remove_global_mgmt_segment::<ipc::Service>(&config) }.unwrap();
     }
 }
 

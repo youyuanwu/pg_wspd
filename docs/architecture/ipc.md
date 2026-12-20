@@ -127,7 +127,7 @@ WAL. Rebuild client and service together for these additional v2 operations.
 
 ## External service protocol
 
-**Standalone ownership, plus a [recovery-only PostgreSQL test](recovery.md#recovery-only-ipc-test).** Launch the
+**Standalone ownership, with [PostgreSQL test integration](recovery.md#live-ipc-test).** Launch the
 [segment service](../../crates/io/src/external.rs) independently:
 
 ```sh
@@ -156,7 +156,8 @@ can surrender its generation only to the same running service.
 The standalone coordinator claim refuses PostgreSQL directories and staging markers.
 It never reads or creates a real cluster's activation guard, imports native
 WAL or retires local files. The test coordinator can pass a pinned startup
-ticket to a disposable PostgreSQL instance for reads and `resume` only.
+ticket to a disposable PostgreSQL instance for reads and `resume`.
+The live fixture also uses that generation for writes and barriers.
 [PostgreSQL conversion](recovery.md#import-and-activation)
 and [checkpoint-driven removal](wal-storage.md#durable-segment-removal)
 remain separate gates. Empty synthetic snapshots must not authorize a
@@ -247,8 +248,8 @@ Follow the [fencing rules](wal-storage.md#critical-sections-and-failures)
 without retrying an ambiguous mutation. These deadlines do not change the
 current v2 probe or staging prototype. The external client also watches
 the pinned service process with a Linux pidfd; an abandoned shared-memory
-port alone is not proof of liveness. The PostgreSQL-specific wait callback
-and shared generation fencing remain integration work.
+port alone is not proof of liveness. The live test adapter uses a
+[critical-section wait and shared fence](wal-storage.md#critical-sections-and-failures).
 
 Run the real-time test separately (about 80 seconds). It accepts a
 45-second start and a 5-second flush, then withholds a response to check

@@ -8,6 +8,9 @@ use super::*;
 
 const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
 
+#[path = "live.rs"]
+mod live;
+
 fn lsn(pos: u64) -> String {
     format!("{:X}/{:08X}", pos >> 32, pos as u32)
 }
@@ -20,7 +23,7 @@ fn name(pos: u64) -> String {
     )
 }
 
-fn exercise(case: &str) {
+fn exercise(case: &str, live: bool) {
     let root = env::current_dir().unwrap();
     let ipc = root.join("ipc");
     let data = root.join("data");
@@ -38,7 +41,9 @@ fn exercise(case: &str) {
          max_replication_slots = 0
          autovacuum = off
          fsync = on
-         wal_buffers = '64kB'
+         wal_buffers = '128kB'
+         wal_writer_delay = '10ms'
+         restart_after_crash = off
          checkpoint_timeout = '30min'",
         root.display()
     )
@@ -226,21 +231,12 @@ fn exercise(case: &str) {
             fs::rename(entry.path(), root.join("withheld").join(entry.file_name())).unwrap();
         }
     }
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    if live {
+        return live::exercise(&pg, case, start, grant, end);
+    }
     let recover = || {
         let offset = fs::metadata("postgres.log").map_or(0, |m| m.len() as usize);
-        let options = format!(
-            "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c pg_wspd.ipc_directory={}",
-            library.display(),
-            ipc.display()
-        );
-        let output = ctl()
-            .env("PG_WSPD_TEST_HANDOFF", &handoff)
-            .arg("-o")
-            .arg(options)
-            .arg("start")
-            .output()
-            .unwrap();
+        let output = external_start(&pg, None);
         assert!(
             !output.status.success(),
             "external recovery proceeded to native writes"
@@ -334,11 +330,58 @@ fn exercise(case: &str) {
     }
 }
 
+fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process::Output {
+    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    let mut options = format!(
+        "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c pg_wspd.ipc_directory={}",
+        library.display(),
+        pg.0.join("ipc").display()
+    );
+    let mut cmd = pg.ctl();
+    cmd.env("PG_WSPD_TEST_HANDOFF", pg.0.join("handoff"))
+        .env_remove("PG_WSPD_TEST_LIVE");
+    if let Some(method) = live_method {
+        cmd.env("PG_WSPD_TEST_LIVE", "1");
+        options.push_str(&format!(" -c wal_sync_method={method}"));
+    }
+    cmd.args(["-l", "postgres.log", "-o", &options, "start"])
+        .output()
+        .unwrap()
+}
+
+fn fixture(test: &str, case: &str, capacity: u64) {
+    let root = Fixture::new();
+    fs::create_dir(root.path().join("target")).unwrap();
+    let service = service_with_capacity(root.path(), capacity);
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", test])
+        .env(CHILD_CASE, case)
+        .current_dir(root.path())
+        .spawn()
+        .unwrap();
+    if case == "service-loss" {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !root.path().join("attached").exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "backend did not attach");
+            thread::sleep(Duration::from_millis(5));
+        }
+        service.crash();
+        fs::write(root.path().join("crashed"), "").unwrap();
+    }
+    let status = child.wait().unwrap();
+    assert!(status.success(), "failed external WAL case: {case}");
+    assert!(
+        root.path().join("handoff").is_file(),
+        "case did not run: {case}"
+    );
+}
+
 #[test]
 #[ignore = "requires the recovery-only PG19 adapter; run just recovery-test"]
 fn postgres_redo() {
     if let Ok(case) = env::var(CHILD_CASE) {
-        return exercise(&case);
+        return exercise(&case, false);
     }
     for case in [
         "clean",
@@ -356,19 +399,26 @@ fn postgres_redo() {
         "gap",
         "io-error",
     ] {
-        let root = Fixture::new();
-        fs::create_dir(root.path().join("target")).unwrap();
-        let _service = service(root.path());
-        let status = Command::new(env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "external::recovery::postgres_redo"])
-            .env(CHILD_CASE, case)
-            .current_dir(root.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "failed external recovery case: {case}");
-        assert!(
-            root.path().join("handoff").is_file(),
-            "case did not run: {case}"
-        );
+        fixture("external::recovery::postgres_redo", case, 2 * BASE);
+    }
+}
+
+#[test]
+#[ignore = "requires the live PG19 test adapter; run just recovery-test"]
+fn postgres_live() {
+    if let Ok(case) = env::var(CHILD_CASE) {
+        return exercise(&case, true);
+    }
+    for case in [
+        "clean",
+        "continuation",
+        "switch-exact",
+        "payload",
+        "failure",
+        "capacity",
+        "service-loss",
+    ] {
+        let capacity = if case == "capacity" { BASE } else { 8 * BASE };
+        fixture("external::recovery::postgres_live", case, capacity);
     }
 }

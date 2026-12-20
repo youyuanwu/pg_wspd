@@ -130,7 +130,7 @@ accepts an incomplete-record transition yet.
 
 **Implemented in the [SegmentStore library](../../crates/storage/src/segments.rs)
 and [external IPC service](ipc.md#external-service-protocol), with
-[recovery-only PG19 tests](recovery.md#recovery-only-ipc-test).** A handle is scoped to one
+[live PG19 tests](recovery.md#live-ipc-test).** A handle is scoped to one
 timeline. Callers select a segment number and byte offset; PostgreSQL
 will interpret the bytes. The staging store cannot be opened as this format.
 
@@ -180,7 +180,7 @@ parser, synthetic append or special flush of the unused 8 MiB is needed.
 
 ## Write and commit path
 
-**Proposed external mode only.** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
+**Implemented in the [live test adapter](recovery.md#live-ipc-test).** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
 at `I`, the first physical write may start **before** `I` on the same
 page. New logical WAL starts at `I`. There is no native write,
 local spool or asynchronous forwarding step. The service is the sole
@@ -358,6 +358,13 @@ boundaries. Initialization failure is `FATAL` before the process can
 generate WAL; never defer connection setup to a write callback.
 
 ## Critical sections and failures
+
+The [Rust writer](../../crates/core/src/external.rs) checks the shared
+write grant and generation fence before I/O and rechecks the fence before
+returning success. Critical waits use PG's preallocated latch wait set
+with timeout and postmaster-death events only. They neither reset the
+backend latch nor run interrupt handlers while holding the write lock.
+Any failed chunk or barrier sets the shared fence and returns zero to core.
 
 `XLogWrite()` runs in a critical section while holding `WALWriteLock`.
 Assert client readiness at entry; missing state is a critical failure.

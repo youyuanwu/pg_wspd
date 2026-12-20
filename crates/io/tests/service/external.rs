@@ -192,13 +192,17 @@ fn claim(role: &str) {
 }
 
 fn service(root: &Path) -> Service {
+    service_with_capacity(root, 2 * BASE)
+}
+
+fn service_with_capacity(root: &Path, capacity: u64) -> Service {
     let ipc = root.join("ipc");
     let child = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
         .arg("external")
         .arg(root.join("target"))
         .arg("--ipc-dir")
         .arg(&ipc)
-        .args(["--capacity-bytes", "2097152"])
+        .args(["--capacity-bytes", &capacity.to_string()])
         .spawn()
         .unwrap();
     let mut service = Service {

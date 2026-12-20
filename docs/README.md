@@ -20,11 +20,11 @@ Leave `wal_storage_provider=native` (the default), including for staging.
 The installed provider cannot satisfy the [external selector](architecture/recovery.md#external-admission-guard).
 Selecting `pg_wspd` does not convert a cluster.
 
-**Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
-will use the new [segment engine](architecture/wal-storage.md#external-segment-semantics)
-for live WAL and crash recovery. The [standalone external service](architecture/ipc.md#external-service-protocol)
-now supplies [PG19 recovery tests](architecture/recovery.md#recovery-only-ipc-test)
-with immutable WAL over IPC. Those tests stop before insertion.
+**External WAL is test-only.** The [standalone external service](architecture/ipc.md#external-service-protocol)
+supplies [PG19 recovery tests](architecture/recovery.md#recovery-only-ipc-test)
+with immutable WAL over IPC. Separate [live tests](architecture/recovery.md#live-ipc-test)
+exercise commits, checkpoints, crash redo and shutdown without local segments.
+They require a disposable cluster and a synthetic owner, not a real conversion.
 The v2 service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the
@@ -84,9 +84,9 @@ segment into the store, compares the raw files byte for byte and runs
 
 `just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
 `just provider-test` (the fork's C provider, admission and offline guards),
-`just test` (Rust provider) and `just recovery-test` (uninstalled recovery
-adapter). The recovery test expects startup to stop after a successful
-handoff, not to accept connections.
+`just test` (Rust provider) and `just recovery-test` (uninstalled IPC adapter).
+The recovery-only cases stop after handoff. The live cases also start
+backends, verify committed rows after restart and inject critical I/O failures.
 
 `just test` installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete

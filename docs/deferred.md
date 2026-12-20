@@ -108,6 +108,12 @@ staging snapshot or restoring local segments is not an intermediate step.
   partial headers and payloads, a split header, missing continuation and
   a switch with incomplete padding. Require validated handoff before the
   deliberate stop. Refuse gaps, corrupt records and clean-state conflicts.
+- [x] Run [live IPC tests](architecture/recovery.md#live-ipc-test) with
+  synthetic ownership, no writable local segment directory and a surviving
+  service. Verify concurrent acknowledged commits across crash replay,
+  clean restart after shutdown, startup continuation handling, reload
+  restrictions and critical failure on service loss, failed publication
+  or capacity exhaustion.
 - [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
   a complete switch record but inside the padding, then crash before the
   switch finishes. PG must resume at the next segment, write a committed

@@ -1,4 +1,4 @@
-//! Recovery-only adapter. The test coordinator owns the generation and
+//! Test-only adapter. The standalone coordinator owns the generation and
 //! supplies a one-shot handoff for a disposable, segment-free PGDATA.
 
 use std::{
@@ -7,17 +7,35 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
+    time::Duration,
 };
 
 use pg_wspd_protocol::{
+    MAX_CLIENTS, MAX_PAYLOAD,
     external::{Client, Handoff},
     load_record,
 };
 use pgrx::prelude::*;
 
-use super::{format_lsn, ipc};
+use super::{format_lsn, ipc, shared};
 
 const _: () = assert!(pg_sys::WAL_STORAGE_RECOVERY_API_VERSION == 1);
+const _: () = assert!(pg_sys::WAL_STORAGE_WRITER_API_VERSION == 1);
+const _: () = assert!(MAX_PAYLOAD.is_multiple_of(pg_sys::XLOG_BLCKSZ as usize));
+
+pub(super) struct State {
+    handoff: Handoff,
+    writable: AtomicBool,
+    fenced: AtomicBool,
+}
+
+fn state() -> &'static State {
+    shared()
+        .external
+        .as_ref()
+        .expect("missing external WAL state")
+}
 
 thread_local! {
     static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
@@ -31,9 +49,32 @@ pub(super) fn register() {
         resume: Some(resume),
     };
     unsafe { pg_sys::RegisterWalStorageRecoveryProvider(&provider) };
+    if std::env::var_os("PG_WSPD_TEST_LIVE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let writer = pg_sys::WalStorageWriter {
+            api_version: pg_sys::WAL_STORAGE_WRITER_API_VERSION,
+            init_process: Some(init_process),
+            write: Some(write),
+            flush: Some(flush),
+        };
+        unsafe { pg_sys::RegisterWalStorageWriter(&writer) };
+    }
 }
 
-fn attach() -> io::Result<(Client, pg_sys::WalStorageSnapshot)> {
+pub(super) fn init() -> State {
+    let slots = unsafe { pg_sys::MaxBackends } as usize + pg_sys::NUM_AUXILIARY_PROCS as usize;
+    if slots > MAX_CLIENTS {
+        pg_sys::FATAL!(
+            "pg_wspd needs {slots} external WAL clients; service limit is {MAX_CLIENTS}"
+        );
+    }
+    State {
+        handoff: handoff().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}")),
+        writable: AtomicBool::new(false),
+        fenced: AtomicBool::new(false),
+    }
+}
+
+fn handoff() -> io::Result<Handoff> {
     for marker in [
         pg_wspd_protocol::Binding::PENDING,
         pg_wspd_protocol::Binding::COMPLETED,
@@ -54,37 +95,77 @@ fn attach() -> io::Result<(Client, pg_sys::WalStorageSnapshot)> {
     let id = handoff.binding.identity;
     let snap = handoff.snapshot;
     let size = u64::from(id.segment_size);
+    handoff.binding.validate()?;
     if (device, inode) != (data.dev(), data.ino())
         || id.system_id != unsafe { pg_sys::GetSystemIdentifier() }
         || id.segment_size != unsafe { pg_sys::wal_segment_size } as u32
         || id.block_size != pg_sys::XLOG_BLCKSZ
         || id.timeline != 1
         || snap.first_segno.checked_mul(size) != Some(handoff.binding.start_lsn)
+        || snap.next_segno.checked_mul(size).is_none()
     {
         return Err(io::Error::other(
             "external WAL snapshot does not match PGDATA",
         ));
     }
-    let snapshot = pg_sys::WalStorageSnapshot {
-        id: snap.id,
-        system_id: id.system_id,
-        first: handoff.binding.start_lsn,
-        limit: snap
-            .next_segno
-            .checked_mul(size)
-            .ok_or_else(|| io::Error::other("invalid external WAL bounds"))?,
-        through: snap.through,
+    Ok(handoff)
+}
+
+// BaseInit has already prepared the latch wait set. Do not reset MyLatch
+// or process pending interrupts while holding WALWriteLock.
+fn wait(remaining: Duration) -> io::Result<()> {
+    if unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } == 0 {
+        return ipc::wait(remaining);
+    }
+    let events = unsafe {
+        pg_sys::WaitLatch(
+            std::ptr::null_mut(),
+            (pg_sys::WL_TIMEOUT | pg_sys::WL_POSTMASTER_DEATH) as i32,
+            1,
+            pg_sys::PG_WAIT_EXTENSION,
+        )
     };
-    Ok((
-        Client::startup(&ipc::directory(), handoff, ipc::wait)?,
-        snapshot,
-    ))
+    if events as u32 & pg_sys::WL_POSTMASTER_DEATH != 0 {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    Ok(())
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn init_process() {
+    // The startup port pins the ticket after core has checked the local inventory.
+    if unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_STARTUP {
+        let state = state();
+        if state.fenced.load(SeqCst) {
+            pg_sys::FATAL!("external WAL generation is fenced");
+        }
+        let handoff = state.handoff;
+        let client = Client::connect(
+            &ipc::directory(),
+            handoff.binding.identity,
+            handoff.server,
+            wait,
+        )
+        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL attach failed: {e}"));
+        unsafe { pg_sys::before_shmem_exit(Some(release), 0.into()) };
+        CLIENT.set(Some(client));
+    }
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -> bool {
-    let (client, pinned) =
-        attach().unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}"));
+    let handoff = state().handoff;
+    let id = handoff.binding.identity;
+    let snap = handoff.snapshot;
+    let client = Client::startup(&ipc::directory(), handoff, wait)
+        .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external startup: {e}"));
+    let pinned = pg_sys::WalStorageSnapshot {
+        id: snap.id,
+        system_id: id.system_id,
+        first: handoff.binding.start_lsn,
+        limit: snap.next_segno * u64::from(id.segment_size),
+        through: snap.through,
+    };
     unsafe {
         pg_sys::before_shmem_exit(Some(release), 0.into());
         snapshot.write(pinned);
@@ -128,6 +209,8 @@ unsafe extern "C-unwind" fn resume(
     client
         .resume(result.insert_lsn)
         .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL resume failed: {e}"));
+    CLIENT.set(Some(client));
+    state().writable.store(true, SeqCst);
     log!(
         "pg_wspd resumed external snapshot {snapshot}: record {}, insert {}, aborted {}, missing {}",
         format_lsn(result.record_end),
@@ -136,6 +219,54 @@ unsafe extern "C-unwind" fn resume(
         format_lsn(result.missing_continuation)
     );
     true
+}
+
+// Core treats a zero completion as PANIC. Never reconnect, retry a split
+// batch, or report PostgreSQL errors from inside a critical I/O callback.
+fn critical(operation: impl FnOnce(&mut Client) -> io::Result<()>) -> bool {
+    let state = state();
+    if state.writable.load(SeqCst)
+        && !state.fenced.load(SeqCst)
+        && let Some(mut client) = CLIENT.take()
+    {
+        let result = operation(&mut client);
+        CLIENT.set(Some(client));
+        if result.is_ok() && !state.fenced.load(SeqCst) {
+            return true;
+        }
+    }
+    state.fenced.store(true, SeqCst);
+    false
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stable: usize) -> usize {
+    let request = unsafe { &*request };
+    // Core verified the stable prefix; never borrow the unfinished suffix.
+    let image = unsafe { std::slice::from_raw_parts(request.pages.cast::<u8>(), stable) };
+    let ok = critical(|client| {
+        let mut offset = request.offset;
+        for part in image.chunks(MAX_PAYLOAD) {
+            let suffix = if part.len() < MAX_PAYLOAD {
+                (request.nbytes - stable) as u32
+            } else {
+                0
+            };
+            client.write(request.segno, offset, part, suffix)?;
+            offset += part.len() as u32;
+        }
+        Ok(())
+    });
+    if ok { stable } else { 0 }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
+    if critical(|client| client.flush(through).map(drop)) {
+        through
+    } else {
+        0
+    }
 }
 
 #[pg_guard]

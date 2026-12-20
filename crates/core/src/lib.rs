@@ -16,6 +16,8 @@ const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 3);
 #[derive(Default)]
 struct SharedState {
     probe: Option<ipc::Probe>,
+    #[cfg(feature = "recovery-test")]
+    external: Option<external::State>,
     writes: AtomicI64,
     logical_bytes: AtomicI64,
     physical_bytes: AtomicI64,
@@ -47,6 +49,15 @@ unsafe extern "C-unwind" fn request_shared(_arg: *mut c_void) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
+    #[cfg(feature = "recovery-test")]
+    if unsafe { pg_sys::WalStorageExternalActive() } {
+        let state = SharedState {
+            external: Some(external::init()),
+            ..Default::default()
+        };
+        unsafe { STATE.write(state) };
+        return;
+    }
     let state = SharedState {
         probe: ipc::init_probe(),
         ..Default::default()
@@ -123,6 +134,7 @@ pub extern "C-unwind" fn _PG_init() {
     #[cfg(feature = "recovery-test")]
     if std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
         external::register();
+        register_shared();
         return;
     }
     let provider = pg_sys::WalStorageProvider {
@@ -133,9 +145,13 @@ pub extern "C-unwind" fn _PG_init() {
         read: Some(read_wal),
         finish_recovery: Some(finish_recovery),
     };
+    unsafe { pg_sys::RegisterWalStorageProvider(&provider) };
+    register_shared();
+}
+
+fn register_shared() {
     unsafe {
         // The provider table is copied, but PG19 retains the shmem callbacks.
-        pg_sys::RegisterWalStorageProvider(&provider);
         let callbacks =
             PgMemoryContexts::TopMemoryContext.palloc_struct::<pg_sys::ShmemCallbacks>();
         callbacks.write(pg_sys::ShmemCallbacks {

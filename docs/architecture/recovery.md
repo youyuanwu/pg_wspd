@@ -176,9 +176,35 @@ The test also rejects leftover local WAL, corrupted records, coverage
 gaps, nonzero switch padding and clean-state conflicts before handoff.
 
 This path modifies the disposable cluster's data and control file during
-redo. Never use it on an existing cluster. It does not enable connections,
-emit `OVERWRITE_CONTRECORD`, checkpoint after redo or demonstrate durable
-transaction recovery across a subsequent restart.
+redo. Never use it on an existing cluster.
+
+### Live IPC test
+
+`just recovery-test` also runs [live writer cases](../../crates/io/tests/service/live.rs).
+Only the uninstalled `recovery-test` build accepts the fixture's handoff.
+The fixture explicitly requests a [writer](postgresql-wal-api.md#external-writer)
+with `PG_WSPD_TEST_LIVE=1` in addition to recovery. The installed extension
+does not register either external callback table.
+
+The postmaster publishes the handoff in shared memory. Each WAL process
+attaches its own client. Startup pins the recovery snapshot and must
+receive the service's `resume` acknowledgement before enabling any write.
+The checkpointer can then write the end-of-recovery checkpoint. When
+needed, startup emits `OVERWRITE_CONTRECORD` first. The local `pg_wal`
+directory has no segments and is not writable during the live test.
+
+The fixture records successful concurrent inserts outside PostgreSQL,
+stops the server immediately and requests a new generation from the
+surviving service. It verifies the rows after crash replay, then exercises
+a fast shutdown, clean restart and smart shutdown. Additional cases
+interrupt the service, block manifest publication or exhaust capacity.
+The failed request must not succeed or fall back to native files.
+
+The coordinator, not PostgreSQL, still owns the target and issues each
+new handoff after the previous postmaster exits. The tests disable
+automatic crash restart. They do not implement permanent binding,
+automatic cutover, WAL reclamation or postmaster supervision, and do
+not prove power-loss durability.
 
 ### External activation design (future)
 
@@ -279,7 +305,7 @@ next startup  new generation, latest published images; no native segment lookup
    based on the checkpoint type alone or tolerate missing required WAL.
 3. **Replay.** Route checkpoint lookup, `PerformWalRecovery`, prefetch,
    `FinishWalRecovery` and evidence reads through the same
-   [segment page source](postgresql-wal-api.md#external-dispatch-proposed).
+   [segment page source](postgresql-wal-api.md#external-dispatch).
    PG19 applies records from the checkpoint's redo position, which can
    precede the checkpoint itself. Require replay through the checkpoint
    and all required consistency points. Local data-directory sync and
@@ -366,7 +392,9 @@ guard if present and enforces the [startup profile](../design.md#external-mode-a
 After preload, it rejects both missing registration and native-only API v3
 before staging can claim a target. **No production path creates these
 files or admits external startup yet.** Detailed binding validation,
-service reconciliation, reload enforcement and cutover remain future work.
+service reconciliation and cutover remain future work. Reloads cannot
+turn off `fsync` or enable WAL summarization or slot synchronization
+while the external selector is active.
 
 The 72-byte guard uses native byte order like `pg_control`: eight bytes
 `PGWALG01`, five 64-bit words (system ID, two conversion ID words, two
