@@ -4,7 +4,7 @@ use std::{
     os::unix::fs::FileExt,
 };
 
-use pg_wspd_storage::{Recovery, Stop, StoreConfig, WalStore};
+use pg_wspd_storage::{Recovery, SegmentStore, Stop, StoreConfig, WalStore};
 
 const SEGMENT: u32 = 1 << 20;
 const START: u64 = SEGMENT as u64 * 5;
@@ -23,6 +23,301 @@ fn bytes(store: &mut WalStore, lsn: u64, len: usize) -> Vec<u8> {
     let mut out = vec![0; len];
     store.read(lsn, &mut out).unwrap();
     out
+}
+
+#[test]
+fn offset_images_match_native_files_and_distinguish_written_zeros() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let native = File::create_new(temp.path().join("native")).unwrap();
+    native.set_len(SEGMENT.into()).unwrap();
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    let empty = store.snapshot().unwrap();
+    assert!(SegmentStore::open(&path, CONFIG).is_err());
+    assert!(store.write(5, 0, b"x", 0).is_err());
+    assert!(store.resume(empty.id + 1, START).is_err());
+    assert!(store.resume(empty.id, START + 1).is_err());
+    store.resume(empty.id, START).unwrap();
+    assert!(store.resume(empty.id, START).is_err());
+    assert_eq!(
+        store.read(5, 0, &mut [0]).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert!(store.write(6, 0, b"x", 0).is_err());
+    assert!(store.write(5, SEGMENT - 1, b"xx", 0).is_err());
+    assert!(store.write(5, 0, b"x", u32::MAX).is_err());
+    assert!(!path.join(FIRST).exists());
+
+    for (offset, data) in [
+        (8190, &b"abcdef"[..]),
+        (8, b"\0\0"),
+        (8191, b"xyz"),
+        (6, b"ab"),
+    ] {
+        native.write_all_at(data, offset.into()).unwrap();
+        store.write(5, offset, data, 0).unwrap();
+    }
+    let mut expected = vec![0; SEGMENT as usize];
+    native.read_exact_at(&mut expected, 0).unwrap();
+    let mut out = vec![1; expected.len()];
+    assert_eq!(store.read(5, 0, &mut out).unwrap(), [6..10, 8190..8196]);
+    assert_eq!(out, expected);
+    assert!(store.read(5, 1, &mut out).is_err());
+    assert!(store.flush(START + 11).is_err());
+    let first = store.flush(START + 10).unwrap();
+    assert_eq!(first.through, Some(START + 10));
+    assert_eq!(first.next_segno, 6);
+    assert!(store.write(5, 8, b"xx", 0).is_err());
+    store.write(5, 8191, b"123", 0).unwrap();
+    native.write_all_at(b"123", 8191).unwrap();
+    let second = store.flush(START + 10).unwrap();
+    assert!(second.id > first.id);
+    assert_eq!(second.through, first.through);
+    drop(store);
+    assert!(WalStore::open(&path, CONFIG).is_err());
+    assert!(
+        SegmentStore::open(
+            &path,
+            StoreConfig {
+                store_id: 99,
+                ..CONFIG
+            }
+        )
+        .is_err()
+    );
+    let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+    assert_eq!(store.snapshot().unwrap(), second);
+    assert_eq!(
+        store.read(5, 9, &mut out[..8192]).unwrap(),
+        [9..10, 8190..8196]
+    );
+    native.read_exact_at(&mut expected, 0).unwrap();
+    assert_eq!(fs::read(path.join(FIRST)).unwrap(), expected);
+    assert_eq!(&out[..8192], &expected[9..8201]);
+}
+
+#[test]
+fn resume_changes_neither_snapshot_nor_files_and_allows_both_sides_of_flush() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, &[1; 9000], 0).unwrap();
+    let snapshot = store.flush(START + 9000).unwrap();
+    drop(store);
+
+    let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+    let manifest = fs::read(path.join("segments")).unwrap();
+    let original = fs::read(path.join(FIRST)).unwrap();
+    store.resume(snapshot.id, START + 300).unwrap();
+    assert_eq!(store.snapshot().unwrap(), snapshot);
+    assert_eq!(fs::read(path.join("segments")).unwrap(), manifest);
+    assert_eq!(fs::read(path.join(FIRST)).unwrap(), original);
+    assert!(store.write(5, 0, &[1; 299], 8192 - 299).is_err());
+    let mut page = [1; 500];
+    page[299..].fill(2);
+    assert!(store.write(5, 0, &page, 8192 - 500).is_err());
+    page[299] = 1;
+    store.write(5, 0, &page, 8192 - 500).unwrap();
+    assert!(store.flush(START + 600).is_err());
+    let rewritten = store.flush(START + 500).unwrap();
+    drop(store);
+
+    let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+    let mut bytes = [0; 9000];
+    assert_eq!(store.read(5, 0, &mut bytes).unwrap(), [0..500, 8192..9000]);
+    assert_eq!(&bytes[..500], &page);
+    assert_eq!(&bytes[500..8192], &[0; 8192 - 500]);
+    assert_eq!(&bytes[8192..], &[1; 808]);
+    let next = START + u64::from(SEGMENT);
+    store.resume(rewritten.id, next).unwrap();
+    assert_eq!(store.snapshot().unwrap().through, Some(START + 500));
+    assert!(store.write(5, SEGMENT - 1, b"x", 0).is_err());
+    store.write(6, 0, b"next", 0).unwrap();
+    assert_eq!(
+        store.write(7, 0, b"y", 0).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(store.flush(next + 4).unwrap().next_segno, 7);
+}
+
+#[test]
+fn surviving_engine_recovers_under_lock_and_fences_failed_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let config = StoreConfig {
+        block_size: 1024,
+        ..CONFIG
+    };
+    let mut store = SegmentStore::create(&path, config).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, &[7; 4096], 0).unwrap();
+    let published = store.flush(START + 512).unwrap();
+    store.write(5, 1024, b"abc", 1021).unwrap();
+    store.write(5, 2048, b"def", 1021).unwrap();
+    store.write(6, 17, b"pending", 0).unwrap();
+    assert_eq!(store.recover().unwrap(), published);
+    assert!(SegmentStore::open(&path, config).is_err());
+    assert!(store.write(5, 1024, b"x", 0).is_err());
+    let mut buf = [0; 4096];
+    store.read(5, 0, &mut buf).unwrap();
+    assert_eq!(buf, [7; 4096]);
+    assert_eq!(
+        store.read(6, 0, &mut buf).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+
+    store.resume(published.id, START + 512).unwrap();
+    store.write(5, 512, b"tail", 508).unwrap();
+    fs::write(path.join("next"), "prevent manifest publication").unwrap();
+    assert!(store.flush(START + 516).is_err());
+    assert!(store.snapshot().is_err());
+    assert!(store.recover().is_err());
+    drop(store);
+    let mut store = SegmentStore::open(&path, config).unwrap();
+    assert_eq!(store.snapshot().unwrap(), published);
+    store.read(5, 0, &mut buf).unwrap();
+    assert_eq!(buf, [7; 4096]);
+}
+
+#[test]
+fn retirement_slides_capacity_without_committing_dirty_images() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"initial", 0).unwrap();
+    for oldest in 5..15 {
+        let next = oldest + 1;
+        let end = next * u64::from(SEGMENT) + 3;
+        store.write(next, 0, b"wal", 0).unwrap();
+        let published = store.flush(end).unwrap();
+        assert!(store.remove(next).is_err());
+        assert_eq!(
+            store.write(next + 1, 0, b"x", 0).unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        store.write(next, 3, b"dirty", 0).unwrap();
+        let manifest = fs::read(path.join("segments")).unwrap();
+        assert!(store.remove(oldest).unwrap());
+        assert_eq!(fs::read(path.join("segments")).unwrap(), manifest);
+        assert!(store.remove(oldest).is_err());
+        assert!(store.remove(next).is_err());
+        assert!(store.write(oldest, 0, b"x", 0).is_err());
+        assert!(store.read(oldest, 0, &mut [0]).is_err());
+        assert_eq!(fs::read_dir(path.join("pg_wal")).unwrap().count(), 1);
+        store.write(next + 1, 0, b"pending", 0).unwrap();
+        let retained = store.recover().unwrap();
+        assert_eq!(retained.first_segno, next);
+        assert_eq!(retained.id, published.id);
+        assert_eq!(retained.through, published.through);
+        assert!(store.remove(next).is_err());
+        assert!(store.resume(retained.id, START).is_err());
+        let mut image = [1; 8];
+        store.read(next, 0, &mut image).unwrap();
+        assert_eq!(&image, b"wal\0\0\0\0\0");
+        store.resume(retained.id, end).unwrap();
+    }
+    drop(store);
+    let store = SegmentStore::open(&path, CONFIG).unwrap();
+    assert_eq!(store.snapshot().unwrap().first_segno, 15);
+    drop(store);
+    fs::remove_file(path.join("pg_wal/00000001000000000000000F")).unwrap();
+    assert!(SegmentStore::open(&path, CONFIG).is_err());
+}
+
+#[test]
+fn retirement_requires_a_writable_clean_protected_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.write(6, 0, b"next", 0).unwrap();
+    let end = START + u64::from(SEGMENT) + 4;
+    let snap = store.flush(end).unwrap();
+    store.recover().unwrap();
+    assert!(store.remove(5).is_err());
+    store.resume(snap.id, START + 3).unwrap();
+    assert!(store.remove(5).is_err());
+    store.write(5, 3, b"dirty", 0).unwrap();
+    assert!(!store.remove(5).unwrap());
+    assert_eq!(store.snapshot().unwrap(), snap);
+    store.recover().unwrap();
+    store.resume(snap.id, end).unwrap();
+    fs::write(path.join("next"), "block retirement").unwrap();
+    assert!(store.remove(5).is_err());
+    assert!(store.snapshot().is_err());
+    assert!(path.join(FIRST).exists());
+    drop(store);
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG)
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+        snap
+    );
+}
+
+#[test]
+fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
+    for damage in [
+        "missing",
+        "short",
+        "zero-space",
+        "replacement",
+        "extra",
+        "manifest",
+        "retention",
+        "missing-retention",
+        "undo",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store");
+        let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+        store.resume(store.snapshot().unwrap().id, START).unwrap();
+        store.write(5, 0, b"wal", 0).unwrap();
+        store.flush(START + 3).unwrap();
+        let file = path.join(FIRST);
+        match damage {
+            "missing" => fs::remove_file(&file).unwrap(),
+            "short" => File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_len(64)
+                .unwrap(),
+            "zero-space" => File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .write_all_at(b"x", 8192)
+                .unwrap(),
+            "replacement" => {
+                fs::rename(&file, path.join("old")).unwrap();
+                fs::copy(path.join("old"), &file).unwrap();
+            }
+            "extra" => fs::write(path.join("pg_wal/000000010000000000000006"), b"unknown").unwrap(),
+            "manifest" => fs::write(path.join("segments"), b"corrupt").unwrap(),
+            "retention" => fs::write(path.join("retention"), b"corrupt").unwrap(),
+            "missing-retention" => fs::remove_file(path.join("retention")).unwrap(),
+            "undo" => {
+                store.write(5, 3, b"new", 0).unwrap();
+                fs::write(path.join(format!("undo/{START:016X}")), b"corrupt").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        if matches!(damage, "missing" | "short" | "zero-space" | "replacement") {
+            assert_eq!(
+                store.read(5, 8192, &mut [0]).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(store.snapshot().is_err());
+            assert!(store.flush(START + 3).is_err());
+        }
+        drop(store);
+        assert!(SegmentStore::open(&path, CONFIG).is_err(), "{damage}");
+    }
 }
 
 #[test]

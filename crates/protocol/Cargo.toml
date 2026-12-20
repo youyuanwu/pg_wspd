@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 crc32fast.workspace = true
+crc32c.workspace = true
 iceoryx2.workspace = true
 libc.workspace = true
 serde.workspace = true

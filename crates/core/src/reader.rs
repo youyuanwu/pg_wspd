@@ -1,4 +1,4 @@
-//! Validate the fixed staging snapshot with PG19's record decoder, not startup redo.
+//! Validate a fixed bootstrap snapshot with PG19's record decoder, not startup redo.
 
 use std::{
     ffi::{CStr, c_char, c_int},
@@ -11,8 +11,10 @@ use pgrx::prelude::*;
 
 use super::format_lsn;
 
+type ReadRange<'a> = dyn FnMut(u64, &mut [u8]) -> io::Result<()> + 'a;
+
 struct Source<'a> {
-    client: &'a mut Client,
+    read_range: &'a mut ReadRange<'a>,
     stage: Stage,
     failure: Option<io::Error>,
 }
@@ -27,18 +29,17 @@ impl Source<'_> {
         {
             return Err(io::Error::new(
                 ErrorKind::UnexpectedEof,
-                format!("requested page {} outside staged WAL", format_lsn(page)),
+                format!("requested page {} outside bootstrap WAL", format_lsn(page)),
             ));
         }
-        self.client
-            .read_staged(&self.stage, page, &mut buffer[..available as usize])?;
+        (self.read_range)(page, &mut buffer[..available as usize])?;
         let header = buffer.as_ptr().cast::<pg_sys::XLogPageHeaderData>();
         if unsafe { (&raw const (*header).xlp_tli).read_unaligned() }
             != self.stage.identity.timeline
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "unexpected staged WAL timeline",
+                "unexpected bootstrap WAL timeline",
             ));
         }
         // Only the bytes supplied by the service count towards PG's readLen.
@@ -84,8 +85,18 @@ impl Drop for Reader {
 }
 
 pub(super) fn validate(client: &mut Client, stage: Stage) -> io::Result<()> {
+    validate_from(stage, "staged", |page, bytes| {
+        client.read_staged(&stage, page, bytes)
+    })
+}
+
+pub(super) fn validate_from(
+    stage: Stage,
+    kind: &str,
+    mut read_range: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut source = Source {
-        client,
+        read_range: &mut read_range,
         stage,
         failure: None,
     };
@@ -104,7 +115,7 @@ pub(super) fn validate(client: &mut Client, stage: Stage) -> io::Result<()> {
         )
     };
     if state.is_null() {
-        return Err(io::Error::other("cannot allocate staged WAL reader"));
+        return Err(io::Error::other("cannot allocate bootstrap WAL reader"));
     }
     let _reader = Reader(state);
     unsafe { (*state).system_identifier = stage.identity.system_id };
@@ -129,11 +140,11 @@ pub(super) fn validate(client: &mut Client, stage: Stage) -> io::Result<()> {
             {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
-                    "staged WAL does not match the bound shutdown checkpoint and end",
+                    format!("{kind} WAL does not match the bound shutdown checkpoint and end"),
                 ));
             }
             log!(
-                "pg_wspd decoded {records} staged WAL records over IPC through shutdown checkpoint {} ending at {}",
+                "pg_wspd decoded {records} {kind} WAL records over IPC through shutdown checkpoint {} ending at {}",
                 format_lsn(lsn),
                 format_lsn(end)
             );
@@ -151,7 +162,7 @@ pub(super) fn validate(client: &mut Client, stage: Stage) -> io::Result<()> {
     };
     Err(io::Error::new(
         ErrorKind::InvalidData,
-        format!("invalid staged WAL: {detail}"),
+        format!("invalid {kind} WAL: {detail}"),
     ))
 }
 

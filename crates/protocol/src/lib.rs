@@ -18,9 +18,12 @@ use iceoryx2::{
 };
 
 mod client;
+pub mod external;
+mod process;
 mod server;
 mod stage;
 pub use client::Client;
+pub use process::ProcessWatch;
 pub use server::{Operation, Server};
 pub use stage::{Binding, Grant, Stage, StageMode, Start, load_record, publish_record};
 
@@ -29,6 +32,7 @@ pub const MAX_PAYLOAD: usize = 64 * 1024;
 pub const MAX_CLIENTS: usize = 192;
 const MAX_ERROR: usize = 1024;
 const VERSION: u32 = 2;
+const NAMESPACE: &str = "pg_wspd/wal/v2";
 
 // Only plain integer fields cross the shared-memory boundary. In particular,
 // untrusted operation and result tags are not Rust enum discriminants.
@@ -43,6 +47,17 @@ pub struct Identity {
     pub timeline: u32,
     pub segment_size: u32,
     pub block_size: u32,
+}
+
+impl Identity {
+    fn valid_primary(&self) -> bool {
+        self.system_id != 0
+            && self.timeline == 1
+            && self.segment_size.is_power_of_two()
+            && (1 << 20..=1 << 30).contains(&self.segment_size)
+            && self.block_size.is_power_of_two()
+            && (1024..=65536).contains(&self.block_size)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ZeroCopySend)]
@@ -92,7 +107,9 @@ const CORRUPT: u32 = 4;
 const STALE: u32 = 5;
 const IO: u32 = 6;
 
-type Factory = PortFactory<ipc::Service, [u8], Request, [u8], Reply>;
+type Factory<Q, R> = PortFactory<ipc::Service, [u8], Q, [u8], R>;
+trait Wire: ZeroCopySend + std::fmt::Debug + Default + Copy {}
+impl<T: ZeroCopySend + std::fmt::Debug + Default + Copy> Wire for T {}
 
 fn ipc_error(e: impl Display) -> io::Error {
     io::Error::other(format!("WAL IPC: {e}"))
@@ -123,19 +140,19 @@ pub fn endpoint_config(root: &Path) -> io::Result<Config> {
     Ok(config)
 }
 
-fn factory(root: &Path, create: bool) -> io::Result<Factory> {
+fn factory<Q: Wire, R: Wire>(root: &Path, create: bool, name: &str) -> io::Result<Factory<Q, R>> {
     let config = endpoint_config(root)?;
     let node = NodeBuilder::new()
         .config(&config)
         .signal_handling_mode(SignalHandlingMode::Disabled)
         .create::<ipc::Service>()
         .map_err(ipc_error)?;
-    let name: ServiceName = "pg_wspd/wal/v2".try_into().map_err(ipc_error)?;
+    let name: ServiceName = name.try_into().map_err(ipc_error)?;
     let builder = node
         .service_builder(&name)
         .request_response::<[u8], [u8]>()
-        .request_user_header::<Request>()
-        .response_user_header::<Reply>()
+        .request_user_header::<Q>()
+        .response_user_header::<R>()
         .enable_safe_overflow_for_requests(false)
         .enable_safe_overflow_for_responses(false)
         .enable_fire_and_forget_requests(false)

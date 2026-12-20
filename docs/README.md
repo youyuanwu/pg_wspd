@@ -1,7 +1,7 @@
 # pg_wspd documentation
 
 Start with the [design overview](design.md) for the architecture and scope.
-**Live writes and crash recovery use native WAL.** Use the
+**Normal startup, crash recovery and live writes still use native WAL.** Use the
 [Rust provider](#rust-pass-through-provider) to observe writes, flushes and recovery
 or [test the fork independently](architecture/postgresql-wal-api.md#testing-the-native-provider)
 using its C test module. The [POSIX WAL store](#standalone-posix-wal-store)
@@ -16,9 +16,21 @@ at bootstrap and on restart, independently of native recovery.
 The service assigns the staging store ID and fences stale postmaster
 generations. No manual store ID or generation is needed for staging.
 
-**Target design, not a runnable mode:** the [external-only lifecycle](design.md#external-only-lifecycle)
-uses [PG-compatible segment reads and offset writes](architecture/wal-storage.md#external-segment-semantics)
-for live WAL and crash recovery, not the prototype's append-only API.
+Leave `wal_storage_provider=native` (the default), including for staging.
+The installed provider cannot satisfy the [external selector](architecture/recovery.md#external-admission-guard).
+Selecting `pg_wspd` does not convert a cluster.
+
+**External WAL is test-only.** The [postmaster cutover tests](architecture/recovery.md#postmaster-cutover-test)
+start from disposable native `initdb` clusters. The real postmaster imports
+and verifies WAL, retires local segments, activates the
+[standalone service](architecture/ipc.md#external-service-protocol) and
+starts PostgreSQL with external-only WAL. Run `just recovery-test` rather
+than pointing the uninstalled adapter at an existing cluster.
+The [import-only test](architecture/recovery.md#postmaster-import-test)
+stops before deletion. The [recovery-only](architecture/recovery.md#recovery-only-ipc-test)
+and [live writer](architecture/recovery.md#live-ipc-test) fixtures still
+use synthetic ownership to inject specific WAL images and faults.
+The `wal/v2` service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and
@@ -39,16 +51,18 @@ Do not remove native WAL or use a staged target for crash recovery.
 Run `just storage-test` (or `cargo test --locked -p pg_wspd_storage`) with
 the pinned Rust toolchain. No PostgreSQL build, pgrx setup, IPC or device
 is required. The [storage crate](../crates/storage/src/lib.rs) is a library,
-not a daemon. Its [tests](../crates/storage/tests/store.rs) use private temporary
-directories to exercise native segment layout and integrity. Separate
-[crash tests](../crates/storage/src/crash_tests.rs) interrupt append and
-[resume publication](architecture/wal-storage.md#recovery-tail-publication)
-and simulate a torn partial-page append.
+not a daemon. Its [tests](../crates/storage/tests/store.rs) cover both
+`WalStore` (staging) and `SegmentStore` (offset writes). Separate tests
+interrupt [append and resume publication](../crates/storage/src/crash_tests.rs)
+and [multi-segment barriers and undo](../crates/storage/src/segments/crash_tests.rs).
+Run `just storage-pg-test` with the local PG19 installation to check both
+formats against `pg_waldump`.
 
 See the [store format and durability contract](architecture/wal-storage.md#standalone-posix-store)
 for the difference between accepting writes and publishing a durable prefix.
-Run `just ipc-test` to exercise the service in separate processes without
-building PostgreSQL.
+Run `just ipc-test` to exercise both protocols in separate processes without
+building PostgreSQL. The [real-time deadline test](architecture/ipc.md#external-ipc-deadlines)
+runs separately.
 
 ## Rust pass-through provider
 
@@ -74,8 +88,17 @@ segment into the store, compares the raw files byte for byte and runs
 `pg_waldump` directly against the store. No server is needed for this test.
 
 `just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
-`just provider-test` (the fork's C provider) and `just test` (Rust provider).
-The latter installs the extension and uses PostgreSQL's TAP harness to
+`just provider-test` (the fork's C provider, admission and offline guards),
+`just test` (Rust provider) and `just recovery-test` (uninstalled IPC adapter).
+The recovery-only cases stop after handoff. The live cases also start
+backends, verify committed rows after restart and inject critical I/O failures.
+`just recovery-test` builds and installs the fork's `pg_walinspect` in the
+local PG19 installation to check [consumer refusals](architecture/wal-access-paths.md#unsupported-consumers).
+It enables the service's test-only `fault-injection` feature for
+[lost replies, interrupted recovery and joint crashes](architecture/recovery.md#external-failure-tests).
+Ordinary service builds contain no crash trigger.
+
+`just test` installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete
 cross-segment record in a disposable cluster. It also runs the
 [IPC lifecycle and staging tests](../crates/io/tests/service/postgres.rs)

@@ -12,7 +12,7 @@
 **After cutover, no server process opens a native WAL segment**, even for
 read-only existence checks. Keep path formatting and LSN arithmetic in
 PostgreSQL. Apply these rules to the [PG19 WAL manager](../../postgres/src/backend/access/transam/xlog.c)
-in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch-proposed):
+in addition to the [page and batch dispatch](postgresql-wal-api.md#external-dispatch):
 
 - Keep `ValidateXLOGDirectoryStructure()` for local scaffolding and
   `SyncDataDirectory()` for local data. Check inventory before cleanup;
@@ -30,6 +30,58 @@ in addition to the [page and batch dispatch](postgresql-wal-api.md#external-disp
   and prepared-transaction paths at admission **and** at runtime entry.
   `pg_ls_waldir()` continues to describe the local directory only.
 
+### PG19 backend access audit
+
+Audited at PostgreSQL pin `00883d8` for the [external primary profile](../design.md#external-mode-admission).
+Pin `b94cc30` adds a [startup control-file sync](recovery.md#startup-wal-after-a-shutdown-checkpoint)
+without adding a segment access path.
+The boundary is native segment retirement, not provider registration.
+
+| Path | Why it cannot use a local segment after retirement |
+| --- | --- |
+| Bootstrap | The [postmaster](../../crates/core/src/bootstrap.rs) uses `Source::open` and `WalStorageBootstrapEnd` for native import. Active restart goes directly to `Client::restart`; Retiring retries check only inventoried survivors before activation. |
+| Directory scans and crash sync | [Binding checks](../../crates/protocol/src/external/reservation.rs) and [`WalStorageExternalStart`](../../postgres/src/backend/access/transam/walexternal.c) check local inventory before [startup](../../postgres/src/backend/access/transam/xlog.c) skips `RemoveTempXlogFiles`. `ValidateXLOGDirectoryStructure` and [`SyncDataDirectory`](../../postgres/src/backend/storage/file/fd.c) still visit the local scaffolding. |
+| Checkpoint read, redo and final page | [`XLogPageRead`](../../postgres/src/backend/access/transam/xlogrecovery.c) returns through `WalStorageExternalRead` before descriptor selection, read-ahead or native reads. `XLogFileRead` also requires local mode. Archive recovery and timeline changes are excluded. |
+| Write, switch, flush and close | [`XLogWrite`](../../postgres/src/backend/access/transam/xlog.c) tracks the segment number without opening a file. [Batch dispatch](../../postgres/src/backend/access/transam/walstorage.c) returns before native write and flush callbacks, including flush-only and segment-end barriers. `openLogFile` stays invalid, so neither background close nor a sync-method change can sync a file. |
+| Checkpoint and shutdown | `PreallocXlogFiles` returns early. `XLogGetOldestSegno` and `RemoveOldXlogFiles` use the service before any local scan. Restartpoints defer removal. Backup history cleanup requires a backup, and timeline copy and rename require archive recovery. |
+| Other readers and writers | [Consumer refusals](#unsupported-consumers) cover generic readers. Admission excludes the archiver, summarizer, WAL sender, receiver, and base backup paths, including receiver writes outside `XLogWrite`. |
+
+`just recovery-test` runs [`no_native_segment_access_after_cutover`](../../crates/io/tests/service/failures.rs).
+It denies all access to `pg_wal` during commits, a switch, checkpoint and
+shutdown, and permits read-only inventory during crash and clean startup.
+The explicit `pg_ls_waldir()` failure checks that permissions take effect.
+
+To repeat the syscall audit, run that single ignored test under
+`strace -f -y -s 0 -e trace=%file,%desc` with the recovery-test build.
+Start checking at the rename of `global/pg_wal.retired.next` to
+`global/pg_wal.retired`. Include **failed** path lookups and decoded file
+descriptors. The trace showed no local segment, `.partial` or `xlogtemp.`
+access after retirement. Segment reads, writes and syncs were in the
+service's `target/images/pg_wal`, not `data/pg_wal`.
+
+### Unsupported consumers
+
+The [cutover tests](../../crates/io/tests/service/recovery.rs) exercise the
+startup profile and SQL refusals on disposable PG19 clusters. Keep the
+existing PostgreSQL checks where they already prevent segment access:
+
+| Consumer | External-mode refusal |
+| --- | --- |
+| Prepared transactions | `max_prepared_transactions=0` blocks preparation before [two-phase state](../../postgres/src/backend/access/transam/twophase.c) can require a WAL read. |
+| Physical and logical slots | [Slot checks](../../postgres/src/backend/replication/slot.c) require enabled slots and at least `replica`. |
+| `REPACK (CONCURRENTLY)` | [Repack](../../postgres/src/backend/commands/repack.c) requires at least `replica` before launching a decoding worker. |
+| `pg_backup_start()` | `wal_level=minimal` fails the online backup prerequisite. WAL senders are also disabled. |
+| `pg_walinspect` | The [local page callback](../../postgres/src/backend/access/transam/xlogutils.c) raises `FEATURE_NOT_SUPPORTED` before waiting for WAL or opening a segment. |
+
+The same refusal protects the local segment-open callback and backend
+[`WALRead()`](../../postgres/src/backend/access/transam/xlogreader.c)
+before even a caller-supplied open callback runs. The frontend reader
+remains available to file tools. PG's native segment initialization, copy,
+installation, open, close, recovery read and removal helpers also refuse
+external access. Initial import has an explicit native source reader;
+startup after activation reads only the pinned service image.
+These checks do not intercept arbitrary filesystem access by extensions.
+
 ### Checkpoints, retention and recycling
 
 **Required for the first external primary.** Replaying a record does not
@@ -46,7 +98,7 @@ In particular, ordinary crash redo requests an end-of-recovery checkpoint.
    slot invalidation. `wal_keep_size` can move `K` earlier. Neither
    `max_wal_size` nor service capacity overrides retention.
 3. At `RemoveOldXlogFiles()`, use the service's oldest retained segment
-   `L` from `start` or the last confirmed removal. While `L < K`, issue
+   `L` from the checkpointer's status request. While `L < K`, issue
    `remove(tli, L)` oldest first. Never remove `K` itself. Stop on a
    deferred request; do not skip ahead. For example, if redo is in segment
    42 but retention requires 40, only segments through 39 are eligible.

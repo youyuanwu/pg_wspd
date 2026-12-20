@@ -4,8 +4,11 @@ use super::*;
 
 // Keep subprocesses out of the parallel store tests: between fork and exec
 // a child may inherit an unrelated test's exclusive directory lock.
+pub(crate) static CRASH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn crash_at_publication_boundary() {
+    let _guard = CRASH_LOCK.lock().unwrap();
     const CHILD: &str = "PG_WSPD_STORAGE_CRASH_CHILD";
     let config = StoreConfig {
         store_id: 42,

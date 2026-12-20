@@ -2,9 +2,37 @@
 
 This checklist tracks the safety checks for the [first external primary](design.md#initial-scope)
 and acceptance criteria for [later WAL access paths](architecture/wal-access-paths.md#later-increments).
-All items are open. Source links identify PG19 integration points, not
-an exhaustive call-site audit.
-Recheck them when updating the PostgreSQL pin.
+Checked items have test coverage. The [backend access audit](architecture/wal-access-paths.md#pg19-backend-access-audit)
+covers the supported primary profile, not arbitrary extension file access.
+Repeat the audit when updating the PostgreSQL pin.
+
+## Next steps for the external primary
+
+Keep external WAL test-only until the production activation decision.
+
+Phase 5e functional validation is complete for the disposable test adapter.
+The [primary acceptance checks](#required-before-enabling-the-first-external-primary)
+do not establish power-loss durability or authorize production use.
+
+### Phase 6: validate durability and performance
+
+- [x] **Review [critical-section safety](architecture/wal-storage.md#critical-sections-and-failures).**
+  Checked allocation, IPC waits, interrupt handling and Rust error paths under
+  `WALWriteLock`. Tested cancellation, unwinding and lost mutation replies.
+- [x] **Demonstrate [safe generation recovery after allocator aborts](architecture/recovery.md#allocator-abort-recovery).**
+  Tested actual backend allocation failures on write, split and flush loans
+  and while constructing a lost-reply error. The IPC path still allocates.
+- [ ] **Validate power-loss durability.** Interrupt power around data sync,
+  manifest publication and barrier acknowledgement on the target storage.
+  Compare recovered transactions with a separately persisted client log.
+  Process-kill tests alone do not establish this guarantee.
+- [ ] **Benchmark native and external WAL** with the same workload and
+  durability settings. Compare commit latency, throughput, WAL lock waits,
+  IPC and flush costs, and recovery time.
+- [ ] **Decide whether to enable production activation.** Review the
+  acceptance results, durability evidence, benchmarks and unresolved risks,
+  including any changes to [startup WAL ordering](#end-of-recovery-crash-window).
+  Record the decision and any blockers before changing the installed extension.
 
 ## Managed service supervision
 
@@ -37,104 +65,142 @@ dispatch. Test each behind the gate. Enable first-start cutover only once
 the combined path passes below. A dual-write mode, importing an existing
 staging snapshot or restoring local segments is not an intermediate step.
 
-- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design-future):
-  existing native and staging tests still pass. Reject a staged target,
-  standalone service, wrong provider version and any attempt to disable
-  external mode on a bound cluster. Test feature-disabled binaries, a
-  missing preload and a damaged guard independently of the service.
-- [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
+- [x] Test the [admission guard](architecture/recovery.md#external-admission-guard)
+  independently of the service: feature-disabled binaries, missing preload,
+  native-only provider, damaged or unpaired metadata and offline mutators.
+- [x] Exercise a real [postmaster reservation](architecture/recovery.md#postmaster-import-test).
+  Interrupt generation publication, restart the
+  service and finish the same proposal. Reject a stale binding, copied
+  PGDATA, changed source evidence, missing store and native fallback.
+- [x] Import a fresh shutdown range into external segments with the test
+  adapter and retain native files. Interrupt the Verified guard publication,
+  then revalidate without another upload. Reject replaced source files,
+  missing service receipts, marked suffix bytes and decoder-only corruption.
+- [x] Run a [real postmaster cutover](architecture/recovery.md#postmaster-cutover-test)
+  in the disposable adapter. Interrupt after unlink and after service
+  activation, reject changed survivors and missing receipts, then resume
+  without reimport. Verify committed rows after immediate stop, backend
+  crash reset and restart with a replacement service.
+- [x] Prove [mode separation](architecture/recovery.md#mode-separation-and-bootstrap-safeguards)
+  with the external provider: keep native and staging tests passing. Reject
+  a staged target, standalone service, wrong provider version and any
+  attempt to disable external mode on a bound cluster.
+- [x] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
   with native `initdb` and the same startup path as the external primary.
   Verify the imported bytes through the shutdown end, not segment EOF,
   and the first external checkpoint read. Reject disabled bootstrap,
   invalid source WAL and a populated target. Leave the flag on across
   restarts and prove there is no reimport, including after store loss.
-- [ ] Interrupt reservation, import, flush, binding publication, segment
+- [x] Interrupt reservation, import, flush, binding publication, segment
   retirement and activation. Verify local WAL survives until the external
   copy is durable and verified. Only a matching pending transition can
   continue; native builds and mutating tools must refuse pending clusters.
-- [ ] Audit backend segment opens, reads, writes, syncs and directory scans.
+- [x] [Audit backend segment opens, reads, writes, syncs and directory scans](architecture/wal-access-paths.md#pg19-backend-access-audit).
   Route every path reachable in the supported configuration through the
   provider or reject the operation before it touches local segments.
   Test with no local segments during normal operation, checkpoint, shutdown
   and crash recovery.
-- [ ] Trace [generic WAL reads](../postgres/src/backend/access/transam/xlogreader.c)
+- [x] Trace [generic WAL reads](../postgres/src/backend/access/transam/xlogreader.c)
   and [local page reads](../postgres/src/backend/access/transam/xlogutils.c).
   In particular, [two-phase transactions](../postgres/src/backend/access/transam/twophase.c)
   can read WAL during normal operation. Require `max_prepared_transactions=0`
   until supported. Check [repack](../postgres/src/backend/commands/repack_worker.c)
   and [pg_walinspect](../postgres/contrib/pg_walinspect/pg_walinspect.c) too.
-- [ ] Enforce the [external mode profile](design.md#external-mode-admission).
+- [x] Enforce the [external mode profile](design.md#external-mode-admission).
   Exercise each rejection and verify native clusters remain unaffected.
   Test that genuine capacity exhaustion fails explicitly without evicting
   required WAL.
-- [ ] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+- [x] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
   across online, end-of-recovery and shutdown checkpoints. Generate more
   WAL than the target can hold cumulatively, with space for the live set
   and checkpoint overhead. Verify obsolete files are reclaimed, the redo
   segment survives and `wal_keep_size` can move the cutoff earlier. Restart
   after the bootstrap segment is gone. Replay alone must never remove WAL.
-- [ ] Interrupt cleanup before and after `pg_control` publication, during
-  [retirement](architecture/wal-storage.md#durable-segment-removal), after
-  commit but before reply, and during unlink. Check that replay still works,
-  pending cleanup finishes, and no removal publishes unrelated dirty bytes.
+- [x] Interrupt storage [retirement](architecture/wal-storage.md#durable-segment-removal)
+  before publication, after publication and after unlink but before directory
+  sync. Verify pending cleanup finishes without publishing unrelated dirty bytes.
   Reject stale generations, wrong timelines, skipped identities, active
   segments and ordinary backend requests. A duplicate must not remove the
-  next segment. Verify recovery pins block deletion and recycled storage
-  exposes no prior bytes.
-- [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
+  next segment. Verify recovery pins block deletion.
+- [x] Interrupt PostgreSQL cleanup before and after `pg_control` publication
+  and lose the IPC reply after a committed retirement. Verify fencing and
+  successful replay with the durable bound. If recycling is added, verify
+  it exposes no prior bytes.
+- [x] Verify [ownership fencing](architecture/recovery.md#active-ownership-fencing)
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
   not disrupt the current writer.
-- [ ] Exercise [file semantics](architecture/wal-storage.md#external-segment-semantics)
+- [x] Exercise [library file semantics](architecture/wal-storage.md#external-segment-semantics)
   against a native fixed-size file. Write at nonadjacent offsets, read the
   zero-filled space between them and rewrite a partial page at its original
   offset. Reject a changed protected prefix and out-of-segment access.
   Confirm an unwritten range is readable but a missing published file,
   truncated segment or damaged block is never reported as zeros.
-- [ ] Crash between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
+- [x] Crash the storage engine between offset writes and during [barrier publication](architecture/wal-storage.md#crash-safe-offset-writes).
   Check old-or-new images across multiple segments, including a same-offset
   rewrite that does not increase the high-water mark. Crash again while
   restoring the undo journal. Confirm `resume` alone changes no file
   bytes, snapshot ID or durable flush receipt.
-- [ ] With 16 MiB segments and small `wal_buffers`, force a barrier after
-  a complete switch record but inside the padding, then crash before the
-  switch finishes. PG must resume at the next segment, write a committed
-  row and replay across the switch on a second crash. Check for no padding
-  upload during `resume` and no lost commits. Reject a corrupt switch
-  record rather than skipping the rest of that segment.
-- [ ] Distinguish a partial final header or continuation from a corrupt
-  durable record followed by acknowledged commits. The latter must fail
+- [x] Exercise offset I/O, coverage, one-use startup tickets, cross-client
+  barriers, ownership change and service loss through the standalone
+  [external IPC service](architecture/ipc.md#external-service-protocol).
+- [x] Inject a lost barrier reply after publication through external IPC
+  and verify PostgreSQL fences all clients without replaying the request.
+- [x] Run [PG19 recovery through IPC](architecture/recovery.md#recovery-only-ipc-test)
+  with no local segments, including real redo from before the checkpoint,
+  partial headers and payloads, a split header, missing continuation and
+  a switch with incomplete padding. Require validated handoff before the
+  deliberate stop. Refuse gaps, corrupt records and clean-state conflicts.
+- [x] Run [live IPC tests](architecture/recovery.md#live-ipc-test) with
+  synthetic ownership, no writable local segment directory and a surviving
+  service. Verify concurrent acknowledged commits across crash replay,
+  clean restart after shutdown, startup continuation handling, reload
+  restrictions and critical failure on service loss, failed publication
+  or capacity exhaustion.
+- [x] With 16 MiB segments and small `wal_buffers`, force a barrier after
+  a complete switch record but [inside the padding](architecture/recovery.md#external-failure-tests),
+  then crash before the switch finishes. Resume at the next segment without
+  uploading padding. Interrupt the recovery checkpoint to force replay across
+  the switch, then commit more rows and verify all commits after another crash.
+  [Reject a corrupt switch](architecture/recovery.md#recovery-only-ipc-test)
+  rather than skipping the rest of that segment.
+- [x] Distinguish a partial final header or continuation from a
+  [corrupt durable record](architecture/recovery.md#incomplete-versus-corrupt-wal)
+  followed by acknowledged commits. The latter must fail
   startup without changing the WAL bytes. Test `I < F` for a genuine
   incomplete tail and verify the first page rewrite preserves every
   earlier complete record and clears stale bytes beyond the new end.
-- [ ] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
+- [x] Run [end-to-end recovery](architecture/recovery.md#from-native-initialization-to-external-writes)
   with no local segments. Force a checkpoint whose redo precedes the
   checkpoint record, then commit **after** it. Stop immediately, restart
   against the surviving service and verify those rows. Repeat after killing
   both processes. Observe IPC checkpoint, redo and final-page reads from
   the new generation, with no second import or local WAL reads.
-- [ ] Record successful synchronous commits in a separate durable client
-  log. Exercise concurrent group commits, WAL buffer eviction, rewrites of
+- [x] Record successful synchronous commits in a separate durable client
+  log. Exercise [group commits](architecture/recovery.md#group-commit-and-flush-only-barriers),
+  WAL buffer eviction, rewrites of
   partial pages, batches over 64 KiB, switches and cross-process flush-only
   barriers under supported sync methods. Compare the recovered database
   with every acknowledged transaction; a lost reply is not proof of abort.
-- [ ] Interrupt a write between chunks, a barrier after manifest publication,
-  `resume` before reply, and the first overwrite-continuation record.
-  Crash before and after checkpoint control-file publication and during
-  redo. Verify bounded failure, no fallback or blind retry, and successful
-  recovery from the published images. No rejected generation may write.
-- [ ] Verify smart and fast shutdown flush the shutdown checkpoint through
+- [x] [Lose replies](architecture/recovery.md#external-failure-tests) between
+  chunks, after barrier publication, after activation, during `resume` and
+  on both sides of checkpoint control-file publication. Verify recovery
+  from published images without a native fallback.
+- [x] [Interrupt redo and the first overwrite-continuation record](architecture/recovery.md#external-failure-tests).
+  Verify bounded failure, no blind retry, and no writes by rejected generations.
+- [x] Verify smart and fast shutdown flush the shutdown checkpoint through
   the service and restart cleanly without creating native segments.
   If a clean-shutdown marker conflicts with later WAL, verify startup
   refuses to grant write access or discard those bytes.
-- [ ] Verify [client readiness](architecture/wal-storage.md#process-initialization)
+- [x] Verify [client readiness](architecture/wal-storage.md#process-initialization)
   for all WAL users, including startup and buffer eviction on first use.
   Inject attachment failure before a critical section.
-- [ ] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines).
+- [x] Test both [external IPC deadlines](architecture/ipc.md#external-ipc-deadlines)
+  in the standalone client.
   A 5-second flush and a 45-second store recovery request should succeed.
   An unanswered request must expire at its own deadline despite wakeups.
   Confirmed disconnects must fail promptly without waiting for expiry.
-- [ ] Reject local segments and `.partial` files at bound-cluster startup.
+- [x] Reject local segments and `.partial` files at bound-cluster startup.
   Test refusal by the fork's [pg_rewind](../postgres/src/bin/pg_rewind/parsexlog.c),
   [pg_resetwal](../postgres/src/bin/pg_resetwal/pg_resetwal.c) and
   [pg_upgrade](../postgres/src/bin/pg_upgrade/pg_upgrade.c) before mutation.
@@ -142,13 +208,13 @@ staging snapshot or restoring local segments is not an intermediate step.
 
 ## End-of-recovery crash window
 
-- [ ] Investigate whether [PG19 startup](../postgres/src/backend/access/transam/xlog.c)
-  can make new WAL durable after the end-of-recovery checkpoint sets
-  `DB_SHUTDOWNED` but before `DB_IN_PRODUCTION` reaches disk. Compare
-  native and external restart behavior under `wal_level=minimal` and
-  revisit before enabling `replica`. If reachable, inject a crash in that
-  interval and verify automatic recovery preserves every required record
-  before considering a change to PostgreSQL's control-file ordering.
+- [x] Compare [native and external startup](architecture/recovery.md#startup-wal-after-a-shutdown-checkpoint)
+  under `wal_level=minimal`. Reproduced a durable parameter change after
+  a clean `initdb` checkpoint. External startup now persists a replay
+  marker first. Verified recovery after crashes before and after the flush,
+  including a second interruption after an end-of-recovery checkpoint.
+- [ ] Before enabling `replica`, recheck startup WAL from parameter changes,
+  logical decoding status changes and concurrent WAL producers.
 
 ## Segment lifecycle and readers
 

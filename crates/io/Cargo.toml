@@ -7,8 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+fault-injection = []
+
 [dependencies]
 clap.workspace = true
+crc32fast.workspace = true
 getrandom.workspace = true
 libc.workspace = true
 pg_wspd_protocol.workspace = true

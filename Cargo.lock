@@ -261,6 +261,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -854,6 +863,7 @@ name = "pg_wspd_io"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "crc32fast",
  "getrandom 0.4.4",
  "iceoryx2",
  "libc",
@@ -868,6 +878,7 @@ dependencies = [
 name = "pg_wspd_protocol"
 version = "0.0.1"
 dependencies = [
+ "crc32c",
  "crc32fast",
  "iceoryx2",
  "libc",
@@ -882,6 +893,8 @@ version = "0.0.1"
 dependencies = [
  "crc32fast",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

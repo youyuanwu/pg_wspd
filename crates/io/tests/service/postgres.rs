@@ -14,7 +14,7 @@ use pg_wspd_protocol::{
 const STATUS: &str = "SELECT server_id, written_end::pg_lsn - '0/0'::pg_lsn, \
     durable_end::pg_lsn - '0/0'::pg_lsn FROM pg_wspd_ipc_status()";
 
-fn run(cmd: &mut Command) -> String {
+pub(super) fn run(cmd: &mut Command) -> String {
     let output = cmd.output().unwrap();
     assert!(
         output.status.success(),
@@ -24,10 +24,10 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-struct Postgres<'a>(&'a Path);
+pub(super) struct Postgres<'a>(pub(super) &'a Path);
 
 impl Postgres<'_> {
-    fn ctl(&self) -> Command {
+    pub(super) fn ctl(&self) -> Command {
         let mut cmd = Command::new("pg_ctl");
         cmd.arg("-D")
             .arg(self.0.join("data"))
@@ -99,7 +99,7 @@ pub(super) fn staging_service(root: &Path) -> Service {
     }
 }
 
-fn init_bootstrap(root: &Path, size: u32) {
+pub(super) fn init_primary(root: &Path, size: u32) {
     let data = root.join("data");
     run(Command::new("initdb")
         .args([
@@ -109,7 +109,6 @@ fn init_bootstrap(root: &Path, size: u32) {
             "-D",
         ])
         .arg(&data));
-    fs::create_dir(root.join("target")).unwrap();
     writeln!(
         fs::OpenOptions::new()
             .append(true)
@@ -117,13 +116,25 @@ fn init_bootstrap(root: &Path, size: u32) {
             .unwrap(),
         "listen_addresses = ''
              unix_socket_directories = '{}'
-             shared_preload_libraries = 'pg_wspd'
-             pg_wspd.ipc_directory = '{}/ipc'
              max_wal_senders = 0
              max_replication_slots = 0
              wal_level = minimal
              fsync = on",
-        root.display(),
+        root.display()
+    )
+    .unwrap();
+}
+
+pub(super) fn init_bootstrap(root: &Path, size: u32) {
+    init_primary(root, size);
+    fs::create_dir(root.join("target")).unwrap();
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("data/postgresql.conf"))
+            .unwrap(),
+        "shared_preload_libraries = 'pg_wspd'
+             pg_wspd.ipc_directory = '{}/ipc'",
         root.display()
     )
     .unwrap();
@@ -302,6 +313,12 @@ fn stages_initdb_once_and_keeps_native_wal() {
     let pg = Postgres(path);
     let bootstrap = "pg_wspd.bootstrap=on";
     let marker = data.join("pg_wspd.binding");
+    let external = "wal_storage_provider=pg_wspd -c pg_wspd.bootstrap=on";
+    let incompatible = Some("native WAL storage provider cannot supply external WAL");
+    pg.start_with(external, incompatible);
+    assert!(!data.join("pg_wspd.binding.pending").exists());
+    assert!(!path.join("target/owner").exists());
+    assert_eq!(fs::read(&native).unwrap(), original);
     pg.start_with("pg_wspd.bootstrap=off", Some("pg_wspd.store_id"));
     assert!(!marker.exists() && !path.join("target/owner").exists());
     pg.start_with(bootstrap, None);
@@ -358,6 +375,8 @@ fn stages_initdb_once_and_keeps_native_wal() {
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     drop(service);
     let service = staging_service(path);
+    pg.start_with(external, incompatible);
+    assert_eq!(Binding::load(&marker).unwrap(), Some(first));
     let offset = fs::metadata(&log).unwrap().len() as usize;
     pg.start_with("pg_wspd.bootstrap=off", None);
     assert!(fs::read_to_string(&log).unwrap()[offset..].contains(&decoded));
@@ -614,7 +633,7 @@ fn staged_reader_rejects_invalid_ipc_pages() {
 }
 
 impl Postgres<'_> {
-    fn psql(&self) -> Command {
+    pub(super) fn psql(&self) -> Command {
         let mut cmd = Command::new("psql");
         cmd.env_remove("PGHOSTADDR")
             .env("PGOPTIONS", "-c statement_timeout=6000");
@@ -623,14 +642,17 @@ impl Postgres<'_> {
         cmd
     }
 
-    fn session(&self, expected: &str) -> Child {
-        let mut child = self
-            .psql()
+    pub(super) fn interactive(&self) -> Child {
+        self.psql()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn session(&self, expected: &str) -> Child {
+        let mut child = self.interactive();
         writeln!(child.stdin.as_mut().unwrap(), "{STATUS};").unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.as_mut().unwrap())
@@ -737,7 +759,10 @@ fn pins_service_across_backends_and_fences_on_failure() {
 }
 
 fn crash_backend(pg: &Postgres<'_>, expected: &str) {
-    let mut victim = pg.session(expected);
+    crash_session(pg, pg.session(expected));
+}
+
+pub(super) fn crash_session(pg: &Postgres<'_>, mut victim: Child) {
     writeln!(victim.stdin.as_mut().unwrap(), "SELECT pg_backend_pid();").unwrap();
     let mut pid = String::new();
     BufReader::new(victim.stdout.as_mut().unwrap())
@@ -749,6 +774,11 @@ fn crash_backend(pg: &Postgres<'_>, expected: &str) {
     let offset = fs::metadata(&log).unwrap().len() as usize;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     victim.wait().unwrap();
+    wait_for_reset(pg, offset);
+}
+
+pub(super) fn wait_for_reset(pg: &Postgres<'_>, offset: usize) {
+    let log = pg.0.join("postgres.log");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let text = fs::read_to_string(&log).unwrap();

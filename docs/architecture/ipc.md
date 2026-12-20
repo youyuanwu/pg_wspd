@@ -1,7 +1,9 @@
 # Standalone WAL service and client
 
-The [service](../../crates/io/src/main.rs) owns one [POSIX store](wal-storage.md#standalone-posix-store)
-and serializes requests from multiple [Rust clients](../../crates/protocol/src/client.rs).
+The [service](../../crates/io/src/main.rs) owns one POSIX store and serializes
+requests from multiple Rust clients. `serve` and `stage` use the
+[append store](wal-storage.md#standalone-posix-store); `external` uses the
+[segment engine](wal-storage.md#external-segment-semantics).
 It does not start PostgreSQL, intercept server WAL or require pgrx.
 
 ## Managed service lifecycle
@@ -123,17 +125,93 @@ This is a cooperative startup handoff, not authentication against the
 database user. There is no IPC request for shortening staged or standalone
 WAL. Rebuild client and service together for these additional v2 operations.
 
-## External service protocol (proposed)
+## External service protocol
 
-Use a dedicated `pg_wspd_io external` mode, a new wire namespace and a
-distinct on-disk target type. These are design names, not commands available
-today. Keep the native segment layout but use the
-[offset-write engine](wal-storage.md#external-segment-semantics), not the
-staging protocol's append cursor. Reject standalone, staging and external
-clients or targets used interchangeably. One target serves one cluster,
-timeline and writer generation. Launch the service independently.
+**Standalone service, with [PostgreSQL test integration](recovery.md#live-ipc-test).** Launch the
+[segment service](../../crates/io/src/external.rs) independently:
 
-The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership).
+```sh
+cargo build --locked -p pg_wspd_io
+work=$(mktemp -d)
+mkdir -m 700 "$work/ipc" "$work/target"
+target/debug/pg_wspd_io external "$work/target" \
+    --ipc-dir "$work/ipc" --capacity-bytes 33554432
+```
+
+The service waits for an [external client](../../crates/protocol/src/external/requester.rs)
+on `pg_wspd/segments/v3`. Rebuild the client and service together.
+An import-only v2 service cannot be selected for destructive cutover.
+It never opens a `pg_wspd/wal/v2` append or staging target.
+Use the [process test](../../crates/io/tests/service/external.rs) for a
+complete disposable coordinator and client example. Run it directly with
+`cargo test --locked -p pg_wspd_io --test service external::`.
+
+There are two mutually exclusive claim types:
+
+**Postmaster import.** The [import fixture](recovery.md#postmaster-import-test)
+uses `CheckEmpty` on the pinned service before creating the local intent.
+This is a preflight, not a lock: `Start` repeats admission and capacity checks against the
+target and requires a matching [Pending binding](../../crates/protocol/src/external/reservation.rs)
+in the claimant's physical PGDATA. `ConfirmReservation` on the same port
+checks the published grant again and commits the generation. It returns
+neither startup nor checkpointer tickets. Ordinary attaches are rejected.
+Only this postmaster port can issue contiguous `Write` requests without
+zero suffixes followed by one `Flush` at the bound end and CRC32. After
+the barrier, only snapshot-bound reads and `VerifyImport` are allowed.
+The latter echoes the conversion ID, snapshot ID, end and checksum. The
+service syncs the verification receipt before replying and seals the image.
+Every import request uses the startup deadline. The service never parses
+PostgreSQL WAL records or converts an import claim to a synthetic one.
+
+**Postmaster activation and restart.** Only the same verified port can
+send `Activate` with the conversion and snapshot IDs. The service checks
+the [local retirement receipt](recovery.md#postmaster-cutover-test) in
+the live owner's PGDATA, then durably renames its receipt and returns
+one-use startup and checkpointer tickets. Startup cannot pin the image
+until the local guard is Active. A later Active `Start` and `Confirm`
+acquire a new generation on the same store, with a fresh snapshot and
+tickets, without enabling import operations.
+
+**Synthetic primary.** This claim reserves an empty segment store for the
+[live tests](recovery.md#live-ipc-test).
+The coordinator has a private working directory, a matching `postmaster.pid`
+and a conversion ID. It persists `external.binding` there before confirmation.
+The service stores the checksummed owner proposal in `external.owner` and
+segment images in `images/` under the locked target. Both sides must match
+on subsequent claims, including the physical directories. A matching
+interrupted proposal can be reissued after owner death. A live coordinator
+can surrender its generation only to the same running service.
+
+The standalone coordinator claim refuses PostgreSQL directories and staging markers.
+It never reads or creates a real cluster's activation guard, imports native
+WAL or retires local files. The test coordinator can pass a pinned startup
+ticket to a disposable PostgreSQL instance for reads and `resume`.
+The live fixture also uses that generation for writes, barriers and
+[checkpoint-driven removal](wal-storage.md#durable-segment-removal).
+Empty synthetic snapshots must not authorize a PostgreSQL startup.
+
+Each recovery handoff includes a separate random checkpointer ticket. The test adapter
+redeems it at checkpointer attachment, binding one port for the generation.
+An ordinary attach cannot retire WAL. This is cooperative role separation,
+not authentication against the database user. The port can attach during
+recovery but cannot remove anything until `resume`. An explicit deferral
+must return the unchanged bound; a successful removal must return exactly
+the requested segment number plus one.
+
+The [wire format](../../crates/protocol/src/external.rs) uses typed integer
+headers with an echoed request, server and client port IDs, request number,
+cluster and store identity, generation, timeline and geometry. Each read or
+write fits in one segment and carries at most 64 KiB of data. A read reply
+appends `ceil(length / 8)` coverage bytes: bit `i % 8` of byte `i / 8` is
+set for WAL-supplied byte `i`, including literal zeros. Unallocated next
+segments have a distinct error; missing published data is not EOF.
+An immutable recovery read requires the pinned startup port and snapshot.
+A successful flush returns the published version and exact requested LSN.
+
+### PostgreSQL integration contract
+
+The postmaster coordinates [binding and ownership](recovery.md#binding-and-ownership)
+through Active in the disposable cutover fixture.
 `start` is a conditional transaction, not a backend attach. Its internal
 grant, local publication and confirmation steps reuse generation fencing.
 `start` on a new target also drives the [one-time import](recovery.md#import-and-activation).
@@ -191,7 +269,7 @@ of an idle service exit is a separate [supervision proposal](#managed-service-li
 
 ### External IPC deadlines
 
-Use two initial deadlines for the proposed external mode:
+The external client uses two deadlines:
 
 | Request | Deadline per exchange |
 | --- | --- |
@@ -204,7 +282,18 @@ immediately on a confirmed disconnect, service replacement or postmaster
 death. A timeout does not prove owner death or cancel outstanding I/O.
 Follow the [fencing rules](wal-storage.md#critical-sections-and-failures)
 without retrying an ambiguous mutation. These deadlines do not change the
-current v2 probe or staging prototype.
+current v2 probe or staging prototype. The external client also watches
+the pinned service process with a Linux pidfd; an abandoned shared-memory
+port alone is not proof of liveness. The live test adapter uses a
+[critical-section wait and shared fence](wal-storage.md#critical-sections-and-failures).
+
+Run the real-time test separately (about 80 seconds). It accepts a
+45-second start and a 5-second flush, then withholds a response to check
+the 30-second limit and permanent client fencing:
+
+```sh
+cargo test --locked -p pg_wspd_protocol --test deadline external_per_exchange_deadlines -- --ignored
+```
 
 ## PostgreSQL lifecycle probe
 
@@ -281,7 +370,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
 ## Protocol and failure boundaries
 
 The following describes the implemented v2 standalone and staging protocol,
-not the proposed external segment protocol above.
+not the separate external segment protocol above.
 
 - [Version 2](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
   request/response, fixed-layout integer headers and raw byte slices.

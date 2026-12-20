@@ -6,6 +6,60 @@ use iceoryx2::{
 
 use super::*;
 
+pub(super) type ServerPort<Q, R> = Port<ipc::Service, [u8], Q, [u8], R>;
+
+pub(super) fn port<Q: Wire, R: Wire>(
+    root: &Path,
+    name: &str,
+    max_reply: usize,
+) -> io::Result<ServerPort<Q, R>> {
+    factory(root, true, name)?
+        .server_builder()
+        .initial_max_slice_len(max_reply)
+        .allocation_strategy(AllocationStrategy::Static)
+        .max_loaned_responses_per_request(1)
+        .override_response_preallocation(|required| required.min(MAX_CLIENTS + 1))
+        .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
+        .create()
+        .map_err(ipc_error)
+}
+
+pub(super) fn node_pid(
+    config: &Config,
+    id: iceoryx2::identifiers::UniqueNodeId,
+) -> io::Result<Option<u32>> {
+    let mut pid = None;
+    Node::<ipc::Service>::list(config, |node| {
+        if let NodeState::Alive(node) = node
+            && *node.id() == id
+        {
+            pid = node
+                .details()
+                .as_ref()
+                .map(|d| d.process_id().value() as u32);
+            return CallbackProgression::Stop;
+        }
+        CallbackProgression::Continue
+    })
+    .map_err(ipc_error)?;
+    Ok(pid)
+}
+
+pub(super) fn encode_error(error: io::Error, buffer: &mut [u8]) -> (u32, usize) {
+    let code = match error.kind() {
+        ErrorKind::InvalidInput => INVALID,
+        ErrorKind::UnexpectedEof => PAST_END,
+        ErrorKind::StorageFull => FULL,
+        ErrorKind::InvalidData => CORRUPT,
+        ErrorKind::NotConnected => STALE,
+        _ => IO,
+    };
+    let text = error.to_string();
+    let len = text.floor_char_boundary(MAX_ERROR);
+    buffer[..len].copy_from_slice(&text.as_bytes()[..len]);
+    (code, len)
+}
+
 pub enum Operation<'a> {
     Stage { start: Start, grant: &'a mut Grant },
     Confirm { transition: u128 },
@@ -19,7 +73,7 @@ pub enum Operation<'a> {
 }
 
 pub struct Server {
-    port: Port<ipc::Service, [u8], Request, [u8], Reply>,
+    port: ServerPort<Request, Reply>,
     identity: Identity,
     staging: Option<Config>,
     pending: bool,
@@ -43,15 +97,7 @@ impl Server {
     }
 
     fn open(root: impl AsRef<Path>, identity: Identity) -> io::Result<Self> {
-        let port = factory(root.as_ref(), true)?
-            .server_builder()
-            .initial_max_slice_len(MAX_PAYLOAD)
-            .allocation_strategy(AllocationStrategy::Static)
-            .max_loaned_responses_per_request(1)
-            .override_response_preallocation(|required| required.min(MAX_CLIENTS + 1))
-            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
-            .create()
-            .map_err(ipc_error)?;
+        let port = port(root.as_ref(), NAMESPACE, MAX_PAYLOAD)?;
         Ok(Self {
             port,
             staging: (identity.generation == 0)
@@ -99,23 +145,11 @@ impl Server {
             .and_then(|op| {
                 let admitted = match &op {
                     Operation::Stage { start, .. } => {
-                        let mut pid = None;
                         if let Some(config) = &self.staging {
-                            Node::<ipc::Service>::list(config, |node| {
-                                if let NodeState::Alive(node) = node
-                                    && *node.id() == active.header().node_id()
-                                {
-                                    pid = node
-                                        .details()
-                                        .as_ref()
-                                        .map(|d| d.process_id().value() as u32);
-                                    return CallbackProgression::Stop;
-                                }
-                                CallbackProgression::Continue
-                            })
-                            .map_err(ipc_error)?;
+                            node_pid(config, active.header().node_id())? == Some(start.pid)
+                        } else {
+                            false
                         }
-                        pid == Some(start.pid)
                     }
                     Operation::Confirm { .. } => {
                         self.pending && self.uploader == Some(request.client)
@@ -168,17 +202,8 @@ impl Server {
                 }
             }
             Err(error) => {
-                reply.error = match error.kind() {
-                    ErrorKind::InvalidInput => INVALID,
-                    ErrorKind::UnexpectedEof => PAST_END,
-                    ErrorKind::StorageFull => FULL,
-                    ErrorKind::InvalidData => CORRUPT,
-                    ErrorKind::NotConnected => STALE,
-                    _ => IO,
-                };
-                let text = error.to_string();
-                let len = text.floor_char_boundary(MAX_ERROR);
-                self.buffer[..len].copy_from_slice(&text.as_bytes()[..len]);
+                let (code, len) = encode_error(error, &mut self.buffer);
+                reply.error = code;
                 len
             }
         };

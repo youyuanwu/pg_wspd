@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use pgrx::{PgMemoryContexts, prelude::*};
 
 mod bootstrap;
+#[cfg(feature = "recovery-test")]
+mod external;
 mod ipc;
 mod reader;
 
@@ -14,6 +16,8 @@ const _: () = assert!(pg_sys::WAL_STORAGE_API_VERSION == 3);
 #[derive(Default)]
 struct SharedState {
     probe: Option<ipc::Probe>,
+    #[cfg(feature = "recovery-test")]
+    external: Option<external::State>,
     writes: AtomicI64,
     logical_bytes: AtomicI64,
     physical_bytes: AtomicI64,
@@ -45,6 +49,15 @@ unsafe extern "C-unwind" fn request_shared(_arg: *mut c_void) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
+    #[cfg(feature = "recovery-test")]
+    if unsafe { pg_sys::WalStorageExternalActive() } {
+        let state = SharedState {
+            external: Some(external::init()),
+            ..Default::default()
+        };
+        unsafe { STATE.write(state) };
+        return;
+    }
     let state = SharedState {
         probe: ipc::init_probe(),
         ..Default::default()
@@ -77,6 +90,8 @@ unsafe extern "C-unwind" fn write_wal(request: *const pg_sys::WalStorageWrite) {
 #[pg_guard]
 unsafe extern "C-unwind" fn flush_wal(tli: pg_sys::TimeLineID, end_lsn: pg_sys::XLogRecPtr) {
     unsafe { pg_sys::WalStorageNativeFlush(tli, end_lsn) };
+    #[cfg(feature = "recovery-test")]
+    external::after_startup_io("flush");
     let stats = shared();
     stats.flushes.fetch_add(1, Relaxed);
     if end_lsn.is_multiple_of(unsafe { pg_sys::wal_segment_size } as u64) {
@@ -118,6 +133,14 @@ pub extern "C-unwind" fn _PG_init() {
     }
 
     ipc::register_settings();
+    #[cfg(feature = "recovery-test")]
+    external::init_startup_fault();
+    #[cfg(feature = "recovery-test")]
+    if external::owner_test() || std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
+        external::register();
+        register_shared();
+        return;
+    }
     let provider = pg_sys::WalStorageProvider {
         api_version: pg_sys::WAL_STORAGE_API_VERSION,
         init_process: Some(ipc::init_process),
@@ -126,9 +149,13 @@ pub extern "C-unwind" fn _PG_init() {
         read: Some(read_wal),
         finish_recovery: Some(finish_recovery),
     };
+    unsafe { pg_sys::RegisterWalStorageProvider(&provider) };
+    register_shared();
+}
+
+fn register_shared() {
     unsafe {
         // The provider table is copied, but PG19 retains the shmem callbacks.
-        pg_sys::RegisterWalStorageProvider(&provider);
         let callbacks =
             PgMemoryContexts::TopMemoryContext.palloc_struct::<pg_sys::ShmemCallbacks>();
         callbacks.write(pg_sys::ShmemCallbacks {

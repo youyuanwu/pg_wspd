@@ -128,9 +128,11 @@ accepts an incomplete-record transition yet.
 
 ## External segment semantics
 
-**Proposed.** Expose the effects of PostgreSQL segment files, not a byte
-queue or a general filesystem. The service owns file descriptors. PostgreSQL
-chooses `(timeline, segment number, offset)` and interprets the bytes.
+**Implemented in the [SegmentStore library](../../crates/storage/src/segments.rs)
+and [external IPC service](ipc.md#external-service-protocol), with
+[live PG19 tests](recovery.md#live-ipc-test).** A handle is scoped to one
+timeline. Callers select a segment number and byte offset; PostgreSQL
+will interpret the bytes. The staging store cannot be opened as this format.
 
 | File operation | Service behavior |
 | --- | --- |
@@ -138,7 +140,25 @@ chooses `(timeline, segment number, offset)` and interprets the bytes.
 | Read | Return the exact in-segment range, including initialized zeros beyond the last write. A read never creates a file. Distinguish an unallocated next segment from damage to an existing one. |
 | Write | Replace bytes at the specified offset, preserving the rest. Allow overlaps, page rewrites and nonadjacent offsets; reject out-of-bounds requests, stale owners and changes to protected bytes. |
 | Sync | Publish a crash-consistent version of all earlier dirty ranges and segment metadata across clients. An acknowledgement covers the requested PG flush position, not an inference from the largest offset touched. |
-| Remove | Retire the oldest segment only on PostgreSQL's explicit request. Reclaim or recycle the physical allocation without exposing stale bytes under a new identity. |
+| Remove | Retire the oldest segment only on PostgreSQL's explicit request. Unlink it and sync the directory before reusing capacity. |
+
+`SegmentStore::create` requires a new directory, a segment-aligned starting
+LSN and capacity for at least one whole file. Charge the full segment size
+even for sparse allocations; reserve additional disk space for metadata
+and undo. Allocate segment identities consecutively, but allow nonadjacent
+offsets within them. `read` returns written spans clipped to the requested
+range in segment offsets. `NotFound` identifies the unallocated next
+segment, never a missing file inside the inventory.
+
+`create`, `open` and `recover` return the store to read-only state. After
+revoking the previous writer, a surviving service can call `recover` without
+dropping the directory lock. `resume(snapshot_id, protect_before)` permits
+one write handoff; only the caller can attest to generation, ticket and
+record validity. `write` compares and skips any protected prefix. A nonzero
+zero-suffix length must reach exactly the end of the final WAL page.
+`flush(through)` publishes all dirty images, not just the bytes before
+`through`. It protects bytes before the requested position; it does not
+prove the caller supplied every intervening WAL record.
 
 Keep three quantities separate:
 
@@ -160,7 +180,7 @@ parser, synthetic append or special flush of the unused 8 MiB is needed.
 
 ## Write and commit path
 
-**Proposed external mode only.** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
+**Implemented in the [live test adapter](recovery.md#live-ipc-test).** Once [recovery hands off](recovery.md#from-native-initialization-to-external-writes)
 at `I`, the first physical write may start **before** `I` on the same
 page. New logical WAL starts at `I`. There is no native write,
 local spool or asynchronous forwarding step. The service is the sole
@@ -214,7 +234,7 @@ shutdown checkpoint barrier, durable `DB_SHUTDOWNED` update and any
 post-checkpoint removals. Only then release ownership. Immediate shutdown,
 service loss and process crashes do not publish a clean shutdown or
 implicitly flush a pending tail.
-The next [generation](ipc.md#external-service-protocol-proposed) recovers
+The next [generation](ipc.md#external-service-protocol) recovers
 from the manifest, not the last in-memory write acknowledgement.
 
 ## Service and persistence
@@ -229,9 +249,13 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 
 ### Crash-safe offset writes
 
-The prototype's single tail journal cannot protect arbitrary overwrites.
-Generalize it to an undo journal for changed blocks. Keep native names and
-fixed-size raw files; version the **manifest**, not the WAL format. Recovery
+The [offset engine's journal](../../crates/storage/src/segments/journal.rs)
+uses a `segments` manifest (`WSPDSEG2`, JSON, CRC32) separate from the
+append-store manifest. It records file device and inode, one checksum per
+`max(wal_block_size, 4096)` bytes and sorted written spans. The prototype
+limits the serialized manifest to 64 MiB. Each `undo/` record is named by
+absolute block LSN and contains store ID, base snapshot ID, LSN, a full
+block (empty for a creation intent) and CRC32. Recovery
 reads only a reconciled snapshot and ends before live writes begin. Live
 reads see accepted writes. No other process may read the private store
 directly while it is active.
@@ -241,7 +265,7 @@ directly while it is active.
    PG may replace an incomplete suffix only after [validating the stop](recovery.md#validating-the-end-of-wal).
    Each successful barrier extends protection in the **current** generation.
 2. Before first modifying a published block since the last barrier, verify
-   and save its complete preimage, or a verified initialized-zero marker.
+   and save its complete preimage, including for initialized-zero blocks.
    Protect at least the WAL page or storage write unit, whichever is larger.
    Record new-file creation intents too. Bind the journal to the manifest
    version, checksum it and sync entries and directory before changing the
@@ -263,6 +287,9 @@ A crash must expose the old or new image, never a mixture across pages or
 segments. A lost reply may leave the new image durable. This is atomic
 barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
+The prototype syncs individual undo records and scans all retained images
+on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
+exercise process death and interrupted rollback, not hardware power loss.
 
 ### Durable segment removal
 
@@ -273,6 +300,13 @@ retention record to the store and timeline. Keep it independent of the
 data manifest so cleanup cannot commit concurrent unflushed writes or
 invalidate their undo journal. The manifest and retention record together
 define the recovery snapshot.
+
+The POSIX engine requires a `retention` file (`WSPDRET1`, 128-bit store
+ID, 32-bit timeline, 64-bit imported and retained segment numbers, CRC32;
+little-endian integers). It refuses older `WSPDSEG1` targets rather than
+assuming an absent record means no retirements. Use a new disposable
+target. Only the retained bound changes on removal; the data version
+and barrier receipt do not. Undo keys remain absolute block LSNs.
 
 1. Serialize `remove(tli, L)` with writes, barriers and ownership changes.
    Require a published, unpinned segment whose end is at or before the
@@ -292,9 +326,9 @@ define the recovery snapshot.
    Only identities in `[first_imported, L)` count as retired. Missing
    metadata or a missing retained segment is an error.
 
-Cleanup failure after retirement can leave extra files, not permission
-to reuse them unsafely. Report and retry physical cleanup without moving
-`L` backwards. Reclamation limits growth but does not guarantee free
+The current implementation replies only after the unlink and directory
+sync. A cleanup failure fences the handle. Reopen to finish cleanup
+without moving `L` backwards. Reclamation limits growth but does not guarantee free
 space: allow headroom for checkpoint, recovery and journal writes.
 Never evict required WAL to satisfy a capacity limit.
 
@@ -304,11 +338,12 @@ Version 3 uses PG19's shared-memory initialization and a per-process
 hook for the [optional IPC probe](ipc.md#postgresql-lifecycle-probe) or
 [first-start staging](recovery.md#run-the-staging-prototype). The latter
 imports and verifies a fixed snapshot and supplies the
-[first shutdown checkpoint](recovery.md#fresh-checkpoint-startup), not live WAL. Today both require
-an independently launched service. With [managed supervision](ipc.md#managed-service-lifecycle),
-the extension registers [postmaster child hooks](postgresql-wal-api.md#postmaster-child-hooks)
-at preload and establishes service readiness before either path connects.
-In future external mode, on initial
+[first shutdown checkpoint](recovery.md#fresh-checkpoint-startup), not live WAL.
+Both paths and the [external test adapter](recovery.md#postmaster-cutover-test)
+require an independently launched service. [Managed supervision](ipc.md#managed-service-lifecycle)
+is a separate proposal.
+
+In the external adapter, on initial
 startup and after a shared-memory reset, the
 [postmaster](../../postgres/src/backend/postmaster/postmaster.c) completes
 the `start` handshake under [startup IPC deadlines](ipc.md#external-ipc-deadlines)
@@ -328,9 +363,64 @@ such as startup, checkpointer and WAL writer. In external mode each WAL user mus
 the published generation, reserve bounded request buffers and wait
 resources, and register process-exit cleanup. Keep them across transaction
 boundaries. Initialization failure is `FATAL` before the process can
-generate WAL; never defer connection setup to a write callback.
+generate WAL; never defer connection setup to a write callback. Startup
+is special: its `BaseInit()` hook does not open an ordinary client. After
+core checks the local inventory, startup redeems its one-use ticket before
+the first recovery read and keeps that port through `resume`.
+
+The [readiness fixtures](../../crates/io/tests/service/readiness.rs) trace
+successful attachments by PID, role and generation, including I/O workers,
+background workers and both autovacuum roles. The adapter rejects attachment
+inside a critical section. The tests also check:
+
+- Insufficient client capacity stops the postmaster before it claims a
+  generation. A stale generation sent by startup, the checkpointer, the
+  background writer or the WAL writer produces `FATAL`, not a critical I/O
+  `PANIC`. With `restart_after_crash=off`, the test waits for postmaster
+  exit and checks the unchanged manifest before restarting. PG19 may
+  report readiness before the WAL writer attaches.
+- A rejected client backend cannot run SQL. A previously attached session
+  still writes a 350,000-byte first record using its original port. PG19's
+  per-backend statistics must show one record and buffer eviction before
+  that session commits a row. Crash replay must recover that row but not
+  the rejected connection's attempted insert.
 
 ## Critical sections and failures
+
+The [PG19 writer](../../postgres/src/backend/access/transam/xlog.c) holds
+`WALWriteLock` across buffer eviction, commit or background write batches
+and their required barriers. It publishes progress only after the callbacks
+return successfully. The [Rust writer](../../crates/core/src/external.rs)
+checks the write grant and generation fence on entry, checks the fence
+between chunks (checkpoint cleanup can run concurrently), and checks again
+before returning success. A failed operation returns zero to core. A drop
+guard also fences the generation on Rust unwind before `pg_guard` translates
+the panic into a PostgreSQL error.
+
+Critical waits use PG's preallocated latch wait set with 1 ms timeouts and
+postmaster-death events only. They neither reset the backend latch nor run
+interrupt handlers. The [failure tests](../../crates/io/tests/service/failures.rs)
+pause the service and cancel a backend during a split write. Cancellation
+must take effect after the critical wait, without losing the generation.
+A separate test induces a Rust unwind outside PG's critical section so
+another session can observe the shared fence before the next write panics.
+
+**Allocation review.** [Attachment](../../crates/protocol/src/client.rs)
+preallocates a static payload pool and pins the service process and port.
+External exchanges check the pidfd and single-server count rather than
+allocating a fresh server list. The server rejects a mismatched port before
+dispatch; the client verifies the response origin and echoed request.
+The [IPC test](../../crates/io/tests/service/external.rs) measured nine
+Rust heap allocations for two writes and a flush before this change and
+three afterward. iceoryx2 0.10.1 still allocates one `Rc` per loan; error
+construction can also allocate. This is **not** an allocation-free path.
+Allocator aborts do not unwind or run the fence guard. Instead, PostgreSQL
+terminates the other children before resetting shared memory. The service
+revokes the previous generation and rolls back unpublished writes before
+granting a new recovery snapshot. The [allocator-abort test](recovery.md#allocator-abort-recovery)
+checks this path separately from Rust unwinding, including an error after
+durable publication. This covers a backend allocation failure, not host-wide
+memory exhaustion.
 
 `XLogWrite()` runs in a critical section while holding `WALWriteLock`.
 Assert client readiness at entry; missing state is a critical failure.

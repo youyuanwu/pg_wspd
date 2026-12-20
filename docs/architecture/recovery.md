@@ -1,12 +1,13 @@
 # Bootstrap and recovery
 
-**Current implementation:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
+**Installed extension:** the [version 3 provider](postgresql-wal-api.md#native-pass-through-api)
 supplies the fresh bootstrap checkpoint and checks its recovery end over IPC.
 Subsequent startup reads and crash redo still use local files.
-**Local WAL remains authoritative.** The external recovery protocol
-below is not yet enabled. The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
+**Local WAL remains authoritative in normal installations.** Only the
+[disposable cutover test](#postmaster-cutover-test) converts a cluster.
+The existing [bounded reader](postgresql-wal-api.md#recovery-evidence)
 and [append-store tail cut](wal-storage.md#recovery-tail-publication) are
-prototype mechanisms. External recovery will use segment images and leave
+prototype mechanisms. External recovery uses segment images and leaves
 the end-of-WAL decision in PostgreSQL.
 
 The [first external primary](../design.md#initial-scope) is a fresh,
@@ -17,7 +18,7 @@ disposable, single-timeline cluster. It uses three
 
 ## First-start bootstrap
 
-Both staging and the [proposed external mode](#external-activation-design-future)
+Both staging and the [test-only external mode](#external-activation-design)
 start with native `initdb`, the preloaded provider, the
 [external profile](../design.md#external-mode-admission) and an empty target.
 Start the service before PostgreSQL. Use the same first-start import in
@@ -154,10 +155,347 @@ An existing completed binding never restores the fresh flag, even with
 reset the postmaster still validates the fixed snapshot via IPC, but
 PostgreSQL reads the current checkpoint and replays WAL from native files.
 
-### External activation design (future)
+### Postmaster import test
 
-Use a core-owned postmaster-only selector (proposed `wal_storage_provider=pg_wspd`)
-and a dedicated [external service](ipc.md#external-service-protocol-proposed).
+`just recovery-test` includes a separate [ownership fixture](../../crates/io/tests/service/recovery.rs)
+using a real PG19 postmaster and an independently started service.
+The uninstalled `recovery-test` adapter requires `PG_WSPD_TEST_OWNER=1`,
+`wal_storage_provider=pg_wspd` and, for a new reservation, `pg_wspd.bootstrap=on`.
+It refuses the synthetic handoff, live writer, manual store/generation IDs
+and staging markers. **Use only disposable clusters:** the reservation
+blocks native startup even though every local WAL file remains intact.
+
+During shared-memory initialization, before children start, the postmaster:
+
+1. Validates the fresh shutdown checkpoint and source range using the
+   native bootstrap reader. For a new claim it checks that the service is
+   available and the target empty with room for the required whole segments.
+2. Syncs the [Pending guard](#external-admission-guard), `global/pg_wal.inventory`
+   and an unassigned `global/pg_wal.binding`. The inventory records each
+   segment's start LSN, device, inode, size and CRC32, including unused
+   preallocations and recycled files, plus the original `pg_control` CRC32.
+   The binding ties the inventory checksum to
+   the physical directory, conversion ID, source checkpoint, validated
+   end and range checksum. The Pending guard has a zero store ID.
+3. Uses the [reservation protocol](ipc.md#external-service-protocol) to
+   obtain the store ID, generation and transition ID and confirm the
+   published binding. Only the importing postmaster can upload bytes
+   from the checkpoint segment start through the shutdown record end.
+4. Flushes once at that exact end. Compares all bytes and coverage against
+   the source and verifies the remaining segment suffix is unwritten zero
+   space. Runs [PG19's decoder](../../crates/core/src/reader.rs) again on
+   the pinned IPC snapshot, not local files. Reopens the native inventory
+   and rejects any replacement or modification before confirming verification.
+5. Requires the service's durable `external.verified` receipt before
+   publishing the local Verified guard with the assigned store ID.
+   **The test adapter deliberately raises `FATAL` here.** It does not
+   retire files, launch children or grant a recovery or live writer ticket.
+
+A retry revalidates the source and both records, even if the bootstrap
+flag remains set. A confirmed generation advances; an interrupted proposal
+with the old local generation is reissued exactly after owner death.
+Before the single barrier, recovery discards uncommitted images via undo.
+After it, retry is read-only: reverify the same snapshot without a second
+upload, including if only the service recorded verification. An unpaired
+initial guard, missing inventory, missing assigned target or Verified
+guard without its service receipt fails closed. Use fresh disposable
+fixtures; earlier test formats lack the complete source inventory.
+
+### Postmaster cutover test
+
+**This test deletes native WAL segments.** `just recovery-test` creates
+isolated disposable clusters. Only the uninstalled `recovery-test` build
+with `PG_WSPD_TEST_OWNER=cutover` continues past Verified. The synthetic
+handoff and live-test switch are incompatible with this mode. The installed
+provider cannot activate a cluster or reopen one after cutover.
+
+The [postmaster](../../crates/core/src/bootstrap.rs) completes the
+[ordered conversion](#import-and-activation) before launching children:
+
+- **Retiring:** Recheck the entire local inventory and control file, then
+  durably publish intent. Recheck each file's identity, length and CRC32,
+  unlink in segment order and sync the directory after each removal.
+  Preserve `pg_wal`, `archive_status` and `summaries`. Publish
+  `global/pg_wal.retired` only after verifying that the directory contains
+  just those two subdirectories.
+- **Active:** The service checks that receipt and the pinned import,
+  renames `external.verified` to `external.active` and syncs its target.
+  Only after the acknowledgement does the postmaster publish its Active
+  guard. Startup must pin the snapshot and complete ordinary recovery
+  before `resume` authorizes the first external write.
+
+On a Retiring retry, validate the full service image through the original
+shutdown checkpoint without relying on any missing native segment. Only
+a missing prefix of the inventoried names is explainable. Reject modified
+or replaced survivors. If the service is already Active, require the
+local retirement receipt and unchanged import before completing activation.
+
+Active restarts use the latest retained service snapshot, not the import
+end or local files. No second upload occurs even with bootstrap still on.
+After a backend crash, the postmaster can surrender its generation to the
+same service during shared-memory recreation. A replacement service
+requires a new postmaster. The [fixtures](../../crates/io/tests/service/recovery.rs)
+exercise both transitions, interrupted unlink and activation, checkpoint
+reclamation of the original segment, crash redo and clean shutdown.
+
+### Active ownership fencing
+
+The [cutover failure tests](../../crates/io/tests/service/failures.rs) run
+competing postmasters while one SQL session keeps committing. A cold copy
+fails the local directory check. Even if the copy presents its own directory
+identity with the current generation and transition, the service rejects
+the claim without changing the owner record or disrupting the writer.
+The original directory also cannot restart from a stale binding.
+
+If publication of the local binding fails, restart must finish the exact
+pending proposal. If the proposed binding reached disk but confirmation
+did not, restart must advance again. After a postmaster kill with the
+service still running, the dead owner's generation cannot attach, and an
+already attached client cannot write after takeover. The replacement
+primary must recover acknowledged rows and commit new ones.
+
+### Mode separation and bootstrap safeguards
+
+The [mode tests](../../crates/io/tests/service/modes.rs) use the same
+postmaster path as cutover. Before conversion, disabled bootstrap, a bad
+shutdown checkpoint CRC, nonzero bytes after the checkpoint or a populated
+target must leave the cluster unbound. The fixture computes the shutdown
+end from native `initdb` WAL, checks the snapshot pinned and resumed by
+startup, and reads the imported prefix and coverage back over IPC after
+local retirement. Later startup writes may already extend beyond that end.
+
+The standalone and staging services cannot answer segment requests.
+An actual staged cluster and its snapshot cannot be promoted, and staging
+cannot open an external target. An Active cluster rejects a native selector,
+missing preload, native-only or import-only provider, mixed test handoff
+and incompatible recovery or writer API versions.
+
+With bootstrap still on, neither an empty replacement target nor a physical
+copy of the store can take over. Refusal leaves the binding and control file
+unchanged. Restoring the original target must allow a new generation to
+recover the committed data without a second import.
+
+### Startup WAL after a shutdown checkpoint
+
+PG19's default `initdb` records `wal_level=replica`. On the first `minimal`
+start, [`XLogReportParameters`](../../postgres/src/backend/access/transam/xlog.c)
+inserts and flushes `XLOG_PARAMETER_CHANGE` **before** updating the stored
+parameters or marking the cluster `DB_IN_PRODUCTION`. A crash after that
+flush left a clean shutdown marker next to additional durable WAL. Native
+PG19 starts at the shutdown checkpoint and can generate the change again.
+External recovery correctly refused that inconsistent boundary.
+
+For external WAL only, after any end-of-recovery checkpoint and before
+`XLogReportParameters`, startup changes `DB_SHUTDOWNED` to
+`DB_IN_CRASH_RECOVERY` under `ControlFileLock` and syncs `pg_control`.
+This costs one extra control-file sync on that path. It neither enables
+other writers nor moves the final `DB_IN_PRODUCTION` transition. A crash
+now forces ordinary redo even if the checkpoint record is a shutdown
+checkpoint. Normal shutdown still leaves a clean marker.
+
+The [startup tests](../../crates/io/tests/service/failures.rs) compare
+native and external PG19. The uninstalled adapter exits only the startup
+process, not the checkpointer, at the selected I/O completion:
+
+- On first start, interrupt the parameter flush. `pg_waldump` must find
+  the shutdown checkpoint and parameter change while the stored WAL level
+  is still `replica`. External restart must replay the record with the
+  flush fault still armed, proving it did not generate a replacement.
+- Also interrupt the external write **before** the flush. Recovery must
+  undo it, complete a new end-of-recovery checkpoint and try the parameter
+  change again. Interrupt that flush too, then verify replay and subsequent
+  commits across another crash.
+- For ordinary `minimal` to `minimal` crash recovery, changing
+  `track_commit_timestamp` updates the control file without a startup
+  flush. Both providers complete the checkpoint and retain committed rows.
+  Revisit the other startup WAL producers before enabling `replica`.
+
+### Allocator abort recovery
+
+`just recovery-test` runs [`allocator_abort_recovery`](../../crates/io/tests/service/failures.rs).
+Only the uninstalled [test adapter](../../crates/core/src/external.rs) can
+return a null allocation inside a selected backend's WAL request. The test
+requires the Rust allocation failure diagnostic and `SIGABRT` for that
+backend, not a simulated I/O error or a Rust panic.
+
+- With `restart_after_crash=on`, fail the first write loan, a second loan
+  after a successful 64 KiB chunk, and the flush loan after writing. PG19
+  must reset all children, pin the previous durable snapshot on the same
+  service and resume in the next generation. A stale client cannot write
+  and the unflushed transaction must be absent.
+- With automatic restart disabled, allow the flush loan but lose the reply
+  after publication by crashing the service. Fail allocation while building
+  the client error. A replacement service and new postmaster must recover
+  the transaction even though the client saw no success.
+
+After each failure the fixture compares recovered rows against the durable
+client log, commits another batch and checks that a further crash preserves
+the results without local WAL.
+
+### External failure tests
+
+The [failure fixtures](../../crates/io/tests/service/failures.rs) use real
+postmaster ownership. After an online checkpoint whose redo pointer precedes
+the checkpoint record, concurrent clients commit rows and sync the returned
+IDs to a separate file. The test kills both the postmaster and the service,
+reopens the same target, requires crash redo and compares the recovered
+rows with that file. A second clean restart must preserve them too.
+
+With the `fault-injection` build only, the test service exits after a
+selected operation succeeds but **before** sending its reply. Tests cover
+an import chunk and barrier, activation, startup `resume`, a 64 KiB live
+write chunk, commit and checkpoint barriers, and segment retirement.
+The postmaster must refuse an uncertain startup; an uncertain live write,
+flush or removal must cause `PANIC`. These fixtures disable automatic
+crash restart so the harness can inspect the stopped cluster.
+
+- Before checkpoint control-file publication, the prior redo segment must
+  still exist. After a committed removal, the new redo location must be
+  durable and the obsolete file absent.
+- The transaction whose durable flush reply was lost is present after
+  recovery even though the client received no success. Treat its outcome
+  as unknown until checked, not as permission to replay it.
+- A separate case kills the service with a backend already attached.
+  Recovery under a replacement service must retain all acknowledged rows.
+
+The fixtures also interrupt recovery itself on converted clusters:
+
+- **Redo:** The test adapter exits the startup process on a page read
+  once PG19's last **applied** record reaches the first batch's flush LSN.
+  A large record separates that batch from the next, so the initial
+  coverage scan cannot trigger the crash. The service stays up. The old
+  client cannot write, the manifest stays unchanged and a fresh generation
+  must replay the same snapshot and recover both batches.
+- **Missing continuation:** The service exits after flushing a segment
+  boundary inside a large record. On successive starts it loses the first
+  `OVERWRITE_CONTRECORD` write reply, then the flush reply. The first
+  interruption must leave the published image unchanged. The second must
+  leave a durable marker that PG19 replays rather than emits again.
+  The test checks the preceding segment, marker bytes, zero suffix and
+  insertion LSN, then commits more rows and forces another crash restart.
+- **Partial switch padding:** With 16 MiB segments and 128 KiB WAL buffers,
+  the WAL writer flushes evicted pages while `pg_switch_wal()` is still
+  filling the segment. The service exits after publishing a barrier strictly
+  between the complete switch record and the segment boundary. Startup must
+  resume at that boundary without submitting any write to the old segment.
+  Losing the end-of-recovery checkpoint flush reply before `pg_control`
+  advances forces the next replay to cross the switch into the new segment.
+  The fixture checks that the switch bytes and padding coverage are unchanged,
+  then commits more rows and verifies both batches after immediate shutdown.
+
+These are process-failure tests, not a power-loss durability proof.
+
+### Group commit and flush-only barriers
+
+The [cutover workload](../../crates/io/tests/service/failures.rs) runs with
+`synchronous_commit=on` for every `wal_sync_method` listed by PG19 in
+`pg_settings`. An independent IPC client observes published snapshots.
+Only the uninstalled [test adapter](../../crates/core/src/external.rs)
+provides the SQL probes used in this disposable cluster.
+
+- After a checkpoint, four concurrent inserts must need fewer than four
+  new service snapshots. The final receipt must match PostgreSQL's insert
+  and flush positions. The test also checks for a partial-page rewrite.
+- In one backend, run PG19's `XLogBackgroundFlush()` twice with new WAL
+  between calls. The first pass flushes; the second writes complete pages
+  below the time and size thresholds. Verify that write is ahead of flush,
+  then reload `wal_writer_flush_after=0` to wake the WAL writer. Require
+  exactly one new snapshot through the backend's write end. The adapter
+  counts a WAL writer barrier only if no intervening write or flush occurred.
+- Switch segments to align the 128 KiB WAL ring. A 96,000-byte message
+  must split a batch across IPC requests. A 350,000-byte message must
+  cause buffer eviction, measured by `pg_stat_wal.wal_buffers_full`.
+  Commit four more rows, stop PostgreSQL immediately and kill the service.
+  After each restart compare all rows to the separately synced client log.
+
+### Incomplete versus corrupt WAL
+
+Two [converted-cluster tests](../../crates/io/tests/service/failures.rs)
+use the same PG19 logical message after a checkpoint and a batch of
+acknowledged commits. They prepare specific images while both PostgreSQL
+and the service are stopped. This is test setup, not a repair procedure.
+
+- **Incomplete payload:** Capture an unacknowledged write before undo,
+  reopen the store and publish only the first 1 KiB of the record. Startup
+  must choose the preceding complete record's end (`I < F`). Lose the
+  first recovery flush reply to inspect the replacement before later writes
+  can hide stale bytes. The entire preceding prefix must match, and both
+  the new receipt and written coverage must stop at the aligned end of the
+  replacement record. The rest of the page must be zero, including bytes
+  previously occupied by the fragment. Restart, commit another batch and
+  check both batches against the client log after another crash.
+- **Corrupt complete record:** Finish the message, commit another batch
+  and republish the image with only the message CRC changed. Storage
+  checksums remain valid. PG19 must identify the damaged record at its
+  exact LSN and fail before `resume`, leaving the entire WAL segment,
+  including the later commits, and the manifest unchanged.
+
+### Recovery-only IPC test
+
+`just recovery-test` builds a separate, uninstalled [adapter](../../crates/core/src/external.rs)
+with the `recovery-test` feature. It exercises PostgreSQL's **actual**
+checkpoint lookup, crash replay, final record read and insertion decision.
+The [fixture](../../crates/io/tests/service/recovery.rs) uses disposable
+clusters only. It stops a native primary, seeds the external service from
+the known WAL range, withholds local segments and surrenders the writer
+generation. A standalone coordinator, not the postmaster, owns the service.
+It supplies a private one-use handoff tied to the test directory's device
+and inode. This is **not** an import or activation mechanism.
+
+The startup process verifies cluster identity and geometry, pins the
+snapshot and reads through the [recovery provider](postgresql-wal-api.md#recovery-only-provider).
+For crash cases the fixture removes a newly created test relation's file
+before recovery. PG redo must recreate it. Reading records without applying
+them would not pass. Successful cases require a confirmed IPC `resume`
+and a deliberate `FATAL` before insertion, with no new local segment.
+The test also rejects leftover local WAL, corrupted records, coverage
+gaps, nonzero switch padding and clean-state conflicts before handoff.
+One case damages the switch record's CRC before upload, so the storage
+checksums pass but PG19 must reject the record rather than skip the segment.
+
+This path modifies the disposable cluster's data and control file during
+redo. Never use it on an existing cluster.
+
+### Live IPC test
+
+`just recovery-test` also runs [live writer cases](../../crates/io/tests/service/live.rs).
+Only the uninstalled `recovery-test` build accepts the fixture's handoff.
+The fixture explicitly requests a [writer](postgresql-wal-api.md#external-writer)
+with `PG_WSPD_TEST_LIVE=1` in addition to recovery. The installed extension
+does not register either external callback table.
+
+The postmaster publishes the handoff in shared memory. Each WAL process
+attaches its own client. Startup pins the recovery snapshot and must
+receive the service's `resume` acknowledgement before enabling any write.
+The checkpointer can then write the end-of-recovery checkpoint. When
+needed, startup emits `OVERWRITE_CONTRECORD` first. The local `pg_wal`
+directory has no segments and is not writable during the live test.
+
+The fixture records successful concurrent inserts outside PostgreSQL,
+stops the server immediately and requests a new generation from the
+surviving service. It verifies the rows after crash replay, then exercises
+a fast shutdown, clean restart and smart shutdown. Additional cases
+interrupt the service, block manifest publication or exhaust capacity.
+The failed request must not succeed or fall back to native files.
+
+The retention case uses three 1 MiB slots and `wal_keep_size=1MB`.
+It repeatedly switches WAL and checkpoints, checks the two remaining
+physical files against the redo segment and its predecessor, then crashes
+with the third slot occupied. With `wal_keep_size` reset to zero on
+restart, the end-of-recovery checkpoint must remove two segments and the
+next shutdown checkpoint must remove one. Restart uses the retained lower
+bound, not the original import location.
+
+The coordinator, not PostgreSQL, still owns the target and issues each
+new handoff after the previous postmaster exits. The tests disable
+automatic crash restart. They do not implement permanent binding,
+automatic cutover or postmaster supervision, and do
+not prove power-loss durability.
+
+### External activation design
+
+Use the [core-owned selector](#external-admission-guard) `wal_storage_provider=pg_wspd`
+and a dedicated [external service](ipc.md#external-service-protocol).
 For an unbound cluster require **both** this selector and `pg_wspd.bootstrap=on`.
 Core must reject a missing provider even on first start; an extension-only
 GUC could remain an inert placeholder without the preload. The bootstrap
@@ -253,26 +591,28 @@ next startup  new generation, latest published images; no native segment lookup
    based on the checkpoint type alone or tolerate missing required WAL.
 3. **Replay.** Route checkpoint lookup, `PerformWalRecovery`, prefetch,
    `FinishWalRecovery` and evidence reads through the same
-   [segment page source](postgresql-wal-api.md#external-dispatch-proposed).
+   [segment page source](postgresql-wal-api.md#external-dispatch).
    PG19 applies records from the checkpoint's redo position, which can
    precede the checkpoint itself. Require replay through the checkpoint
    and all required consistency points. Local data-directory sync and
    redo's WAL-before-data checks still apply; redo cannot modify `S`.
 4. **Resume.** PostgreSQL [validates the stop](#validating-the-end-of-wal)
    and chooses `I`, not necessarily its last complete record end. Require
-   the [write grant](ipc.md#external-service-protocol-proposed) for `S`
+   the [write grant](ipc.md#external-service-protocol) for `S`
    and `I` before initializing insert, write and flush progress. This
    changes permission, not files. On a partial page retain exactly the
    verified prefix before `I`; at a missing continuation start a new page
    and let PG19 emit and flush `OVERWRITE_CONTRECORD` first.
-5. **Open for writes.** Preserve PG19's startup-only insertion phase and
-   control-file update ordering. All subsequent WAL, including recovery actions, checkpoints
-   and shutdown, uses the [external write path](wal-storage.md#write-and-commit-path).
+5. **Open for writes.** Preserve PG19's startup-only insertion phase.
+   [Mark the cluster for replay](#startup-wal-after-a-shutdown-checkpoint)
+   before startup can flush a parameter change. All subsequent WAL, including
+   recovery actions, checkpoints and shutdown, uses the
+   [external write path](wal-storage.md#write-and-commit-path).
 
 If `pg_control` says `DB_SHUTDOWNED` but the snapshot contains later WAL,
-stop before `resume` without modifying the snapshot. Automatic recovery
-from this [possible startup crash window](../deferred.md#end-of-recovery-crash-window)
-is deferred; do not add a control-file transition to the initial patch.
+stop before `resume` without modifying the snapshot. The startup marker
+prevents a new conflict; it does not authorize discarding WAL or repairing
+an existing conflict.
 
 If `resume` or its reply is interrupted, abort startup. A new owner must
 pin the published images and replay again. Until the first post-recovery
@@ -322,27 +662,50 @@ sides use CRC-protected records and sync the file, rename and directory.
    other mismatch blocks startup. A service restart requires a new
    postmaster; existing clients cannot switch server ports.
 
+### External admission guard
+
+The fork checks for `global/pg_wal.guard` and `global/pg_wal.binding`
+independently of provider support. Neither is a staging receipt. The
+[server](../../postgres/src/backend/access/transam/waladmission.c)
+checks after locking the data directory and reading `pg_control`, including
+on shared-memory reset. Bootstrap mode checks before initializing storage.
+The default `wal_storage_provider=native` refuses **either** file, even
+if empty or damaged. The fork's `pg_resetwal`, `pg_rewind` and `pg_upgrade`
+also refuse either file before mutation, including in rewind sources and
+both upgrade directories. Stock binaries do not have these checks.
+
+`wal_storage_provider=pg_wspd` requires a provider-enabled build and
+postmaster startup. The fork checks for paired metadata, validates the
+guard if present and enforces the [startup profile](../design.md#external-mode-admission).
+After preload, it rejects both missing registration and native-only API v3
+before staging can claim a target. **No production path creates these
+files or admits external startup yet.** The [import test](#postmaster-import-test)
+stops at Verified; the [cutover test](#postmaster-cutover-test) proceeds
+through Active. Reloads cannot
+turn off `fsync` or enable WAL summarization or slot synchronization
+while the external selector is active.
+
+The 72-byte guard uses native byte order like `pg_control`: eight bytes
+`PGWALG01`, five 64-bit words (system ID, two conversion ID words, two
+store ID words), then six 32-bit words (provider ID 1 for `pg_wspd`, phase
+1 through 4 in [conversion order](#import-and-activation), WAL segment
+size, WAL block size, timeline and CRC32C of the preceding 68 bytes).
+Only the pending phase may omit the store ID. Test fixtures exercise
+this format; never construct metadata by hand to authorize a conversion.
+
 ### Additional requirements before external activation
 
-Use a versioned, CRC-protected external guard under `global/`, separate
-from the staging receipts. Record provider ID, cluster ID, conversion ID,
-phase and the bound store ID once assigned. Keep the detailed generation
-and transition record separately. Check for **either** record before native
-WAL access or mutation; a missing counterpart, bad checksum, unknown version
-or missing required provider is not an unbound cluster. Do not require a
-change to the native `pg_control` layout. The guard remains after activation.
+Keep the detailed generation and transition record in `global/pg_wal.binding`.
+Verify it against the guard and the service before admitting a cluster.
+Do not change the native `pg_control` layout. The guard remains after activation.
 Deleting both records or rolling back a store outside this protocol is
 unsupported; the guard is not protection against administrative tampering.
 
-The fork must check pending and active external bindings even without the extension.
 Only the matching provider may reconcile a pending bootstrap. Reject missing or
 mismatched provider, store, system identifier or WAL geometry. An active
 cluster must not contain `standby.signal`, `recovery.signal`, `backup_label`
 or local WAL segment files, including `.partial` files. Fail before
 recovery; never import unexpected files or delete them automatically.
-The fork's `pg_resetwal`, `pg_rewind` and `pg_upgrade` must refuse to
-mutate a pending or active cluster even when the server is stopped.
-Unmodified tools cannot enforce this rule.
 
 For the same-host prototype, register the physical data directory
 (filesystem and directory identity) with the store at import. A copied
@@ -392,8 +755,9 @@ unexplained gap inside a promised flush or before later WAL as a normal end.
 
 Never move behind a required consistency point or discard a complete
 record. The [v3 evidence helper](postgresql-wal-api.md#recovery-evidence)
-currently rejects a logical record end beyond its supplied byte limit.
-External mode must replace that comparison with the segment checks above,
-not relax it for arbitrary records. The service needs no switch-specific
+rejects a logical record end beyond its supplied byte limit. The external
+reader supplies the coverage-derived end, extended to a switch boundary
+only after verifying the switch record and zero padding. It never passes
+the flush receipt as a general byte limit. The service needs no switch-specific
 operation or record decoder. Only later [offset writes and barriers](wal-storage.md#crash-safe-offset-writes)
 can replace an incomplete suffix or publish a new segment.

@@ -76,7 +76,7 @@ pub(super) fn register_settings() {
     }
 }
 
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     let path = DIRECTORY
         .get()
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.ipc_directory is required"));
@@ -92,6 +92,34 @@ fn id<T: std::str::FromStr + Default + PartialEq>(
         .and_then(|v| v.to_str().ok()?.parse().ok())
         .filter(|v| *v != T::default())
         .unwrap_or_else(|| pg_sys::FATAL!("pg_wspd.{name} must be a nonzero unsigned integer"))
+}
+
+fn cluster_identity() -> Identity {
+    Identity {
+        system_id: unsafe { pg_sys::GetSystemIdentifier() },
+        timeline: unsafe { pg_sys::WalStorageCheckpointTimeLine() },
+        segment_size: unsafe { pg_sys::wal_segment_size } as u32,
+        block_size: pg_sys::XLOG_BLCKSZ,
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "recovery-test")]
+pub(super) fn start_external(cutover: bool) -> io::Result<pg_wspd_protocol::external::Handoff> {
+    if GENERATION.get().is_some() || STORE_ID.get().is_some() {
+        return Err(io::Error::other(
+            "external WAL ownership cannot use manual IDs",
+        ));
+    }
+    let handoff = bootstrap::start_external(
+        cluster_identity(),
+        BOOTSTRAP.get(),
+        &directory(),
+        cutover,
+        PIN.get(),
+    )?;
+    PIN.set(Some(handoff.server));
+    Ok(handoff)
 }
 
 pub(super) fn init_probe() -> Option<Probe> {
@@ -124,15 +152,12 @@ pub(super) fn init_probe() -> Option<Probe> {
         } else {
             id(&STORE_ID, "store_id")
         },
-        system_id: unsafe { pg_sys::GetSystemIdentifier() },
         generation: if staging {
             0
         } else {
             id(&GENERATION, "generation")
         },
-        timeline: unsafe { pg_sys::WalStorageCheckpointTimeLine() },
-        segment_size: unsafe { pg_sys::wal_segment_size } as u32,
-        block_size: pg_sys::XLOG_BLCKSZ,
+        ..cluster_identity()
     };
     let (client, fresh) = if staging {
         bootstrap::stage(identity, BOOTSTRAP.get(), |binding, mode, path| {
@@ -164,7 +189,7 @@ pub(super) fn init_probe() -> Option<Probe> {
     })
 }
 
-fn wait(remaining: Duration) -> io::Result<()> {
+pub(super) fn wait(remaining: Duration) -> io::Result<()> {
     if !unsafe { pg_sys::IsUnderPostmaster } {
         // The postmaster has no backend latch wait set.
         std::thread::sleep(remaining.min(Duration::from_millis(1)));
