@@ -113,8 +113,8 @@ impl<'a> Fixture<'a> {
         let mut config = format!("{SETTINGS}unix_socket_directories = '{}'\n", dir.display());
         if let Some(group) = case.group {
             config.push_str(&format!(
-                "commit_delay = {}\ncommit_siblings = 0\n",
-                group.commit_delay_us
+                "commit_delay = {}\ncommit_siblings = {}\n",
+                group.commit_delay_us, group.commit_siblings
             ));
         }
         if mode != Mode::Native {
@@ -162,7 +162,7 @@ impl<'a> Fixture<'a> {
             let settings = f.sql(
                 "SELECT current_setting('commit_delay'), current_setting('commit_siblings')",
             )?;
-            if settings != format!("{}|0", group.commit_delay_us) {
+            if settings != format!("{}|{}", group.commit_delay_us, group.commit_siblings) {
                 return Err(format!("unexpected group commit settings: {settings}").into());
             }
         }

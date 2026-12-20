@@ -29,9 +29,12 @@ struct Args {
     pg_bin: PathBuf,
     #[arg(long, default_value = "target/wal-bench")]
     root: PathBuf,
-    /// Group only: wait before collecting more commits (commit_siblings=0).
+    /// Group only: delay before collecting more commits, in microseconds (default 0).
     #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100000))]
     commit_delay_us: Option<u32>,
+    /// Group only: minimum other active transactions required for the delay (default 0).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=1000))]
+    commit_siblings: Option<u32>,
     /// Group only: sample pgbench backends with pg_stat_activity.
     #[arg(long)]
     sample_waits: bool,
@@ -51,6 +54,7 @@ enum Profile {
 #[derive(Clone, Copy, Serialize)]
 struct Group {
     commit_delay_us: u32,
+    commit_siblings: u32,
     sample_waits: bool,
 }
 
@@ -308,11 +312,17 @@ fn diagnostic_env() -> Result<BTreeMap<String, String>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.profile != Profile::Group && (args.sample_waits || args.commit_delay_us.is_some()) {
-        return Err("--sample-waits and --commit-delay-us require the group profile".into());
+    if args.profile != Profile::Group
+        && (args.sample_waits || args.commit_delay_us.is_some() || args.commit_siblings.is_some())
+    {
+        return Err(
+            "--sample-waits, --commit-delay-us and --commit-siblings require the group profile"
+                .into(),
+        );
     }
     let group = (args.profile == Profile::Group).then_some(Group {
         commit_delay_us: args.commit_delay_us.unwrap_or(0),
+        commit_siblings: args.commit_siblings.unwrap_or(0),
         sample_waits: args.sample_waits,
     });
     let processes = Processes::new()?;

@@ -197,12 +197,13 @@ for us in 200 0; do
 done
 ```
 
-`group` runs the same fixed-work POSIX inserts with `commit_siblings=0`
-in both arms. Otherwise PostgreSQL's default threshold of five other active
-transactions would prevent the delay in this workload. `--commit-delay-us`
-defaults to zero. The runner verifies both settings and records the group
+`group` runs the same fixed-work POSIX inserts. `--commit-delay-us` and
+`--commit-siblings` both default to zero in this profile. PostgreSQL's
+normal threshold of five other active transactions would prevent delay
+in this workload. The runner verifies both settings and records the group
 options in the manifest and cases. Compare runs separately by setting;
-do not pool sampled and unsampled measurements.
+do not pool sampled and unsampled measurements. See the [sibling threshold
+experiment](#requiring-an-active-sibling) for conditional delay.
 
 ### Three alternating pairs without sampling
 
@@ -264,6 +265,63 @@ The observer's PostgreSQL backend counts toward server CPU; its `psql`
 process does not. Sampled runs used 0.64-2.68 more server CPU seconds
 than the corresponding unsampled medians. Sampled TPS differed by
 -4.7% to +0.1%. These single runs are diagnostic only.
+
+### Requiring an active sibling
+
+**Requiring one other active transaction avoided the single-client delay
+but lost most of the concurrent throughput gain.** This separate experiment
+rotated three configurations through each position once: no delay (A),
+unconditional 200 us (B) and 200 us with `commit_siblings=1` (C).
+
+```sh
+just bench-release-build
+bench=target/release/pg_wspd_bench
+for arm in A B C B C A C A B; do
+    case "$arm" in
+        A) delay=0;   siblings=0 ;;
+        B) delay=200; siblings=0 ;;
+        C) delay=200; siblings=1 ;;
+    esac
+    "$bench" group --pg-bin .pgrx/bench/bin --commit-delay-us "$delay" \
+        --commit-siblings "$siblings" || exit 1
+done
+for siblings in 1 0; do
+    "$bench" group --pg-bin .pgrx/bench/bin --commit-delay-us 200 \
+        --commit-siblings "$siblings" --sample-waits || exit 1
+done
+```
+
+Medians of three unsampled cases per row. All 27 timed and six sampled
+cases used identical release binaries. All 101,376 measured transactions
+and restart checks passed, with no full WAL buffers.
+
+| Clients | Delay (us) | Siblings | TPS | WAL fsyncs | Tx/fsync | p50 (ms) | p99 (ms) | CPU (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 0 | 208.2 | 3,072 | 1.00 | 4.619 | 7.826 | 1.85 |
+| 1 | 200 | 0 | 195.0 | 3,072 | 1.00 | 4.942 | 8.074 | 1.86 |
+| 1 | 200 | 1 | 205.3 | 3,072 | 1.00 | 4.697 | 7.890 | 1.79 |
+| 2 | 0 | 0 | 210.5 | 3,065 | 1.00 | 9.210 | 13.435 | 1.96 |
+| 2 | 200 | 0 | 382.5 | 1,538 | 2.00 | 5.039 | 8.421 | 1.13 |
+| 2 | 200 | 1 | 212.9 | 3,021 | 1.02 | 9.253 | 13.165 | 1.93 |
+| 4 | 0 | 0 | 411.5 | 1,534 | 2.00 | 9.402 | 13.986 | 1.14 |
+| 4 | 200 | 0 | 739.5 | 774 | 3.97 | 5.055 | 9.687 | 0.70 |
+| 4 | 200 | 1 | 494.0 | 1,220 | 2.52 | 5.391 | 13.172 | 0.96 |
+
+At one client, the separate observer saw `Timeout/CommitDelay` in 299 of
+8,006 backend observations without the threshold and zero of 7,691 with
+it. At two clients, the threshold yielded just **1.2%** more TPS than no
+delay, versus **81.7%** for unconditional delay. At four clients the gains
+were **20.1%** and **79.7%**, respectively.
+
+[PG19's `MinimumActiveBackends`](../postgres/src/backend/storage/ipc/procarray.c)
+checks other backends for assigned transaction IDs and excludes prepared
+transactions and heavyweight lock waiters. It does not count connections.
+If the other client has not started its next transaction when the leader
+checks, the leader skips the very wait that might have let that client join.
+The flush counts are consistent with this timing effect; the samples do
+not trace individual decisions. The observer also perturbs scheduling:
+the sampled two-client threshold case recorded 2,764 flushes versus
+3,016-3,033 without sampling. Neither setting is a general default.
 
 ## WSPDSEG4 comparison: 2026-12-20
 
