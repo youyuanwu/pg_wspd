@@ -4,13 +4,12 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
-    thread,
     time::{Duration, Instant},
 };
 
 use pg_wspd_protocol::{
     Identity,
-    external::{Binding, Client, Conversion, Snapshot},
+    external::{Binding, Client, Conversion, Snapshot, wait},
 };
 
 use crate::{
@@ -68,11 +67,6 @@ autovacuum = off
 max_parallel_workers_per_gather = 0
 restart_after_crash = off
 ";
-
-fn wait(remaining: Duration) -> io::Result<()> {
-    thread::sleep(remaining.min(Duration::from_millis(1)));
-    Ok(())
-}
 
 pub struct Fixture<'a> {
     pub dir: &'a Path,

@@ -272,6 +272,26 @@ crash may reuse the **same** service only after all old children have
 exited and a new generation has completed recovery. Immediate detection
 of an idle service exit is a separate [supervision proposal](#managed-service-lifecycle).
 
+### External IPC wakeups
+
+The external service and its clients use nonblocking Linux Unix datagrams
+as readiness hints. All requests and completions still travel through
+iceoryx2. The service locks the private IPC directory and binds
+`segments.wake` before exposing its server port. It can reclaim a stale
+socket after a crash, but rejects a non-socket at that path. A short
+`/proc/self/fd` path keeps the socket usable in deeply nested directories.
+Each client connects an abstract socket named by its unique port ID to
+that service. Its address disappears when the port's socket closes.
+
+After sending a request, the client wakes the service. The service drains
+available requests before sleeping and targets only the originating port
+after sending a reply. The client consumes a pending hint **before** checking
+the response queue, never between an empty check and sleep. Hints carry no
+WAL, identity proofs or completion status. Full queues are already readable;
+an interrupted or missing hint costs at most one 10 ms recheck interval
+before another queue probe, subject to scheduling. Neither case authorizes
+a retry. The v2 staging and append services retain their polling loop.
+
 ### External IPC deadlines
 
 The external client uses two deadlines:
@@ -282,7 +302,7 @@ The external client uses two deadlines:
 | Startup and store recovery, including ownership negotiation, journal reconciliation, snapshot verification, recovery reads and `resume` | 5 minutes |
 
 Use a monotonic deadline for each request, not a time limit on the entire
-bootstrap or redo pass. Polling and latch wakeups do not reset it. Fail
+bootstrap or redo pass. Notifications and latch wakeups do not reset it. Fail
 immediately on a confirmed disconnect, service replacement or postmaster
 death. A timeout does not prove owner death or cancel outstanding I/O.
 Follow the [fencing rules](wal-storage.md#critical-sections-and-failures)

@@ -616,12 +616,15 @@ pub(super) fn run(target: PathBuf, ipc: PathBuf, capacity: u64) -> io::Result<()
         }
     };
     super::serve_loop(|| {
-        server.serve_one(|ctx, op| {
+        if !server.serve_one(|ctx, op| {
             #[cfg(feature = "telemetry")]
             if let Some(telemetry) = &telemetry {
                 return telemetry.observe(op, |op| dispatch(ctx, op));
             }
             dispatch(ctx, op)
-        })
+        })? {
+            server.wait()?;
+        }
+        Ok(())
     })
 }

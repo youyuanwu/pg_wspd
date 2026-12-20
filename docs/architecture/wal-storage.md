@@ -481,9 +481,12 @@ before returning success. A failed operation returns zero to core. A drop
 guard also fences the generation on Rust unwind before `pg_guard` translates
 the panic into a PostgreSQL error.
 
-Critical waits use PG's preallocated latch wait set with 1 ms timeouts and
-postmaster-death events only. They neither reset the backend latch nor run
-interrupt handlers. The [failure tests](../../crates/io/tests/service/failures.rs)
+The adapter prepares one PostgreSQL wait set per process at attachment.
+Critical and checkpointer waits enable only the [reply socket](ipc.md#external-ipc-wakeups)
+and postmaster-death events, with a 10 ms maximum interval to recheck
+the response queue and service liveness. They neither reset the backend
+latch nor run interrupt handlers. Other backend waits also enable the
+latch and check for interrupts. The [failure tests](../../crates/io/tests/service/failures.rs)
 pause the service and cancel a backend during a split write. Cancellation
 must take effect after the critical wait, without losing the generation.
 A separate test induces a Rust unwind outside PG's critical section so

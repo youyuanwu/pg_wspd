@@ -9,8 +9,10 @@ use super::{client::Channel, *};
 
 mod requester;
 mod reservation;
+pub(crate) mod wake;
 pub use requester::{Client, Handoff};
 pub use reservation::{Conversion, Inventory, NativeSegment, Pending};
+pub use wake::{RECHECK, wait};
 
 const NAME: &str = "pg_wspd/segments/v3";
 const VERSION: u32 = 3;
@@ -295,6 +297,7 @@ impl Header {
 
 pub struct Server {
     port: server::ServerPort<Header, Response>,
+    listener: wake::Listener,
     config: Config,
     buffer: Vec<u8>,
 }
@@ -302,10 +305,15 @@ pub struct Server {
 impl Server {
     pub fn bind(root: &Path) -> io::Result<Self> {
         Ok(Self {
-            port: server::port(root, NAME, MAX_REPLY)?,
             config: endpoint_config(root)?,
+            listener: wake::Listener::bind(root)?,
+            port: server::port(root, NAME, MAX_REPLY)?,
             buffer: vec![0; MAX_REPLY],
         })
+    }
+
+    pub fn wait(&self) -> io::Result<()> {
+        self.listener.wait()
     }
 
     pub fn serve_one(
@@ -386,6 +394,7 @@ impl Server {
         *response.user_header_mut() = reply;
         response.payload_mut().copy_from_slice(&self.buffer[..len]);
         response.send().map_err(ipc_error)?;
+        self.listener.notify(active.origin().value())?;
         Ok(true)
     }
 }

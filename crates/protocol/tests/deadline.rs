@@ -13,7 +13,7 @@ use pg_wspd_protocol::{Client, Identity, Operation, Progress, Server};
 fn external_per_exchange_deadlines() {
     use pg_wspd_protocol::{
         Grant,
-        external::{Binding, Client, Completion, Operation, Server, Snapshot, Start},
+        external::{Binding, Client, Completion, Operation, Server, Snapshot, Start, wait},
     };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -38,23 +38,18 @@ fn external_per_exchange_deadlines() {
         pid: std::process::id(),
         reset: false,
     };
-    let wait = |remaining: Duration| {
-        thread::sleep(remaining.min(Duration::from_millis(10)));
-        Ok(())
-    };
     thread::scope(|scope| {
         let client = scope.spawn(|| {
             let grant = Client::start(
                 root,
                 start,
                 None,
-                |remaining| {
+                |fd, remaining| {
                     assert!(
                         remaining > Duration::from_secs(240)
                             && remaining <= Duration::from_secs(300)
                     );
-                    thread::sleep(Duration::from_millis(10));
-                    Ok(())
+                    wait(fd, remaining)
                 },
                 |_| Ok(()),
             )
@@ -113,7 +108,7 @@ fn external_per_exchange_deadlines() {
                 })
                 .unwrap()
             {
-                thread::sleep(Duration::from_millis(1));
+                server.wait().unwrap();
             }
         }
         client.join().unwrap();

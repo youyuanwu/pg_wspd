@@ -1,4 +1,8 @@
 use std::{
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixDatagram,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,8 +18,17 @@ use super::*;
 /// A synchronous, process-local client. Never reconnect or replay on timeout.
 pub struct Client {
     channel: Channel<Request, Reply>,
+    wait: fn(Duration) -> io::Result<()>,
     identity: Identity,
     timeout: Duration,
+}
+
+pub(super) enum Wait<'a> {
+    Poll(fn(Duration) -> io::Result<()>),
+    Notify(
+        &'a UnixDatagram,
+        fn(BorrowedFd<'_>, Duration) -> io::Result<()>,
+    ),
 }
 
 pub(super) struct Channel<Q: Wire, R: Wire> {
@@ -23,7 +36,6 @@ pub(super) struct Channel<Q: Wire, R: Wire> {
     service: Factory<Q, R>,
     pub server: u128,
     watch: Option<ProcessWatch>,
-    wait: fn(Duration) -> io::Result<()>,
     sequence: u64,
     fenced: bool,
 }
@@ -137,7 +149,8 @@ impl Client {
             ));
         }
         Ok(Self {
-            channel: Channel::open(root.as_ref(), NAMESPACE, expected_server, wait)?,
+            channel: Channel::open(root.as_ref(), NAMESPACE, expected_server)?,
+            wait,
             identity,
             timeout,
         })
@@ -235,8 +248,9 @@ impl Client {
         let header = self
             .channel
             .header(VERSION, self.identity, operation, lsn, len)?;
+        let wake = Wait::Poll(self.wait);
         self.channel
-            .exchange(header, bytes, self.timeout, |reply, payload| {
+            .exchange(header, bytes, self.timeout, wake, |reply, payload| {
                 if reply.request != header {
                     return Err(io::Error::new(
                         ErrorKind::InvalidData,
@@ -292,12 +306,11 @@ pub(super) fn remote_error(code: u32, payload: &[u8]) -> io::Error {
 }
 
 impl<Q: Wire, R: Wire> Channel<Q, R> {
-    pub fn open(
-        root: &Path,
-        name: &str,
-        expected_server: Option<u128>,
-        wait: fn(Duration) -> io::Result<()>,
-    ) -> io::Result<Self> {
+    pub fn id(&self) -> u128 {
+        self.port.id().value()
+    }
+
+    pub fn open(root: &Path, name: &str, expected_server: Option<u128>) -> io::Result<Self> {
         let service = factory(root, false, name)?;
         let server = owner(&service)?;
         if expected_server.is_some_and(|expected| expected != server) {
@@ -324,7 +337,6 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
             service,
             server,
             watch: None,
-            wait,
             sequence: 0,
             fenced: false,
         })
@@ -370,7 +382,7 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
             lsn,
             len: len as u32,
             server: self.server,
-            client: self.port.id().value(),
+            client: self.id(),
             id: self.sequence,
         })
     }
@@ -380,6 +392,7 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
         header: Q,
         bytes: &[u8],
         timeout: Duration,
+        wake: Wait<'_>,
         complete: impl FnOnce(&R, &[u8]) -> io::Result<T>,
     ) -> io::Result<T> {
         // A send or wait failure is ambiguous. Never reuse this port after one.
@@ -411,8 +424,16 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
                 "WAL request has no unique owner",
             ));
         }
+        if let Wait::Notify(socket, _) = wake {
+            external::wake::notify(socket)?;
+        }
         loop {
-            let wait = remaining(deadline)?;
+            remaining(deadline)?;
+            // Consume an old hint before checking the queue, never between
+            // an empty receive and sleep: a concurrent reply must wake us.
+            if let Wait::Notify(socket, _) = wake {
+                external::wake::receive(socket)?;
+            }
             // A disconnected server can still have a final reply queued.
             let connected = pending.is_connected();
             if let Some(response) = pending.receive().map_err(ipc_error)? {
@@ -441,7 +462,11 @@ impl<Q: Wire, R: Wire> Channel<Q, R> {
                     "WAL service disconnected",
                 ));
             }
-            (self.wait)(wait)?;
+            let left = remaining(deadline)?;
+            match wake {
+                Wait::Poll(wait) => wait(left)?,
+                Wait::Notify(socket, wait) => wait(socket.as_fd(), left)?,
+            }
         }
     }
 }

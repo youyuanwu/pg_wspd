@@ -461,3 +461,31 @@ single-client inserts and six restart checks passed.
 Median clean restart time fell **82.5%**. This measures a fast shutdown
 followed by startup with the service still running, not crash redo.
 The adapter does not batch live WAL writes or change flush ordering.
+
+### Targeted IPC wakeups
+
+Three alternating `diagnose` pairs compared `9259153` (batched reads,
+1 ms client polling and 100 us idle service sleeps) with
+[request and reply notifications](architecture/ipc.md#external-ipc-wakeups).
+The adapter, service and benchmark observer used the matching protocol
+in each arm. PostgreSQL and its tools were identical. Telemetry was off.
+All 18,432 measured single-client inserts and six restart checks passed.
+Each run recorded 302,643 WAL bytes, 3,072 writes, 3,072 WAL fsyncs,
+3,072 snapshot advances and 260 read batches on clean restart.
+
+| Median per run | Polling | Notifications |
+| --- | ---: | ---: |
+| TPS | 118.79 | 145.57 |
+| Transaction p50 (ms) | 8.63 | 6.66 |
+| Transaction p95 (ms) | 9.72 | 8.23 |
+| Transaction p99 (ms) | 11.80 | 10.06 |
+| Mean WAL write (ms) | 2.14 | 1.23 |
+| Mean WAL flush (ms) | 6.14 | 5.53 |
+| Server CPU (s) | 2.22 | 2.00 |
+| Clean restart to ready (ms) | 405 | 142 |
+| Restart pin to resume (ms) | 303 | 49 |
+
+Median throughput rose **22.5%** (paired gains 19.5-23.4%) and median
+clean restart time fell **64.8%**. This measures the two wakeup directions
+together, not isolated IPC latency. WAL timings include storage work.
+The comparison does not measure crash redo or multi-client scaling.

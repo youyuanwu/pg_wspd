@@ -6,15 +6,19 @@ use std::{
     cell::Cell,
     ffi::{CStr, c_char, c_int},
     fs, io,
-    os::unix::fs::MetadataExt,
+    os::{
+        fd::{AsRawFd, BorrowedFd},
+        unix::fs::MetadataExt,
+    },
     path::{Path, PathBuf},
+    ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst},
     time::Duration,
 };
 
 use pg_wspd_protocol::{
     MAX_CLIENTS, MAX_PAYLOAD,
-    external::{Binding, Client, Handoff},
+    external::{Binding, Client, Handoff, RECHECK},
     load_record,
 };
 use pgrx::prelude::*;
@@ -152,6 +156,7 @@ struct RecoveryBatch {
 
 thread_local! {
     static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
+    static WAIT_SET: Cell<*mut pg_sys::WaitEventSet> = const { Cell::new(null_mut()) };
     static RECOVERY_BATCH: Cell<Option<RecoveryBatch>> = const { Cell::new(None) };
     static CRASH_STARTUP_IO: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
@@ -281,23 +286,69 @@ fn handoff() -> io::Result<Handoff> {
     Ok(handoff)
 }
 
-// BaseInit has already prepared the latch wait set. Do not reset MyLatch
-// or process pending interrupts while holding WALWriteLock or retiring WAL.
-fn wait(remaining: Duration) -> io::Result<()> {
-    if unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } == 0
-        && unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_CHECKPOINTER
-    {
-        return ipc::wait(remaining);
+fn prepare_wait(fd: BorrowedFd<'_>) {
+    if !WAIT_SET.get().is_null() {
+        return;
     }
-    let events = unsafe {
-        pg_sys::WaitLatch(
-            std::ptr::null_mut(),
-            (pg_sys::WL_TIMEOUT | pg_sys::WL_POSTMASTER_DEATH) as i32,
+    unsafe {
+        let set = pg_sys::CreateWaitEventSet(null_mut(), 3);
+        pg_sys::AddWaitEventToSet(
+            set,
+            pg_sys::WL_LATCH_SET,
+            pg_sys::PGINVALID_SOCKET,
+            pg_sys::MyLatch,
+            null_mut(),
+        );
+        pg_sys::AddWaitEventToSet(
+            set,
+            pg_sys::WL_POSTMASTER_DEATH,
+            pg_sys::PGINVALID_SOCKET,
+            null_mut(),
+            null_mut(),
+        );
+        pg_sys::AddWaitEventToSet(
+            set,
+            pg_sys::WL_SOCKET_READABLE,
+            fd.as_raw_fd(),
+            null_mut(),
+            null_mut(),
+        );
+        WAIT_SET.set(set);
+    }
+}
+
+fn wait(fd: BorrowedFd<'_>, remaining: Duration) -> io::Result<()> {
+    let critical = unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } != 0;
+    if WAIT_SET.get().is_null() {
+        // The initial attachment itself can need a wait.
+        if critical {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        prepare_wait(fd);
+    }
+    let set = WAIT_SET.get();
+    // Never reset the latch or process interrupts under WALWriteLock or
+    // during retirement. As in WaitLatch, disable the latch for this wait.
+    let latch =
+        if critical || unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_CHECKPOINTER {
+            null_mut()
+        } else {
+            unsafe { pg_sys::ResetLatch(pg_sys::MyLatch) };
+            pgrx::check_for_interrupts();
+            unsafe { pg_sys::MyLatch }
+        };
+    let mut event = pg_sys::WaitEvent::default();
+    let count = unsafe {
+        pg_sys::ModifyWaitEvent(set, 0, pg_sys::WL_LATCH_SET, latch);
+        pg_sys::WaitEventSetWait(
+            set,
+            remaining.min(RECHECK).as_millis() as _,
+            &mut event,
             1,
             pg_sys::PG_WAIT_EXTENSION,
         )
     };
-    if events as u32 & pg_sys::WL_POSTMASTER_DEATH != 0 {
+    if count > 0 && event.events & pg_sys::WL_POSTMASTER_DEATH != 0 {
         return Err(io::ErrorKind::BrokenPipe.into());
     }
     Ok(())
@@ -334,6 +385,7 @@ fn attach() {
     }
     .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL attach failed for {role}: {e}"));
     unsafe { pg_sys::before_shmem_exit(Some(release), 0.into()) };
+    prepare_wait(client.notification_fd());
     CLIENT.set(Some(client));
     if trace.is_some() {
         log!(
@@ -558,6 +610,10 @@ unsafe extern "C-unwind" fn remove(_tli: pg_sys::TimeLineID, segno: u64) -> u64 
 
 #[pg_guard]
 unsafe extern "C-unwind" fn release(_code: i32, _arg: pg_sys::Datum) {
+    let set = WAIT_SET.replace(null_mut());
+    if !set.is_null() {
+        unsafe { pg_sys::FreeWaitEventSet(set) };
+    }
     drop(RECOVERY_BATCH.take());
     drop(CLIENT.take());
 }

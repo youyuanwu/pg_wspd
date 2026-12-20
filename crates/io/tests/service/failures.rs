@@ -456,7 +456,7 @@ fn cancel_during_critical_write() {
     )
     .unwrap();
     // Both sessions attached before the stop. Cancel only once the writer
-    // is polling for an IPC reply, not while it is preparing the statement.
+    // is waiting for an IPC reply, not while it is preparing the statement.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         writeln!(

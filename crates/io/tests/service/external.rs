@@ -6,7 +6,7 @@ use std::{
 };
 
 use pg_wspd_protocol::{
-    external::{Binding, Client, Handoff, Start},
+    external::{Binding, Client, Handoff, Start, wait},
     load_record,
 };
 
@@ -40,11 +40,6 @@ unsafe impl GlobalAlloc for CountAllocations {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
-}
-
-fn wait(remaining: Duration) -> io::Result<()> {
-    thread::sleep(remaining.min(Duration::from_millis(1)));
-    Ok(())
 }
 
 fn persist(binding: Binding) -> io::Result<()> {
