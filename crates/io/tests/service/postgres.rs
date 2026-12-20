@@ -99,7 +99,7 @@ pub(super) fn staging_service(root: &Path) -> Service {
     }
 }
 
-pub(super) fn init_bootstrap(root: &Path, size: u32) {
+pub(super) fn init_primary(root: &Path, size: u32) {
     let data = root.join("data");
     run(Command::new("initdb")
         .args([
@@ -109,7 +109,6 @@ pub(super) fn init_bootstrap(root: &Path, size: u32) {
             "-D",
         ])
         .arg(&data));
-    fs::create_dir(root.join("target")).unwrap();
     writeln!(
         fs::OpenOptions::new()
             .append(true)
@@ -117,13 +116,25 @@ pub(super) fn init_bootstrap(root: &Path, size: u32) {
             .unwrap(),
         "listen_addresses = ''
              unix_socket_directories = '{}'
-             shared_preload_libraries = 'pg_wspd'
-             pg_wspd.ipc_directory = '{}/ipc'
              max_wal_senders = 0
              max_replication_slots = 0
              wal_level = minimal
              fsync = on",
-        root.display(),
+        root.display()
+    )
+    .unwrap();
+}
+
+pub(super) fn init_bootstrap(root: &Path, size: u32) {
+    init_primary(root, size);
+    fs::create_dir(root.join("target")).unwrap();
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("data/postgresql.conf"))
+            .unwrap(),
+        "shared_preload_libraries = 'pg_wspd'
+             pg_wspd.ipc_directory = '{}/ipc'",
         root.display()
     )
     .unwrap();
@@ -763,6 +774,11 @@ pub(super) fn crash_session(pg: &Postgres<'_>, mut victim: Child) {
     let offset = fs::metadata(&log).unwrap().len() as usize;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
     victim.wait().unwrap();
+    wait_for_reset(pg, offset);
+}
+
+pub(super) fn wait_for_reset(pg: &Postgres<'_>, offset: usize) {
+    let log = pg.0.join("postgres.log");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let text = fs::read_to_string(&log).unwrap();

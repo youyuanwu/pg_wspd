@@ -2,6 +2,7 @@
 //! are mutually exclusive. A pending reservation cannot enter recovery.
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     ffi::{CStr, c_char, c_int},
     fs, io,
@@ -52,6 +53,71 @@ fn pg_wspd_test_io_unwind() {
     critical::<()>(|_| panic!("test unwind during external WAL I/O"));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Loan {
+    Write,
+    Split,
+    Flush,
+}
+
+#[global_allocator]
+static ALLOCATOR: TestAllocator = TestAllocator;
+
+struct TestAllocator;
+
+thread_local! {
+    static FAULT: Cell<Option<(Loan, usize)>> = const { Cell::new(None) };
+    static FAIL_NTH: Cell<usize> = const { Cell::new(0) };
+}
+
+// Only the armed backend's selected IPC call can fail. Never allocate, log
+// or unwind inside the allocator; let Rust's real OOM handler abort it.
+unsafe impl GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let n = FAIL_NTH.get();
+        if n != 0 {
+            FAIL_NTH.set(n - 1);
+            if n == 1 {
+                return std::ptr::null_mut();
+            }
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[pg_extern]
+fn pg_wspd_test_fail_alloc(point: &str) {
+    if !cutover() {
+        error!("allocation faults require the cutover adapter");
+    }
+    FAULT.set(Some(match point {
+        "write" => (Loan::Write, 1),
+        "split" => (Loan::Split, 1),
+        "flush" => (Loan::Flush, 1),
+        // Allow the loan's Rc, then fail constructing the lost-reply error.
+        "flush_error" => (Loan::Flush, 2),
+        _ => error!("unknown external WAL allocation fault"),
+    }));
+}
+
+fn with_alloc_fault<T>(loan: Loan, request: impl FnOnce() -> T) -> T {
+    let Some((target, n)) = FAULT.get() else {
+        return request();
+    };
+    if target != loan {
+        return request();
+    }
+    FAULT.set(None);
+    FAIL_NTH.set(n);
+    let result = request();
+    FAIL_NTH.set(0);
+    result
+}
+
 #[pg_extern]
 fn pg_wspd_test_io() -> TableIterator<
     'static,
@@ -78,6 +144,25 @@ fn state() -> &'static State {
 
 thread_local! {
     static CLIENT: Cell<Option<Client>> = const { Cell::new(None) };
+    static CRASH_STARTUP_IO: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+pub(super) fn init_startup_fault() {
+    if let Some(point) = std::env::var_os("PG_WSPD_TEST_CRASH_STARTUP_IO") {
+        CRASH_STARTUP_IO.set(Some(match point.to_str() {
+            Some("write") => "write",
+            Some("flush") => "flush",
+            _ => pg_sys::FATAL!("invalid startup WAL fault"),
+        }));
+    }
+}
+
+pub(super) fn after_startup_io(point: &str) {
+    if unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_STARTUP
+        && CRASH_STARTUP_IO.get() == Some(point)
+    {
+        unsafe { libc::_exit(86) };
+    }
 }
 
 pub(super) fn owner_test() -> bool {
@@ -381,9 +466,15 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
             } else {
                 0
             };
-            client.write(request.segno, offset, part, suffix)?;
+            let loan = if offset == request.offset {
+                Loan::Write
+            } else {
+                Loan::Split
+            };
+            with_alloc_fault(loan, || client.write(request.segno, offset, part, suffix))?;
             offset += part.len() as u32;
         }
+        after_startup_io("write");
         let io = &state().io;
         if request.start_lsn > request.end_lsn - stable as u64 {
             io.rewrites.fetch_add(1, SeqCst);
@@ -403,15 +494,19 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
 
 #[pg_guard]
 unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
-    critical(|client| client.flush(through)).map_or(0, |snapshot| {
-        let io = &state().io;
-        if io.backend_end.swap(0, SeqCst) == snapshot.through
-            && unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_WAL_WRITER
-        {
-            io.writer_barriers.fetch_add(1, SeqCst);
-        }
-        snapshot.through
-    })
+    critical(|client| with_alloc_fault(Loan::Flush, || client.flush(through))).map_or(
+        0,
+        |snapshot| {
+            after_startup_io("flush");
+            let io = &state().io;
+            if io.backend_end.swap(0, SeqCst) == snapshot.through
+                && unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_WAL_WRITER
+            {
+                io.writer_barriers.fetch_add(1, SeqCst);
+            }
+            snapshot.through
+        },
+    )
 }
 
 #[pg_guard]

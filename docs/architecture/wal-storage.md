@@ -414,8 +414,13 @@ The [IPC test](../../crates/io/tests/service/external.rs) measured nine
 Rust heap allocations for two writes and a flush before this change and
 three afterward. iceoryx2 0.10.1 still allocates one `Rc` per loan; error
 construction can also allocate. This is **not** an allocation-free path.
-Allocator aborts do not unwind or run the fence guard. Resolve this risk
-before production activation.
+Allocator aborts do not unwind or run the fence guard. Instead, PostgreSQL
+terminates the other children before resetting shared memory. The service
+revokes the previous generation and rolls back unpublished writes before
+granting a new recovery snapshot. The [allocator-abort test](recovery.md#allocator-abort-recovery)
+checks this path separately from Rust unwinding, including an error after
+durable publication. This covers a backend allocation failure, not host-wide
+memory exhaustion.
 
 `XLogWrite()` runs in a critical section while holding `WALWriteLock`.
 Assert client readiness at entry; missing state is a critical failure.

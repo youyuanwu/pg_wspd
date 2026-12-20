@@ -33,6 +33,8 @@ in addition to the [page and batch dispatch](postgresql-wal-api.md#external-disp
 ### PG19 backend access audit
 
 Audited at PostgreSQL pin `00883d8` for the [external primary profile](../design.md#external-mode-admission).
+Pin `b94cc30` adds a [startup control-file sync](recovery.md#startup-wal-after-a-shutdown-checkpoint)
+without adding a segment access path.
 The boundary is native segment retirement, not provider registration.
 
 | Path | Why it cannot use a local segment after retirement |

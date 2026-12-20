@@ -19,10 +19,9 @@ do not establish power-loss durability or authorize production use.
 - [x] **Review [critical-section safety](architecture/wal-storage.md#critical-sections-and-failures).**
   Checked allocation, IPC waits, interrupt handling and Rust error paths under
   `WALWriteLock`. Tested cancellation, unwinding and lost mutation replies.
-- [ ] **Resolve the remaining allocation risk.** iceoryx2 allocates a request
-  handle for each loan and error construction can allocate. Eliminate those
-  allocations or demonstrate safe generation recovery after allocator aborts
-  before production activation.
+- [x] **Demonstrate [safe generation recovery after allocator aborts](architecture/recovery.md#allocator-abort-recovery).**
+  Tested actual backend allocation failures on write, split and flush loans
+  and while constructing a lost-reply error. The IPC path still allocates.
 - [ ] **Validate power-loss durability.** Interrupt power around data sync,
   manifest publication and barrier acknowledgement on the target storage.
   Compare recovered transactions with a separately persisted client log.
@@ -32,7 +31,7 @@ do not establish power-loss durability or authorize production use.
   IPC and flush costs, and recovery time.
 - [ ] **Decide whether to enable production activation.** Review the
   acceptance results, durability evidence, benchmarks and unresolved risks,
-  including the [end-of-recovery crash window](#end-of-recovery-crash-window).
+  including any changes to [startup WAL ordering](#end-of-recovery-crash-window).
   Record the decision and any blockers before changing the installed extension.
 
 ## Managed service supervision
@@ -209,13 +208,13 @@ staging snapshot or restoring local segments is not an intermediate step.
 
 ## End-of-recovery crash window
 
-- [ ] Investigate whether [PG19 startup](../postgres/src/backend/access/transam/xlog.c)
-  can make new WAL durable after the end-of-recovery checkpoint sets
-  `DB_SHUTDOWNED` but before `DB_IN_PRODUCTION` reaches disk. Compare
-  native and external restart behavior under `wal_level=minimal` and
-  revisit before enabling `replica`. If reachable, inject a crash in that
-  interval and verify automatic recovery preserves every required record
-  before considering a change to PostgreSQL's control-file ordering.
+- [x] Compare [native and external startup](architecture/recovery.md#startup-wal-after-a-shutdown-checkpoint)
+  under `wal_level=minimal`. Reproduced a durable parameter change after
+  a clean `initdb` checkpoint. External startup now persists a replay
+  marker first. Verified recovery after crashes before and after the flush,
+  including a second interruption after an end-of-recovery checkpoint.
+- [ ] Before enabling `replica`, recheck startup WAL from parameter changes,
+  logical decoding status changes and concurrent WAL producers.
 
 ## Segment lifecycle and readers
 

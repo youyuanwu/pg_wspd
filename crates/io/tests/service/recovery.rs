@@ -431,6 +431,7 @@ fn owner_command(pg: &Postgres<'_>, settings: &str, mode: &str) -> Command {
         .env_remove("PG_WSPD_TEST_LIVE")
         .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")
         .env_remove("PG_WSPD_TEST_CRASH_REPLAY_AT")
+        .env_remove("PG_WSPD_TEST_CRASH_STARTUP_IO")
         .arg("-l")
         .arg(pg.0.join("postgres.log"))
         .args(["-o", &options, "start"]);

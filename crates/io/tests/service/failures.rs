@@ -6,6 +6,7 @@ use pg_wspd_protocol::ProcessWatch;
 use pg_wspd_storage::{SegmentStore, StoreConfig};
 
 use super::*;
+use crate::postgres::{init_primary, wait_for_reset};
 
 #[path = "readiness.rs"]
 mod readiness;
@@ -73,6 +74,17 @@ fn insert_lsn(pg: &Postgres<'_>) -> u64 {
     sql(pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
         .parse()
         .unwrap()
+}
+
+fn check_stale_write(pg: &Postgres<'_>, stale: &mut Client) {
+    let pos = insert_lsn(pg);
+    assert_eq!(
+        stale
+            .write(pos / BASE, (pos % BASE) as u32, b"stale", 0)
+            .unwrap_err()
+            .to_string(),
+        "stale external WAL generation or store"
+    );
 }
 
 fn flush_lsn(pg: &Postgres<'_>) -> u64 {
@@ -151,6 +163,153 @@ fn lost(mut service: Service) {
         thread::sleep(Duration::from_millis(10));
     }
     fs::remove_file(service.ipc.with_file_name("crash-after")).unwrap();
+}
+
+fn startup_fixture(path: &Path, external: bool) -> (Option<Service>, std::path::PathBuf) {
+    if external {
+        init_bootstrap(path, 1);
+        (
+            Some(service_with_capacity(path, CAPACITY)),
+            path.join("target/images/pg_wal"),
+        )
+    } else {
+        init_primary(path, 1);
+        (None, path.join("data/pg_wal"))
+    }
+}
+
+fn startup_command(pg: &Postgres<'_>, external: bool, settings: &str) -> Command {
+    if external {
+        owner_command(pg, &format!("{SETTINGS} -c {settings}"), "cutover")
+    } else {
+        let mut cmd = owner_command(
+            pg,
+            &format!("wal_storage_provider=native -c autovacuum=off -c {settings}"),
+            "1",
+        );
+        cmd.env_remove("PG_WSPD_TEST_OWNER");
+        cmd
+    }
+}
+
+fn control_field<'a>(control: &'a str, key: &str) -> &'a str {
+    control
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .unwrap()
+        .trim()
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn minimal_end_of_recovery_checkpoint() {
+    for external in [false, true] {
+        let root = Fixture::new();
+        let path = root.path();
+        let (_service, _) = startup_fixture(path, external);
+        let pg = Postgres(path);
+        let log = path.join("postgres.log");
+        run(&mut startup_command(&pg, external, "wal_level=minimal"));
+        sql(&pg, "CREATE TABLE proof(i int)");
+        checkpoint(&pg);
+        sql(&pg, "INSERT INTO proof VALUES (42)");
+        run(pg.ctl().args(["-m", "immediate", "stop"]));
+        let offset = fs::metadata(&log).unwrap().len() as usize;
+        // Trap startup itself: after readiness a backend or the WAL writer
+        // can already have advanced the flush position past the checkpoint.
+        let result = startup_command(&pg, external, "track_commit_timestamp=on")
+            .env("PG_WSPD_TEST_CRASH_STARTUP_IO", "flush")
+            .output()
+            .unwrap();
+        let text = fs::read_to_string(&log).unwrap();
+        let messages = &text[offset..];
+        assert!(
+            result.status.success() && messages.contains("checkpoint complete: end-of-recovery"),
+            "{messages}"
+        );
+        assert_eq!(sql(&pg, "SHOW track_commit_timestamp"), "on");
+        assert_eq!(sql(&pg, "SELECT i FROM proof"), "42");
+        run(pg.ctl().args(["-m", "fast", "stop"]));
+    }
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn first_start_parameter_flush() {
+    for (external, interrupt_write) in [(false, false), (true, false), (true, true)] {
+        let root = Fixture::new();
+        let path = root.path();
+        let (_service, wal) = startup_fixture(path, external);
+        let pg = Postgres(path);
+        let data = path.join("data");
+        let log = path.join("postgres.log");
+        let control = || run(Command::new("pg_controldata").env("LC_ALL", "C").arg(&data));
+        let initial = control();
+        assert_eq!(control_field(&initial, "wal_level setting:"), "replica");
+        let launch = || startup_command(&pg, external, "wal_level=minimal");
+        let crash = |point: &str| {
+            check_owner_start(
+                &pg,
+                launch().env("PG_WSPD_TEST_CRASH_STARTUP_IO", point),
+                Some("exited with exit code 86"),
+            );
+        };
+        if interrupt_write {
+            // The unpublished write must be undone. Retry then needs the
+            // parameter change *after* a new end-of-recovery checkpoint.
+            crash("write");
+            assert_eq!(
+                control_field(&control(), "Database cluster state:"),
+                "in crash recovery"
+            );
+        }
+        crash("flush");
+        let stopped = control();
+        let checkpoint = control_field(&stopped, "Latest checkpoint location:");
+        assert_eq!(
+            checkpoint != control_field(&initial, "Latest checkpoint location:"),
+            interrupt_write
+        );
+        assert_eq!(control_field(&stopped, "wal_level setting:"), "replica");
+        let dump = run(Command::new("pg_waldump")
+            .arg("-p")
+            .arg(&wal)
+            .args(["-s", checkpoint, "-n", "2"]));
+        assert!(
+            dump.contains("CHECKPOINT_SHUTDOWN")
+                && dump.contains("PARAMETER_CHANGE")
+                && dump.contains("wal_level=minimal"),
+            "{dump}"
+        );
+        let offset = fs::metadata(&log).unwrap().len() as usize;
+        if external {
+            assert_eq!(
+                control_field(&stopped, "Database cluster state:"),
+                "in crash recovery"
+            );
+            // Keep the fault armed: replay must apply the published record,
+            // not generate another parameter change on the next startup.
+            run(launch().env("PG_WSPD_TEST_CRASH_STARTUP_IO", "flush"));
+            Binding::require_empty(&data).unwrap();
+        } else {
+            assert_eq!(stopped, initial);
+            run(&mut launch());
+        }
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            text[offset..].contains("redo starts at"),
+            external,
+            "{}",
+            &text[offset..]
+        );
+        assert_eq!(control_field(&control(), "wal_level setting:"), "minimal");
+        sql(&pg, "CREATE TABLE proof(i int)");
+        sql(&pg, "INSERT INTO proof VALUES (42)");
+        run(pg.ctl().args(["-m", "immediate", "stop"]));
+        run(&mut launch());
+        assert_eq!(sql(&pg, "SELECT i FROM proof"), "42");
+        run(pg.ctl().args(["-m", "fast", "stop"]));
+    }
 }
 
 #[test]
@@ -329,6 +488,122 @@ fn cancel_during_critical_write() {
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     start(&pg);
     check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
+fn allocator_abort_recovery() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let mut service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let log = path.join("postgres.log");
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    owner_start(
+        &pg,
+        &format!("{SETTINGS} -c restart_after_crash=on"),
+        "cutover",
+        false,
+        None,
+    );
+    sql(
+        &pg,
+        &format!(
+            "CREATE FUNCTION fail_alloc(text) RETURNS void AS '{}', \
+             'pg_wspd_test_fail_alloc_wrapper' LANGUAGE C STRICT",
+            test_library().display()
+        ),
+    );
+    seed_commits(&pg);
+    for (i, point) in ["write", "split", "flush", "flush_error"]
+        .into_iter()
+        .enumerate()
+    {
+        let lost_reply = point == "flush_error";
+        if lost_reply {
+            // The service will die too. Inspect the stopped cluster before
+            // admitting a replacement service under a new postmaster.
+            run(pg.ctl().args(["-m", "fast", "stop"]));
+            start(&pg);
+            checkpoint(&pg);
+        }
+        let split = if point == "split" {
+            sql(&pg, "SELECT pg_switch_wal()");
+            "SELECT pg_logical_emit_message(false, 'split', repeat('x', 96000), true);"
+        } else {
+            ""
+        };
+        let prior = binding();
+        let server = pinned_server(&pg);
+        let mut stale = Client::connect(&service.ipc, prior.identity, server, wait).unwrap();
+        let snapshot = stale.status().unwrap();
+        let (mut victim, pid) = connected(&pg);
+        let offset = fs::metadata(&log).unwrap().len() as usize;
+        if lost_reply {
+            fs::write(path.join("crash-after"), "flush").unwrap();
+        }
+        writeln!(
+            victim.stdin.as_mut().unwrap(),
+            "BEGIN; INSERT INTO ack VALUES (0); SELECT fail_alloc('{point}'); {split} COMMIT;"
+        )
+        .unwrap();
+        let result = victim.wait_with_output().unwrap();
+        assert!(
+            !result.status.success(),
+            "acknowledged {point} allocation failure"
+        );
+        if lost_reply {
+            lost(service);
+            wait_until_stopped(&pg, point);
+            service = service_with_capacity(path, CAPACITY);
+            start(&pg);
+        } else {
+            wait_for_reset(&pg, offset);
+        }
+        let text = fs::read_to_string(&log).unwrap();
+        let messages = &text[offset..];
+        assert!(
+            messages.contains("memory allocation of ")
+                && messages.contains(&format!(
+                    "(PID {pid}) was terminated by signal {}:",
+                    libc::SIGABRT
+                ))
+                && messages.contains("redo starts at")
+                && !messages.contains("imported WAL records"),
+            "{point}: {messages}"
+        );
+        let next = binding();
+        assert_eq!(next.identity.store_id, prior.identity.store_id);
+        assert_eq!(next.identity.generation, prior.identity.generation + 1);
+        let current = pinned_server(&pg);
+        assert_eq!(current == server, !lost_reply);
+        assert!(Client::connect(&service.ipc, prior.identity, current, wait).is_err());
+        if !lost_reply {
+            assert!(
+                messages.contains(&format!(
+                    "pinned external WAL snapshot {} through {} on server {server}",
+                    snapshot.id,
+                    lsn(snapshot.through)
+                )),
+                "{point}: {messages}"
+            );
+            check_stale_write(&pg, &mut stale);
+        }
+        // Only the lost-reply transaction reached durable publication.
+        assert_eq!(
+            sql(&pg, "SELECT count(*) FROM ack WHERE i = 0"),
+            if lost_reply { "1" } else { "0" }
+        );
+        check_acks(&pg);
+        commit_batch(&pg, 5 + 4 * i as i32);
+    }
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    start(&pg);
+    check_acks(&pg);
+    assert_eq!(sql(&pg, "SELECT count(*) FROM ack WHERE i = 0"), "1");
     run(pg.ctl().args(["-m", "fast", "stop"]));
 }
 
@@ -1278,14 +1553,7 @@ fn crash_after_acknowledged_commits(joint: bool) {
     assert_eq!(current == server, !joint);
     assert!(Client::connect(&service.ipc, first.identity, current, wait).is_err());
     if !joint {
-        let pos = insert_lsn(&pg);
-        assert_eq!(
-            stale
-                .write(pos / BASE, (pos % BASE) as u32, b"stale", 0)
-                .unwrap_err()
-                .to_string(),
-            "stale external WAL generation or store"
-        );
+        check_stale_write(&pg, &mut stale);
         commit_batch(&pg, 5);
     }
     let messages = fs::read_to_string(&log).unwrap();

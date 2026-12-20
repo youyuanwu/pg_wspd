@@ -275,6 +275,63 @@ copy of the store can take over. Refusal leaves the binding and control file
 unchanged. Restoring the original target must allow a new generation to
 recover the committed data without a second import.
 
+### Startup WAL after a shutdown checkpoint
+
+PG19's default `initdb` records `wal_level=replica`. On the first `minimal`
+start, [`XLogReportParameters`](../../postgres/src/backend/access/transam/xlog.c)
+inserts and flushes `XLOG_PARAMETER_CHANGE` **before** updating the stored
+parameters or marking the cluster `DB_IN_PRODUCTION`. A crash after that
+flush left a clean shutdown marker next to additional durable WAL. Native
+PG19 starts at the shutdown checkpoint and can generate the change again.
+External recovery correctly refused that inconsistent boundary.
+
+For external WAL only, after any end-of-recovery checkpoint and before
+`XLogReportParameters`, startup changes `DB_SHUTDOWNED` to
+`DB_IN_CRASH_RECOVERY` under `ControlFileLock` and syncs `pg_control`.
+This costs one extra control-file sync on that path. It neither enables
+other writers nor moves the final `DB_IN_PRODUCTION` transition. A crash
+now forces ordinary redo even if the checkpoint record is a shutdown
+checkpoint. Normal shutdown still leaves a clean marker.
+
+The [startup tests](../../crates/io/tests/service/failures.rs) compare
+native and external PG19. The uninstalled adapter exits only the startup
+process, not the checkpointer, at the selected I/O completion:
+
+- On first start, interrupt the parameter flush. `pg_waldump` must find
+  the shutdown checkpoint and parameter change while the stored WAL level
+  is still `replica`. External restart must replay the record with the
+  flush fault still armed, proving it did not generate a replacement.
+- Also interrupt the external write **before** the flush. Recovery must
+  undo it, complete a new end-of-recovery checkpoint and try the parameter
+  change again. Interrupt that flush too, then verify replay and subsequent
+  commits across another crash.
+- For ordinary `minimal` to `minimal` crash recovery, changing
+  `track_commit_timestamp` updates the control file without a startup
+  flush. Both providers complete the checkpoint and retain committed rows.
+  Revisit the other startup WAL producers before enabling `replica`.
+
+### Allocator abort recovery
+
+`just recovery-test` runs [`allocator_abort_recovery`](../../crates/io/tests/service/failures.rs).
+Only the uninstalled [test adapter](../../crates/core/src/external.rs) can
+return a null allocation inside a selected backend's WAL request. The test
+requires the Rust allocation failure diagnostic and `SIGABRT` for that
+backend, not a simulated I/O error or a Rust panic.
+
+- With `restart_after_crash=on`, fail the first write loan, a second loan
+  after a successful 64 KiB chunk, and the flush loan after writing. PG19
+  must reset all children, pin the previous durable snapshot on the same
+  service and resume in the next generation. A stale client cannot write
+  and the unflushed transaction must be absent.
+- With automatic restart disabled, allow the flush loan but lose the reply
+  after publication by crashing the service. Fail allocation while building
+  the client error. A replacement service and new postmaster must recover
+  the transaction even though the client saw no success.
+
+After each failure the fixture compares recovered rows against the durable
+client log, commits another batch and checks that a further crash preserves
+the results without local WAL.
+
 ### External failure tests
 
 The [failure fixtures](../../crates/io/tests/service/failures.rs) use real
@@ -546,14 +603,16 @@ next startup  new generation, latest published images; no native segment lookup
    changes permission, not files. On a partial page retain exactly the
    verified prefix before `I`; at a missing continuation start a new page
    and let PG19 emit and flush `OVERWRITE_CONTRECORD` first.
-5. **Open for writes.** Preserve PG19's startup-only insertion phase and
-   control-file update ordering. All subsequent WAL, including recovery actions, checkpoints
-   and shutdown, uses the [external write path](wal-storage.md#write-and-commit-path).
+5. **Open for writes.** Preserve PG19's startup-only insertion phase.
+   [Mark the cluster for replay](#startup-wal-after-a-shutdown-checkpoint)
+   before startup can flush a parameter change. All subsequent WAL, including
+   recovery actions, checkpoints and shutdown, uses the
+   [external write path](wal-storage.md#write-and-commit-path).
 
 If `pg_control` says `DB_SHUTDOWNED` but the snapshot contains later WAL,
-stop before `resume` without modifying the snapshot. Automatic recovery
-from this [possible startup crash window](../deferred.md#end-of-recovery-crash-window)
-is deferred; do not add a control-file transition to the initial patch.
+stop before `resume` without modifying the snapshot. The startup marker
+prevents a new conflict; it does not authorize discarding WAL or repairing
+an existing conflict.
 
 If `resume` or its reply is interrupted, abort startup. A new owner must
 pin the published images and replay again. Until the first post-recovery

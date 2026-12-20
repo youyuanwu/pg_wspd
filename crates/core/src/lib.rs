@@ -90,6 +90,8 @@ unsafe extern "C-unwind" fn write_wal(request: *const pg_sys::WalStorageWrite) {
 #[pg_guard]
 unsafe extern "C-unwind" fn flush_wal(tli: pg_sys::TimeLineID, end_lsn: pg_sys::XLogRecPtr) {
     unsafe { pg_sys::WalStorageNativeFlush(tli, end_lsn) };
+    #[cfg(feature = "recovery-test")]
+    external::after_startup_io("flush");
     let stats = shared();
     stats.flushes.fetch_add(1, Relaxed);
     if end_lsn.is_multiple_of(unsafe { pg_sys::wal_segment_size } as u64) {
@@ -131,6 +133,8 @@ pub extern "C-unwind" fn _PG_init() {
     }
 
     ipc::register_settings();
+    #[cfg(feature = "recovery-test")]
+    external::init_startup_fault();
     #[cfg(feature = "recovery-test")]
     if external::owner_test() || std::env::var_os("PG_WSPD_TEST_HANDOFF").is_some() {
         external::register();
