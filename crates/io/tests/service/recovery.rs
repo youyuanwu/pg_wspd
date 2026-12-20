@@ -5,7 +5,7 @@ use std::{io::Write, os::unix::fs::FileExt};
 
 use pg_wspd_protocol::external::Conversion;
 
-use super::super::postgres::{Postgres, crash_session, init_bootstrap, run};
+use super::super::postgres::{Postgres, crash_session, init_bootstrap, run, staging_service};
 use super::*;
 
 const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
@@ -13,12 +13,49 @@ const CHILD_CASE: &str = "PG_WSPD_TEST_REDO_CASE";
 #[path = "live.rs"]
 mod live;
 
+#[path = "modes.rs"]
+mod modes;
+
 #[cfg(feature = "fault-injection")]
 #[path = "failures.rs"]
 mod failures;
 
 fn lsn(pos: u64) -> String {
     format!("{:X}/{:08X}", pos >> 32, pos as u32)
+}
+
+fn parse_lsn(value: &str) -> u64 {
+    let (hi, lo) = value.split_once('/').unwrap();
+    (u64::from_str_radix(hi, 16).unwrap() << 32) + u64::from_str_radix(lo, 16).unwrap()
+}
+
+fn shutdown_end(checkpoint: u64, segment: &[u8]) -> u64 {
+    let offset = (checkpoint % BASE) as usize;
+    let len = u32::from_ne_bytes(segment[offset..offset + 4].try_into().unwrap());
+    let mut end = checkpoint + u64::from(len).next_multiple_of(8);
+    let boundary = checkpoint.next_multiple_of(8192);
+    if end > boundary {
+        end += if boundary.is_multiple_of(BASE) {
+            40
+        } else {
+            24
+        };
+    }
+    end
+}
+
+fn pinned_server(pg: &Postgres<'_>) -> u128 {
+    fs::read_to_string(pg.0.join("postgres.log"))
+        .unwrap()
+        .lines()
+        .rev()
+        .find(|line| line.contains("pg_wspd pinned external WAL snapshot"))
+        .unwrap()
+        .rsplit_once(" on server ")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap()
 }
 
 fn name(pos: u64) -> String {
@@ -142,27 +179,13 @@ fn exercise(case: &str, live: bool) {
             .unwrap()
             .trim()
     };
-    let pos = |key| {
-        let (hi, lo) = field(key).split_once('/').unwrap();
-        (u64::from_str_radix(hi, 16).unwrap() << 32) + u64::from_str_radix(lo, 16).unwrap()
-    };
-    let checkpoint = pos("Latest checkpoint location:");
-    let redo = pos("Latest checkpoint's REDO location:");
+    let checkpoint = parse_lsn(field("Latest checkpoint location:"));
+    let redo = parse_lsn(field("Latest checkpoint's REDO location:"));
     let first = redo / BASE * BASE;
     if end == 0 {
         assert_eq!(checkpoint, redo);
         let file = fs::read(wal.join(name(checkpoint))).unwrap();
-        let offset = (checkpoint % BASE) as usize;
-        let len = u32::from_ne_bytes(file[offset..offset + 4].try_into().unwrap());
-        end = checkpoint + u64::from(len).next_multiple_of(8);
-        let boundary = checkpoint.next_multiple_of(8192);
-        if end > boundary {
-            end += if boundary.is_multiple_of(BASE) {
-                40
-            } else {
-                24
-            };
-        }
+        end = shutdown_end(checkpoint, &file);
         if case == "clean-extra" {
             end += 8;
         }
@@ -379,6 +402,7 @@ fn external_start(pg: &Postgres<'_>, live_method: Option<&str>) -> std::process:
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_HANDOFF", pg.0.join("handoff"))
         .env_remove("PG_WSPD_TEST_ATTACH")
+        .env_remove("PG_WSPD_TEST_BAD_API")
         .env_remove("PG_WSPD_TEST_OWNER")
         .env_remove("PG_WSPD_TEST_LIVE");
     if let Some(method) = live_method {
@@ -402,6 +426,7 @@ fn owner_command(pg: &Postgres<'_>, settings: &str, mode: &str) -> Command {
     let mut cmd = pg.ctl();
     cmd.env("PG_WSPD_TEST_OWNER", mode)
         .env_remove("PG_WSPD_TEST_ATTACH")
+        .env_remove("PG_WSPD_TEST_BAD_API")
         .env_remove("PG_WSPD_TEST_HANDOFF")
         .env_remove("PG_WSPD_TEST_LIVE")
         .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")
@@ -419,12 +444,16 @@ fn owner_start(
     interrupt: bool,
     expected: Option<&str>,
 ) {
-    let log = pg.0.join("postgres.log");
-    let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
     let mut cmd = owner_command(pg, settings, mode);
     if interrupt {
         cmd.env("PG_WSPD_TEST_STOP_AFTER_UNLINK", "1");
     }
+    check_owner_start(pg, &mut cmd, expected);
+}
+
+fn check_owner_start(pg: &Postgres<'_>, cmd: &mut Command, expected: Option<&str>) {
+    let log = pg.0.join("postgres.log");
+    let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
     let output = cmd.output().unwrap();
     let text = fs::read_to_string(&log).unwrap();
     let messages = &text[offset..];

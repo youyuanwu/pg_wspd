@@ -71,20 +71,6 @@ fn flush_lsn(pg: &Postgres<'_>) -> u64 {
         .unwrap()
 }
 
-fn pinned_server(pg: &Postgres<'_>) -> u128 {
-    fs::read_to_string(pg.0.join("postgres.log"))
-        .unwrap()
-        .lines()
-        .rev()
-        .find(|line| line.contains("pg_wspd pinned external WAL snapshot"))
-        .unwrap()
-        .rsplit_once(" on server ")
-        .unwrap()
-        .1
-        .parse()
-        .unwrap()
-}
-
 fn commit_batch(pg: &Postgres<'_>, first: i32) {
     let mut ledger = fs::OpenOptions::new()
         .create(true)
@@ -929,6 +915,7 @@ fn joint_crash_after_acknowledged_commits() {
         ])
         .env("PG_WSPD_TEST_OWNER", "cutover")
         .env_remove("PG_WSPD_TEST_ATTACH")
+        .env_remove("PG_WSPD_TEST_BAD_API")
         .env_remove("PG_WSPD_TEST_LIVE")
         .env_remove("PG_WSPD_TEST_HANDOFF")
         .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")

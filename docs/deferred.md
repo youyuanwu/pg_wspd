@@ -53,11 +53,11 @@ staging snapshot or restoring local segments is not an intermediate step.
   activation, reject changed survivors and missing receipts, then resume
   without reimport. Verify committed rows after immediate stop, backend
   crash reset and restart with a replacement service.
-- [ ] Prove [mode separation](architecture/recovery.md#external-activation-design)
+- [x] Prove [mode separation](architecture/recovery.md#mode-separation-and-bootstrap-safeguards)
   with the external provider: keep native and staging tests passing. Reject
   a staged target, standalone service, wrong provider version and any
   attempt to disable external mode on a bound cluster.
-- [ ] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
+- [x] Exercise [first-start bootstrap](architecture/recovery.md#first-start-bootstrap)
   with native `initdb` and the same startup path as the external primary.
   Verify the imported bytes through the shutdown end, not segment EOF,
   and the first external checkpoint read. Reject disabled bootstrap,

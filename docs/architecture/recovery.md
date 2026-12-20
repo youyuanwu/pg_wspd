@@ -238,6 +238,27 @@ requires a new postmaster. The [fixtures](../../crates/io/tests/service/recovery
 exercise both transitions, interrupted unlink and activation, checkpoint
 reclamation of the original segment, crash redo and clean shutdown.
 
+### Mode separation and bootstrap safeguards
+
+The [mode tests](../../crates/io/tests/service/modes.rs) use the same
+postmaster path as cutover. Before conversion, disabled bootstrap, a bad
+shutdown checkpoint CRC, nonzero bytes after the checkpoint or a populated
+target must leave the cluster unbound. The fixture computes the shutdown
+end from native `initdb` WAL, checks the snapshot pinned and resumed by
+startup, and reads the imported prefix and coverage back over IPC after
+local retirement. Later startup writes may already extend beyond that end.
+
+The standalone and staging services cannot answer segment requests.
+An actual staged cluster and its snapshot cannot be promoted, and staging
+cannot open an external target. An Active cluster rejects a native selector,
+missing preload, native-only or import-only provider, mixed test handoff
+and incompatible recovery or writer API versions.
+
+With bootstrap still on, neither an empty replacement target nor a physical
+copy of the store can take over. Refusal leaves the binding and control file
+unchanged. Restoring the original target must allow a new generation to
+recover the committed data without a second import.
+
 ### External failure tests
 
 The [failure fixtures](../../crates/io/tests/service/failures.rs) use real

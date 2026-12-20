@@ -91,8 +91,10 @@ pub(super) fn register() {
     {
         pg_sys::FATAL!("external WAL reservation cannot use a test handoff or writer");
     }
+    let incompatible = std::env::var("PG_WSPD_TEST_BAD_API");
     let provider = pg_sys::WalStorageRecoveryProvider {
-        api_version: pg_sys::WAL_STORAGE_RECOVERY_API_VERSION,
+        api_version: pg_sys::WAL_STORAGE_RECOVERY_API_VERSION
+            + u32::from(incompatible.as_deref() == Ok("recovery")),
         require_binding: owner_test(),
         startup: Some(startup),
         read_page: Some(read_page),
@@ -103,7 +105,8 @@ pub(super) fn register() {
         || std::env::var_os("PG_WSPD_TEST_LIVE").as_deref() == Some(std::ffi::OsStr::new("1"))
     {
         let writer = pg_sys::WalStorageWriter {
-            api_version: pg_sys::WAL_STORAGE_WRITER_API_VERSION,
+            api_version: pg_sys::WAL_STORAGE_WRITER_API_VERSION
+                + u32::from(incompatible.as_deref() == Ok("writer")),
             init_process: Some(init_process),
             write: Some(write),
             flush: Some(flush),

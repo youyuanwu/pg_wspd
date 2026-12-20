@@ -264,6 +264,31 @@ fn service_with_capacity(root: &Path, capacity: u64) -> Service {
     }
 }
 
+fn reject_target(path: &Path, mode: &str, target: &str, expected: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
+        .arg(mode)
+        .arg(path.join(target))
+        .arg("--ipc-dir")
+        .arg(path.join("ipc"))
+        .args(["--capacity-bytes", "2097152"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{mode} did not reject {target}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rejected = child.wait_with_output().unwrap();
+    assert!(!rejected.status.success());
+    let error = String::from_utf8_lossy(&rejected.stderr);
+    assert!(error.contains(expected), "{error}");
+}
+
 #[test]
 fn segment_lifecycle() {
     if let Ok(role) = env::var(CHILD) {
@@ -272,16 +297,12 @@ fn segment_lifecycle() {
     let root = Fixture::new();
     fs::create_dir(root.path().join("target")).unwrap();
     fs::write(root.path().join("target/owner"), "staging").unwrap();
-    let rejected = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
-        .arg("external")
-        .arg(root.path().join("target"))
-        .arg("--ipc-dir")
-        .arg(root.path().join("ipc"))
-        .args(["--capacity-bytes", "2097152"])
-        .output()
-        .unwrap();
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("not an external WAL target"));
+    reject_target(
+        root.path(),
+        "external",
+        "target",
+        "not an external WAL target",
+    );
     fs::remove_file(root.path().join("target/owner")).unwrap();
     let spawn = |role| {
         Command::new(env::current_exe().unwrap())
