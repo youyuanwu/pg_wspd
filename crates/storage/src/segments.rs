@@ -112,6 +112,19 @@ fn reserve(file: &File, offset: u64, length: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_file(file: &File, new_or_extended: bool) -> io::Result<()> {
+    // fdatasync includes the extent mappings needed to read newly written
+    // sparse blocks. Existing images do not depend on inode timestamps.
+    wal_io!(
+        "file.sync",
+        if new_or_extended {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        }
+    )
+}
+
 impl SegmentStore {
     fn validate(config: StoreConfig) -> io::Result<()> {
         config.validate()?;
@@ -495,7 +508,7 @@ impl SegmentStore {
             while let Some(pos) = iter.next_if(|&pos| pos / self.size() == segno) {
                 self.block(&file, index, (pos % self.size()) as u32, &mut buf)?;
             }
-            wal_io!("file.sync", file.sync_all())?;
+            sync_file(&file, segno >= self.manifest.snapshot.next_segno)?;
         }
         wal_io!(
             "directory.sync",

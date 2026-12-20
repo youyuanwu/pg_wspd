@@ -290,6 +290,15 @@ The prototype syncs individual undo records and scans all retained images
 on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
 exercise process death and interrupted rollback, not hardware power loss.
 
+For live writes, the service uses `fdatasync` for undo slots within the
+allocated journal and segments already in the published inventory. This
+persists data and the mappings needed to read it, including newly written
+sparse blocks. Recovery does not depend on inode timestamps. The service
+still uses `fsync` on undo creation and growth, on each new segment's
+first barrier, on restored segment data and on directories. The
+[matched comparison](../benchmarks.md#data-sync-for-existing-files)
+changes the sync method, not the number or order of barriers.
+
 ### Alternating manifest slots
 
 `WSPDSEG4` requires a fresh disposable cluster and an empty target.

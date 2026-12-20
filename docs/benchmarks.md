@@ -341,3 +341,33 @@ issued 3,072 slot `fdatasync` calls, each followed by a publication record
 `fdatasync`. Each slot was used 1,536 times. The measured window contained
 no store renames. The `manifest.slot_sync` and `manifest.seal_sync` spans
 inside `wal.publish_manifest` distinguish the two barriers in OTLP traces.
+
+### Data sync for existing files
+
+Three alternating `diagnose` pairs compared `a8a381b` with
+[`fdatasync` for existing segments and allocated undo slots](architecture/wal-storage.md#crash-safe-offset-writes).
+Only the release service binary differed. The SDK was disabled. Each fresh
+cluster ran 128 warmup and 3,072 measured single-client inserts, producing
+302,643 measured WAL bytes and 3,072 snapshot advances. All 18,432 measured
+transactions and six restart checks passed.
+
+| Median per run | Full sync | Data sync |
+| --- | ---: | ---: |
+| TPS | 103.66 | 123.37 |
+| Transaction p50 (ms) | 9.70 | 7.63 |
+| Transaction p95 (ms) | 11.82 | 9.69 |
+| Transaction p99 (ms) | 13.84 | 10.81 |
+| Mean WAL write (ms) | 3.63 | 2.11 |
+| Mean WAL flush (ms) | 5.89 | 5.88 |
+| Server CPU (s) | 2.31 | 2.12 |
+
+Median TPS rose **19.0%** (paired gains 18.1-19.0%). Mean WAL write
+time fell 42.0%; mean flush time barely changed. This comparison changed
+both file types together and does not isolate their individual effects.
+
+Separate `strace` runs confirmed the same 15,397 store syncs in the same
+path order. The 3,109 undo and 3,072 segment syncs switched to `fdatasync`.
+The 3,072 WAL directory `fsync` calls and 6,144 manifest slot and publication
+record `fdatasync` calls were unchanged. Separate lifecycle traces confirmed
+full syncs on segment creation and undo growth, including reallocation after
+rollback. These checks do not establish hardware power-loss durability.

@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-use super::{SegmentStore, StoreConfig, corrupt, open_file, read_exact, reserve};
+use super::{SegmentStore, StoreConfig, corrupt, open_file, read_exact, reserve, sync_file};
 use crate::remove_if_present;
 
 const HEADER: usize = 44;
@@ -52,7 +52,8 @@ impl SegmentStore {
             .checked_mul(stride(config))
             .ok_or_else(|| corrupt("WAL undo offset overflow"))?;
         let file = self.undo_file()?;
-        if offset == file.metadata()?.len() {
+        let extend = offset == file.metadata()?.len();
+        if extend {
             if offset / 2 >= config.capacity_bytes / self.size() * self.size() {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
@@ -72,7 +73,7 @@ impl SegmentStore {
         bytes.resize(HEADER + self.unit() as usize, 0);
         bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
         wal_io!("file.write", file.write_all_at(&bytes, offset))?;
-        wal_io!("file.sync", file.sync_all())?;
+        sync_file(&file, extend)?;
         self.undo_slots += 1;
         Ok(())
     }
