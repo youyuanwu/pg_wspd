@@ -6,6 +6,42 @@ Checked items have test coverage. Source links identify PG19 integration points,
 an exhaustive call-site audit.
 Recheck them when updating the PostgreSQL pin.
 
+## Next steps for the external primary
+
+Keep external WAL test-only until the production activation decision.
+
+### Phase 5e: finish functional validation
+
+Complete the remaining [primary acceptance checks](#required-before-enabling-the-first-external-primary)
+in this order:
+
+1. **Ownership fencing.** Start a competing postmaster while the current
+   owner commits rows. Reject copied data directories and stale generations
+   without disrupting the writer. Interrupt ownership transfer, restart
+   after a postmaster crash and verify that only the new generation can write.
+2. **Native WAL access audit.** Trace segment opens, reads, writes, syncs
+   and directory scans in the [PG19 access inventory](architecture/wal-access-paths.md).
+   Each reachable path must use the provider or fail before touching local
+   segments. Verify normal operation, checkpoints, shutdown and crash recovery
+   with no local WAL segments.
+
+### Phase 6: validate durability and performance
+
+- [ ] **Review [critical-section safety](architecture/wal-storage.md#critical-sections-and-failures).**
+  Check allocation, IPC waits, interrupt handling and Rust error paths while
+  holding `WALWriteLock`. Verify that ambiguous I/O fences the generation.
+- [ ] **Validate power-loss durability.** Interrupt power around data sync,
+  manifest publication and barrier acknowledgement on the target storage.
+  Compare recovered transactions with a separately persisted client log.
+  Process-kill tests alone do not establish this guarantee.
+- [ ] **Benchmark native and external WAL** with the same workload and
+  durability settings. Compare commit latency, throughput, WAL lock waits,
+  IPC and flush costs, and recovery time.
+- [ ] **Decide whether to enable production activation.** Review the
+  acceptance results, durability evidence, benchmarks and unresolved risks,
+  including the [end-of-recovery crash window](#end-of-recovery-crash-window).
+  Record the decision and any blockers before changing the installed extension.
+
 ## Managed service supervision
 
 - [ ] Verify [child-exit dispatch](architecture/postgresql-wal-api.md#postmaster-child-hooks)
