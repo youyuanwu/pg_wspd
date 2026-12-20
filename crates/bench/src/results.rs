@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::Path,
@@ -148,6 +148,54 @@ pub fn latency(dir: &Path, clients: usize, total: usize) -> Result<Latency> {
         return Err("expected one raw transaction log".into());
     };
     parse_samples(&fs::read_to_string(path)?, clients, total)
+}
+
+pub fn wait_samples(
+    log: &str,
+    clients: usize,
+    start_us: u64,
+    end_us: u64,
+) -> Result<BTreeMap<String, usize>> {
+    let mut backends = BTreeSet::new();
+    let mut samples = BTreeMap::new();
+    let mut first = end_us;
+    let mut last = start_us;
+    for line in log.lines().filter(|line| !line.is_empty()) {
+        let mut fields = line.split('|');
+        let (Some(time), Some(pid), Some(class), Some(event), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(format!("invalid pg_stat_activity sample: {line}").into());
+        };
+        let time = time.parse::<u64>()?;
+        // pgbench can exit before the last server process disconnects.
+        if time > end_us {
+            continue;
+        }
+        if time < last {
+            return Err(format!("unexpected wait sample timestamp: {time}").into());
+        }
+        first = first.min(time);
+        last = time;
+        backends.insert(pid.parse::<u32>()?);
+        let key = match (class, event) {
+            ("", "") => "no_wait".to_owned(),
+            ("", _) | (_, "") => return Err(format!("incomplete wait event: {line}").into()),
+            _ => format!("{class}/{event}"),
+        };
+        *samples.entry(key).or_default() += 1;
+    }
+    if backends.len() != clients {
+        return Err(format!("sampled {} of {clients} pgbench backends", backends.len()).into());
+    }
+    if last <= first || last - first < (end_us - start_us) * 9 / 10 {
+        return Err("wait samples cover less than 90% of the pgbench window".into());
+    }
+    Ok(samples)
 }
 
 fn parse_samples(log: &str, clients: usize, total: usize) -> Result<Latency> {
@@ -334,6 +382,18 @@ impl Cpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_samples_separate_lock_and_io_and_reject_partial_windows() {
+        let log = "101|42|LWLock|WALWrite\n101|43|IO|WalWrite\n\n199|42||\n199|43|Extension|Extension\n201|43||\n";
+        let counts = wait_samples(log, 2, 100, 200).unwrap();
+        assert_eq!(counts["LWLock/WALWrite"], 1);
+        assert_eq!(counts["IO/WalWrite"], 1);
+        assert_eq!(counts["no_wait"], 1);
+        assert!(wait_samples(log, 3, 100, 200).is_err());
+        assert!(wait_samples(log, 2, 100, 300).is_err());
+        assert!(wait_samples("101|42||\npsql: error", 1, 100, 200).is_err());
+    }
 
     #[test]
     fn rejects_partial_or_failed_work() {

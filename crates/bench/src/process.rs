@@ -66,11 +66,16 @@ impl Processes {
                     .open(out.with_extension("err"))?,
             )
             .spawn()?;
-        let mut run = Running {
+        let run = Running {
             child,
             file,
             postgres: false,
         };
+        self.wait(run, cmd, &out.with_extension("err"))?;
+        Ok(fs::read_to_string(out)?.trim().to_owned())
+    }
+
+    pub fn wait(&self, mut run: Running, cmd: impl std::fmt::Debug, log: &Path) -> Result<()> {
         let start = Instant::now();
         let status = loop {
             self.check()?;
@@ -83,13 +88,9 @@ impl Processes {
             thread::sleep(Duration::from_millis(2));
         };
         if !status.success() {
-            return Err(format!(
-                "{cmd:?}: {status}; see {}",
-                out.with_extension("err").display()
-            )
-            .into());
+            return Err(format!("{cmd:?}: {status}; see {}", log.display()).into());
         }
-        Ok(fs::read_to_string(out)?.trim().to_owned())
+        Ok(())
     }
 }
 

@@ -29,6 +29,12 @@ struct Args {
     pg_bin: PathBuf,
     #[arg(long, default_value = "target/wal-bench")]
     root: PathBuf,
+    /// Group only: wait before collecting more commits (commit_siblings=0).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=100000))]
+    commit_delay_us: Option<u32>,
+    /// Group only: sample pgbench backends with pg_stat_activity.
+    #[arg(long)]
+    sample_waits: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum, Serialize)]
@@ -38,6 +44,14 @@ enum Profile {
     Compare,
     /// One release POSIX insert case. Only this profile forwards OTLP settings.
     Diagnose,
+    /// Release POSIX inserts with 1, 2 and 4 clients.
+    Group,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Group {
+    commit_delay_us: u32,
+    sample_waits: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -63,6 +77,8 @@ struct Case {
     repetition: usize,
     transactions: usize,
     warmup: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<Group>,
 }
 
 impl Case {
@@ -161,6 +177,8 @@ struct Measurement {
     before: Counters,
     after: Counters,
     verified: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_samples: Option<BTreeMap<String, usize>>,
 }
 
 fn measure(
@@ -170,7 +188,7 @@ fn measure(
     processes: &Processes,
     otel: &BTreeMap<String, String>,
 ) -> Result<Measurement> {
-    let mut f = Fixture::create(dir, case.mode, bin, processes, otel)?;
+    let mut f = Fixture::create(dir, case, bin, processes, otel)?;
     case.prepare(&f)?;
     case.run(&f, true)?;
     // Warm catalog lookups (especially adapter_stats) before the FPI boundary.
@@ -178,6 +196,11 @@ fn measure(
     f.sql("CHECKPOINT")?;
     let before = Counters::read(&f)?;
     let start_cpu = Cpu::read(&f, None)?;
+    let sampler = if case.group.is_some_and(|group| group.sample_waits) {
+        Some(f.sample_waits()?)
+    } else {
+        None
+    };
     let pgbench_start_unix_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_nanos()
@@ -189,6 +212,17 @@ fn measure(
         .duration_since(UNIX_EPOCH)?
         .as_nanos()
         .try_into()?;
+    let wait_samples = if let Some(sampler) = sampler {
+        processes.wait(sampler, "wait sampler", &dir.join("waits.log"))?;
+        Some(results::wait_samples(
+            &fs::read_to_string(dir.join("waits.log"))?,
+            case.clients,
+            pgbench_start_unix_ns / 1000,
+            pgbench_end_unix_ns / 1000,
+        )?)
+    } else {
+        None
+    };
     let (postgres_cpu_s, service_cpu_s) = Cpu::read(&f, Some(&start_cpu))?.seconds(&start_cpu)?;
     let after = Counters::read(&f)?;
     let wal_delta = after.delta(&before)?;
@@ -215,6 +249,7 @@ fn measure(
         before,
         after,
         verified,
+        wait_samples,
     })
 }
 
@@ -273,6 +308,13 @@ fn diagnostic_env() -> Result<BTreeMap<String, String>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.profile != Profile::Group && (args.sample_waits || args.commit_delay_us.is_some()) {
+        return Err("--sample-waits and --commit-delay-us require the group profile".into());
+    }
+    let group = (args.profile == Profile::Group).then_some(Group {
+        commit_delay_us: args.commit_delay_us.unwrap_or(0),
+        sample_waits: args.sample_waits,
+    });
     let processes = Processes::new()?;
     let bin = args.pg_bin.canonicalize()?;
     let exe = env::current_exe()?;
@@ -283,18 +325,22 @@ fn main() -> Result<()> {
     let mut otel = BTreeMap::new();
     let (clients, repetitions, transactions, warmup): (&[usize], _, _, _) = match args.profile {
         Profile::Smoke => (&[1, 4], 1, 16, 4),
-        Profile::Compare | Profile::Diagnose => {
+        Profile::Compare | Profile::Diagnose | Profile::Group => {
             if cfg!(debug_assertions)
                 || configure.contains("--enable-cassert")
                 || !flags.split_whitespace().any(|s| matches!(s, "-O2" | "-O3"))
             {
-                return Err("compare and diagnose require optimized Rust and PostgreSQL builds; run just bench-init first".into());
+                return Err("compare, diagnose and group require optimized Rust and PostgreSQL builds; run just bench-init first".into());
             }
-            if args.profile == Profile::Diagnose {
+            if args.profile != Profile::Compare {
                 modes = vec![Mode::PosixService];
                 workloads = &[Workload::Insert];
-                otel = diagnostic_env()?;
-                (&[1], 1, 3072, 128)
+                if args.profile == Profile::Diagnose {
+                    otel = diagnostic_env()?;
+                    (&[1], 1, 3072, 128)
+                } else {
+                    (&[1, 2, 4], 1, 3072, 128)
+                }
             } else {
                 (&[1, 2, 4], 3, 3072, 128)
             }
@@ -324,7 +370,7 @@ fn main() -> Result<()> {
     for name in ["postgres", "pgbench", "initdb", "psql"] {
         hashes.arg(bin.join(name));
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "service_otel": otel,
         "profile": args.profile, "transactions": transactions, "warmup": warmup,
         "clients": clients, "repetitions": repetitions, "seeds": [41,42],
@@ -339,6 +385,9 @@ fn main() -> Result<()> {
         "cpus": output(Command::new("lscpu").arg("-J"))?.parse::<serde_json::Value>()?,
         "affinity": fs::read_to_string("/proc/self/status")?.lines().find_map(|s| s.strip_prefix("Cpus_allowed_list:")),
     });
+    if let Some(group) = group {
+        manifest["group"] = json!(group);
+    }
     fs::write(
         run.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
@@ -361,6 +410,7 @@ fn main() -> Result<()> {
                         repetition,
                         transactions,
                         warmup,
+                        group,
                     };
                     println!("{index:02}: {}", serde_json::to_string(&case)?);
                     fs::write(dir.join("case.json"), serde_json::to_vec_pretty(&case)?)?;

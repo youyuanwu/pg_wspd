@@ -44,9 +44,10 @@ target/release/pg_wspd_bench compare --pg-bin .pgrx/bench/bin --root /path/to/di
 | `smoke` | 1, 4 | 4 | 16 | 1 | 12 |
 | `compare` | 1, 2, 4 | 128 | 3,072 | 3 | 54 |
 | `diagnose` | 1 | 128 | 3,072 | 1 | 1 (POSIX insert only) |
+| [`group`](#group-commit-and-wal-lock-waits) | 1, 2, 4 | 128 | 3,072 | 1 | 3 (POSIX inserts only) |
 
 Counts are **total transactions**, divided evenly among clients. Smoke
-numbers are not performance results. Comparison requires a release runner
+numbers are not performance results. All other profiles require a release runner
 and optimized, assertion-free PostgreSQL. Run on an idle host; the runner
 records inherited CPU affinity but does not isolate cores or drop caches.
 
@@ -110,6 +111,159 @@ enabled. Write and fsync milliseconds are cumulative PostgreSQL-side times,
 including external callback waits. `tx_per_fsync` is a ratio, not a direct
 group-commit count. These counters do not isolate lock waits, IPC round
 trips or device syncs. This experiment does not establish power-loss safety.
+
+## WSPDSEG5 comparison: 2026-12-20
+
+The **POSIX service reached 19.0-23.3% of native TPS** across the six
+workload/client combinations, up from 13.0-14.7% in the
+[WSPDSEG4 comparison](#wspdseg4-comparison-2026-12-20). External throughput
+was **1.41-1.78 times** that run and **3.44-4.00 times** the
+[original baseline](#optimized-baseline-2026-12-20). The pass-through
+adapter delivered 96.6-102.4% of native TPS.
+
+`just bench-compare` ran without telemetry from clean commit `1659225`
+(`run-dUuLqn`) on the same two-vCPU ARM host and ext4 disk. The PostgreSQL
+fork and tool hashes matched both earlier matrices. The runner, adapter
+and service changed. All 54 cases passed with 165,888 measured transactions,
+zero failures, no full WAL buffers and matching workload verification
+results across all three matrices. The external cases advanced the durable
+snapshot 46,043 times during measurement.
+
+Values are medians of three runs except the observed TPS range. Latencies
+are whole transactions in ms. CPU is total server CPU seconds per 3,072
+measured transactions, including the service where applicable.
+
+| Workload | Clients | Mode | TPS | TPS range | p50 | p95 | p99 | CPU s | Checkpoint ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| insert | 1 | native | 903.7 | 878.7-920.7 | 1.05 | 1.30 | 2.06 | 0.40 | 25.2 |
+| insert | 1 | native-adapter | 872.9 | 852.7-900.9 | 1.10 | 1.34 | 2.06 | 0.41 | 21.9 |
+| insert | 1 | posix-service | 210.9 | 205.5-215.0 | 4.57 | 5.70 | 7.59 | 1.86 | 28.0 |
+| insert | 2 | native | 927.8 | 924.9-954.1 | 2.09 | 2.51 | 4.05 | 0.51 | 24.0 |
+| insert | 2 | native-adapter | 914.9 | 909.6-928.5 | 2.12 | 2.54 | 4.03 | 0.53 | 21.9 |
+| insert | 2 | posix-service | 211.9 | 211.7-213.6 | 9.15 | 11.53 | 13.47 | 2.03 | 27.8 |
+| insert | 4 | native | 1818.7 | 1792.0-1872.7 | 2.12 | 2.52 | 3.49 | 0.38 | 22.6 |
+| insert | 4 | native-adapter | 1786.2 | 1773.0-1798.5 | 2.15 | 2.60 | 4.06 | 0.41 | 22.6 |
+| insert | 4 | posix-service | 421.5 | 421.4-423.2 | 9.17 | 11.56 | 13.25 | 1.21 | 27.5 |
+| update | 1 | native | 678.1 | 674.8-691.5 | 1.38 | 1.73 | 2.52 | 0.80 | 135.0 |
+| update | 1 | native-adapter | 694.3 | 690.3-703.7 | 1.38 | 1.71 | 2.24 | 0.80 | 132.3 |
+| update | 1 | posix-service | 152.9 | 152.0-154.3 | 6.16 | 8.64 | 10.98 | 2.49 | 145.1 |
+| update | 2 | native | 823.8 | 802.3-827.5 | 2.29 | 2.86 | 4.64 | 0.85 | 132.6 |
+| update | 2 | native-adapter | 815.6 | 809.3-828.2 | 2.33 | 2.87 | 3.95 | 0.87 | 131.5 |
+| update | 2 | posix-service | 156.7 | 155.4-157.4 | 12.53 | 16.59 | 19.52 | 2.60 | 145.2 |
+| update | 4 | native | 1493.7 | 1489.1-1542.4 | 2.45 | 3.02 | 4.66 | 0.76 | 134.6 |
+| update | 4 | native-adapter | 1507.8 | 1491.9-1515.3 | 2.43 | 3.03 | 4.61 | 0.75 | 131.0 |
+| update | 4 | posix-service | 286.8 | 284.5-288.9 | 13.90 | 17.53 | 19.67 | 1.70 | 145.8 |
+
+### Remaining costs
+
+- **Two clients still barely improve throughput.** Median insert latency
+  doubled from 4.57 to 9.15 ms while TPS rose from 210.9 to 211.9. Both
+  workloads still averaged about one transaction per PostgreSQL WAL fsync
+  at two clients and two at four. This ratio alone does not establish
+  `WALWriteLock` wait time or actual group sizes. The [group commit
+  experiment](#group-commit-and-wal-lock-waits) varies the collection delay
+  and separately samples waiting backends.
+- **Flush remains the larger WAL cost.** Median per-run mean write/flush
+  times were 1.19/3.46 ms for one-client inserts and 1.54/5.38 ms for
+  four-client updates. The latter still needed 1,538 WAL fsyncs, the same
+  median as before, while transaction p99 fell from 28.90 to 19.67 ms.
+  PostgreSQL timings include IPC and do not isolate the device.
+- **Clean restart** fell from 2.31-2.33 s to 142-164 ms across external
+  case medians, versus 31-41 ms natively. All 18 external restarts used
+  260 read batches; median pin-to-resume time fell from 2.21 s to 46 ms.
+  The service stayed up. This is not crash redo.
+
+The matrices ran separately on a shared host. Native median TPS changed
+by -4.9% to +2.5% from WSPDSEG4. See the paired experiments for
+[recovery batching](#batched-recovery-reads), [IPC wakeups](#targeted-ipc-wakeups),
+[undo batching](#batched-undo-synchronization) and
+[directory syncs](#sync-the-wal-directory-only-for-new-segments).
+
+## Group commit and WAL lock waits
+
+**With two or four insert clients, PostgreSQL can cover nearly twice as
+many transactions per WAL flush by waiting briefly before the write.**
+With one client there is nobody to join the flush, and delay hurts.
+The ordinary benchmark profiles and PostgreSQL defaults are unchanged.
+
+```sh
+just bench-release-build
+bench=target/release/pg_wspd_bench
+for us in 0 200 200 0 0 200; do
+    "$bench" group --pg-bin .pgrx/bench/bin --commit-delay-us "$us" || exit 1
+done
+for us in 200 0; do
+    "$bench" group --pg-bin .pgrx/bench/bin --commit-delay-us "$us" --sample-waits || exit 1
+done
+```
+
+`group` runs the same fixed-work POSIX inserts with `commit_siblings=0`
+in both arms. Otherwise PostgreSQL's default threshold of five other active
+transactions would prevent the delay in this workload. `--commit-delay-us`
+defaults to zero. The runner verifies both settings and records the group
+options in the manifest and cases. Compare runs separately by setting;
+do not pool sampled and unsampled measurements.
+
+### Three alternating pairs without sampling
+
+All 18 timed cases and six separate sampled cases used identical release
+binaries. All 73,728 transactions and restart checks passed. The table
+shows medians of three **unsampled** runs per setting. Latencies cover
+whole transactions. CPU is combined server seconds per 3,072 inserts.
+
+| Clients | Delay (us) | TPS | WAL fsyncs | Tx/fsync | p50 (ms) | p99 (ms) | CPU (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 208.6 | 3,072 | 1.00 | 4.625 | 7.687 | 1.84 |
+| 1 | 200 | 202.0 | 3,072 | 1.00 | 4.780 | 7.860 | 1.86 |
+| 2 | 0 | 211.5 | 3,063 | 1.00 | 9.043 | 13.068 | 2.02 |
+| 2 | 200 | 392.9 | 1,539 | 2.00 | 4.885 | 8.441 | 1.12 |
+| 4 | 0 | 422.4 | 1,534 | 2.00 | 9.104 | 13.714 | 1.18 |
+| 4 | 200 | 768.4 | 772 | 3.98 | 4.928 | 8.436 | 0.70 |
+
+Median TPS rose **85.8% at two clients** and **81.9% at four**, but fell
+**3.2% at one**. Each pair agreed on direction. At two clients the median
+per-run mean WAL flush barely changed (3.49 vs 3.47 ms). The gain came
+with fewer barriers, not faster individual flushes. Some runs recorded
+four full-page images instead of one (327,366 vs 302,643 WAL bytes).
+No run reported full WAL buffers. This tests one delay on a shared host,
+not an optimal setting or a recommendation to delay every commit.
+
+### Separate wait samples
+
+`--sample-waits` runs a [psql observer](../crates/bench/src/waits.sql)
+using `pg_stat_activity` and `\watch` at a requested 2 ms interval. It
+waits for the first worker INSERT, skipping pgbench's setup connection,
+and stops once the clients disconnect. `waits.log` contains Unix time
+in microseconds, PID, wait class and event separated by `|`. Each
+`result.json` reports counts by `class/event`, including `no_wait`.
+The runner excludes observations after pgbench exits and requires all
+client PIDs and a sample span covering at least 90% of the pgbench window.
+
+Percentages below are shares of **backend observations**, not exact wait
+durations or lock acquisition counts. `Extension/Extension` includes waiting
+for the external service to do storage work, not just IPC transport.
+
+| Clients | Delay (us) | LWLock/WALWrite | Extension/Extension | Timeout/CommitDelay |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 0.0% | 94.3% | 0.0% |
+| 1 | 200 | 0.0% | 92.5% | 3.0% |
+| 2 | 0 | 48.4% | 48.4% | 0.0% |
+| 2 | 200 | 48.7% | 46.2% | 2.1% |
+| 4 | 0 | 73.5% | 24.6% | 0.0% |
+| 4 | 200 | 73.2% | 23.0% | 1.1% |
+
+Without delay, 94.4% of complete two-client snapshots and 94.9% of
+complete four-client snapshots showed one backend in the extension and
+all others waiting on `WALWriteLock`. In [PG19's `XLogFlush`](../postgres/src/backend/access/transam/xlog.c),
+the leader normally selects the insertion position before taking the lock.
+A delay lets it recheck that position before writing. Followers can then
+find their WAL already flushed when the lock is released. This explains
+why the lock-wait **share** can stay high while throughput improves.
+
+The observer's PostgreSQL backend counts toward server CPU; its `psql`
+process does not. Sampled runs used 0.64-2.68 more server CPU seconds
+than the corresponding unsampled medians. Sampled TPS differed by
+-4.7% to +0.1%. These single runs are diagnostic only.
 
 ## WSPDSEG4 comparison: 2026-12-20
 

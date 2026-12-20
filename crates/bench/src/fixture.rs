@@ -13,7 +13,7 @@ use pg_wspd_protocol::{
 };
 
 use crate::{
-    Mode, Result,
+    Case, Mode, Result,
     process::{Processes, Running},
 };
 
@@ -82,11 +82,12 @@ pub struct Fixture<'a> {
 impl<'a> Fixture<'a> {
     pub fn create(
         dir: &'a Path,
-        mode: Mode,
+        case: Case,
         bin: &'a Path,
         processes: &'a Processes,
         otel: &BTreeMap<String, String>,
     ) -> Result<Self> {
+        let mode = case.mode;
         let library = std::env::current_exe()?.with_file_name("libpg_wspd.so");
         let mut f = Self {
             dir,
@@ -110,6 +111,12 @@ impl<'a> Fixture<'a> {
         ]);
         processes.run(&mut init, &dir.join("initdb.out"))?;
         let mut config = format!("{SETTINGS}unix_socket_directories = '{}'\n", dir.display());
+        if let Some(group) = case.group {
+            config.push_str(&format!(
+                "commit_delay = {}\ncommit_siblings = 0\n",
+                group.commit_delay_us
+            ));
+        }
         if mode != Mode::Native {
             config.push_str(&format!(
                 "shared_preload_libraries = '{}'\n",
@@ -151,6 +158,14 @@ impl<'a> Fixture<'a> {
         fs::write(dir.join("postgresql.conf"), &config)?;
         fs::write(dir.join("data/postgresql.conf"), config)?;
         f.start()?;
+        if let Some(group) = case.group {
+            let settings = f.sql(
+                "SELECT current_setting('commit_delay'), current_setting('commit_siblings')",
+            )?;
+            if settings != format!("{}|0", group.commit_delay_us) {
+                return Err(format!("unexpected group commit settings: {settings}").into());
+            }
+        }
         if mode == Mode::NativeAdapter {
             f.sql(&format!(
                 "CREATE FUNCTION adapter_stats() RETURNS TABLE
@@ -278,6 +293,16 @@ impl<'a> Fixture<'a> {
     pub fn pgbench(&self, args: &[&str], name: &str) -> Result<String> {
         self.processes
             .run(self.command("pgbench").args(args), &self.dir.join(name))
+    }
+
+    pub fn sample_waits(&self) -> Result<Running> {
+        fs::write(self.dir.join("waits.sql"), include_str!("waits.sql"))?;
+        self.processes.start(
+            self.command("psql")
+                .args(["-XqAt", "-v", "ON_ERROR_STOP=1", "-f", "waits.sql"]),
+            &self.dir.join("waits.log"),
+            false,
+        )
     }
 
     pub fn pids(&self) -> (u32, Option<u32>) {

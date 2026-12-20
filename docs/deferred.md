@@ -30,13 +30,10 @@ do not establish power-loss durability or authorize production use.
   durability settings. Compare commit latency, throughput, WAL lock waits,
   IPC and flush costs, and recovery time. The [fixed-work runner](benchmarks.md)
   measures whole transactions, WAL I/O, CPU and clean restart. See the
-  [WSPDSEG4 comparison](benchmarks.md#wspdseg4-comparison-2026-12-20),
-  [batched recovery reads](benchmarks.md#batched-recovery-reads),
-  [targeted IPC wakeups](benchmarks.md#targeted-ipc-wakeups),
-  [batched undo synchronization](benchmarks.md#batched-undo-synchronization),
-  [scoped WAL directory syncs](benchmarks.md#sync-the-wal-directory-only-for-new-segments)
+  [WSPDSEG5 comparison](benchmarks.md#wspdseg5-comparison-2026-12-20),
+  [group commit and sampled WAL lock waits](benchmarks.md#group-commit-and-wal-lock-waits)
   and [original service-side sync breakdown](benchmarks.md#single-client-trace-results).
-  Add commit-only, lock, isolated IPC and crash-redo measurements.
+  Add commit-only latency, exact lock wait times, isolated IPC and crash-redo measurements.
 - [ ] **Decide whether to enable production activation.** Review the
   acceptance results, durability evidence, benchmarks and unresolved risks,
   including any changes to [startup WAL ordering](#end-of-recovery-crash-window).
