@@ -479,15 +479,15 @@ fn check_owner_start(pg: &Postgres<'_>, cmd: &mut Command, expected: Option<&str
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Owner {
+    pending: bool,
+    binding: Binding,
+}
+
 #[test]
 #[ignore = "requires the PG19 postmaster import adapter; run just recovery-test"]
 fn postmaster_import() {
-    #[derive(serde::Deserialize)]
-    struct Owner {
-        pending: bool,
-        binding: Binding,
-    }
-
     let root = Fixture::new();
     let path = root.path();
     init_bootstrap(path, 1);

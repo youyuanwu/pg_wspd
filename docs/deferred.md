@@ -2,28 +2,17 @@
 
 This checklist tracks the safety checks for the [first external primary](design.md#initial-scope)
 and acceptance criteria for [later WAL access paths](architecture/wal-access-paths.md#later-increments).
-Checked items have test coverage. Source links identify PG19 integration points, not
-an exhaustive call-site audit.
-Recheck them when updating the PostgreSQL pin.
+Checked items have test coverage. The [backend access audit](architecture/wal-access-paths.md#pg19-backend-access-audit)
+covers the supported primary profile, not arbitrary extension file access.
+Repeat the audit when updating the PostgreSQL pin.
 
 ## Next steps for the external primary
 
 Keep external WAL test-only until the production activation decision.
 
-### Phase 5e: finish functional validation
-
-Complete the remaining [primary acceptance checks](#required-before-enabling-the-first-external-primary)
-in this order:
-
-1. **Ownership fencing.** Start a competing postmaster while the current
-   owner commits rows. Reject copied data directories and stale generations
-   without disrupting the writer. Interrupt ownership transfer, restart
-   after a postmaster crash and verify that only the new generation can write.
-2. **Native WAL access audit.** Trace segment opens, reads, writes, syncs
-   and directory scans in the [PG19 access inventory](architecture/wal-access-paths.md).
-   Each reachable path must use the provider or fail before touching local
-   segments. Verify normal operation, checkpoints, shutdown and crash recovery
-   with no local WAL segments.
+Phase 5e functional validation is complete for the disposable test adapter.
+The [primary acceptance checks](#required-before-enabling-the-first-external-primary)
+do not establish power-loss durability or authorize production use.
 
 ### Phase 6: validate durability and performance
 
@@ -103,7 +92,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   retirement and activation. Verify local WAL survives until the external
   copy is durable and verified. Only a matching pending transition can
   continue; native builds and mutating tools must refuse pending clusters.
-- [ ] Audit backend segment opens, reads, writes, syncs and directory scans.
+- [x] [Audit backend segment opens, reads, writes, syncs and directory scans](architecture/wal-access-paths.md#pg19-backend-access-audit).
   Route every path reachable in the supported configuration through the
   provider or reject the operation before it touches local segments.
   Test with no local segments during normal operation, checkpoint, shutdown
@@ -134,7 +123,7 @@ staging snapshot or restoring local segments is not an intermediate step.
   and lose the IPC reply after a committed retirement. Verify fencing and
   successful replay with the durable bound. If recycling is added, verify
   it exposes no prior bytes.
-- [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
+- [x] Verify [ownership fencing](architecture/recovery.md#active-ownership-fencing)
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must
   not disrupt the current writer.

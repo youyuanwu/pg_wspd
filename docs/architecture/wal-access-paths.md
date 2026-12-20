@@ -30,6 +30,33 @@ in addition to the [page and batch dispatch](postgresql-wal-api.md#external-disp
   and prepared-transaction paths at admission **and** at runtime entry.
   `pg_ls_waldir()` continues to describe the local directory only.
 
+### PG19 backend access audit
+
+Audited at PostgreSQL pin `00883d8` for the [external primary profile](../design.md#external-mode-admission).
+The boundary is native segment retirement, not provider registration.
+
+| Path | Why it cannot use a local segment after retirement |
+| --- | --- |
+| Bootstrap | The [postmaster](../../crates/core/src/bootstrap.rs) uses `Source::open` and `WalStorageBootstrapEnd` for native import. Active restart goes directly to `Client::restart`; Retiring retries check only inventoried survivors before activation. |
+| Directory scans and crash sync | [Binding checks](../../crates/protocol/src/external/reservation.rs) and [`WalStorageExternalStart`](../../postgres/src/backend/access/transam/walexternal.c) check local inventory before [startup](../../postgres/src/backend/access/transam/xlog.c) skips `RemoveTempXlogFiles`. `ValidateXLOGDirectoryStructure` and [`SyncDataDirectory`](../../postgres/src/backend/storage/file/fd.c) still visit the local scaffolding. |
+| Checkpoint read, redo and final page | [`XLogPageRead`](../../postgres/src/backend/access/transam/xlogrecovery.c) returns through `WalStorageExternalRead` before descriptor selection, read-ahead or native reads. `XLogFileRead` also requires local mode. Archive recovery and timeline changes are excluded. |
+| Write, switch, flush and close | [`XLogWrite`](../../postgres/src/backend/access/transam/xlog.c) tracks the segment number without opening a file. [Batch dispatch](../../postgres/src/backend/access/transam/walstorage.c) returns before native write and flush callbacks, including flush-only and segment-end barriers. `openLogFile` stays invalid, so neither background close nor a sync-method change can sync a file. |
+| Checkpoint and shutdown | `PreallocXlogFiles` returns early. `XLogGetOldestSegno` and `RemoveOldXlogFiles` use the service before any local scan. Restartpoints defer removal. Backup history cleanup requires a backup, and timeline copy and rename require archive recovery. |
+| Other readers and writers | [Consumer refusals](#unsupported-consumers) cover generic readers. Admission excludes the archiver, summarizer, WAL sender, receiver, and base backup paths, including receiver writes outside `XLogWrite`. |
+
+`just recovery-test` runs [`no_native_segment_access_after_cutover`](../../crates/io/tests/service/failures.rs).
+It denies all access to `pg_wal` during commits, a switch, checkpoint and
+shutdown, and permits read-only inventory during crash and clean startup.
+The explicit `pg_ls_waldir()` failure checks that permissions take effect.
+
+To repeat the syscall audit, run that single ignored test under
+`strace -f -y -s 0 -e trace=%file,%desc` with the recovery-test build.
+Start checking at the rename of `global/pg_wal.retired.next` to
+`global/pg_wal.retired`. Include **failed** path lookups and decoded file
+descriptors. The trace showed no local segment, `.partial` or `xlogtemp.`
+access after retirement. Segment reads, writes and syncs were in the
+service's `target/images/pg_wal`, not `data/pg_wal`.
+
 ### Unsupported consumers
 
 The [cutover tests](../../crates/io/tests/service/recovery.rs) exercise the

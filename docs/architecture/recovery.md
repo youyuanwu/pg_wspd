@@ -238,6 +238,22 @@ requires a new postmaster. The [fixtures](../../crates/io/tests/service/recovery
 exercise both transitions, interrupted unlink and activation, checkpoint
 reclamation of the original segment, crash redo and clean shutdown.
 
+### Active ownership fencing
+
+The [cutover failure tests](../../crates/io/tests/service/failures.rs) run
+competing postmasters while one SQL session keeps committing. A cold copy
+fails the local directory check. Even if the copy presents its own directory
+identity with the current generation and transition, the service rejects
+the claim without changing the owner record or disrupting the writer.
+The original directory also cannot restart from a stale binding.
+
+If publication of the local binding fails, restart must finish the exact
+pending proposal. If the proposed binding reached disk but confirmation
+did not, restart must advance again. After a postmaster kill with the
+service still running, the dead owner's generation cannot attach, and an
+already attached client cannot write after takeover. The replacement
+primary must recover acknowledged rows and commit new ones.
+
 ### Mode separation and bootstrap safeguards
 
 The [mode tests](../../crates/io/tests/service/modes.rs) use the same

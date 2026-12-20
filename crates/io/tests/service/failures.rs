@@ -888,7 +888,199 @@ fn group_commit_and_flush_only_barriers() {
 
 #[test]
 #[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn no_native_segment_access_after_cutover() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let _service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let access =
+        |mode| fs::set_permissions(data.join("pg_wal"), fs::Permissions::from_mode(mode)).unwrap();
+    start(&pg);
+    // Only startup needs to enumerate the local directory. Even a scan
+    // for recyclable segments must not be necessary at a live checkpoint.
+    access(0);
+    let listing = pg
+        .psql()
+        .args(["-c", "SELECT * FROM pg_ls_waldir()"])
+        .output()
+        .unwrap();
+    assert!(!listing.status.success());
+    assert!(String::from_utf8_lossy(&listing.stderr).contains("Permission denied"));
+    seed_commits(&pg);
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+
+    access(0o500);
+    Binding::require_empty(&data).unwrap();
+    let log = path.join("postgres.log");
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    start(&pg);
+    assert!(fs::read_to_string(&log).unwrap()[offset..].contains("redo starts at"));
+    check_acks(&pg);
+    access(0);
+    commit_batch(&pg, 5);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+
+    access(0o500);
+    Binding::require_empty(&data).unwrap();
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    start(&pg);
+    assert!(!fs::read_to_string(&log).unwrap()[offset..].contains("redo starts at"));
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "smart", "stop"]));
+    access(0o700);
+    Binding::require_empty(&data).unwrap();
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn competing_postmasters_and_interrupted_transfer() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let local = data.join(Binding::LOCAL);
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let record = path.join("target/external.owner");
+    let owner = || load_record::<Owner>(&record).unwrap().unwrap();
+    start(&pg);
+    sql(&pg, "CREATE TABLE proof (i int PRIMARY KEY)");
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+    let first = binding();
+
+    // Copy a stopped cluster, keeping the same service but a private socket.
+    let copy = path.join("copy");
+    fs::create_dir(&copy).unwrap();
+    let replica = copy.join("data");
+    run(Command::new("cp").arg("-a").arg(&data).arg(&replica));
+    start(&pg);
+    let active = binding();
+    let server = pinned_server(&pg);
+    let mut observer = Client::connect(&service.ipc, active.identity, server, wait).unwrap();
+    let before = observer.status().unwrap();
+    let saved = fs::read(&record).unwrap();
+    let mut writer = pg.interactive();
+    let mut output = BufReader::new(writer.stdout.take().unwrap());
+    let mut committed = 0;
+    let mut commit = || {
+        committed += 1;
+        writeln!(
+            writer.stdin.as_mut().unwrap(),
+            "INSERT INTO proof VALUES ({committed}); SELECT {committed};"
+        )
+        .unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), committed.to_string());
+    };
+    commit();
+    thread::scope(|scope| {
+        let claims = scope.spawn(|| {
+            let rival = Postgres(&copy);
+            let settings = format!("{SETTINGS} -c unix_socket_directories={}", copy.display());
+            let reject = |error| owner_start(&rival, &settings, "cutover", false, Some(error));
+            reject("does not match guard or PGDATA");
+
+            // Pass the local directory check so the service itself must reject
+            // the competing Start, even with the current generation and token.
+            let dir = fs::metadata(&replica).unwrap();
+            let claim = Binding {
+                device: dir.dev(),
+                inode: dir.ino(),
+                ..active
+            };
+            publish_record(&replica.join(Binding::LOCAL), &claim).unwrap();
+            reject("stale or mismatched WAL binding");
+        });
+        while !claims.is_finished() {
+            commit();
+            thread::sleep(Duration::from_millis(5));
+        }
+        claims.join().unwrap();
+    });
+    commit();
+    assert!(writer.wait().unwrap().success());
+    assert!(committed > 2, "no commits during competing starts");
+    assert_eq!(binding(), active);
+    assert_eq!(fs::read(&record).unwrap(), saved);
+    assert!(observer.status().unwrap().through > before.through);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+
+    publish_record(&local, &first).unwrap();
+    owner_start(
+        &pg,
+        SETTINGS,
+        "cutover",
+        false,
+        Some("stale or mismatched WAL binding"),
+    );
+    assert_eq!(fs::read(&record).unwrap(), saved);
+    publish_record(&local, &active).unwrap();
+    let interrupt = || {
+        let previous = binding();
+        let blocker = local.with_added_extension("next");
+        fs::create_dir(&blocker).unwrap();
+        owner_start(
+            &pg,
+            SETTINGS,
+            "cutover",
+            false,
+            Some("pg_wspd external WAL import:"),
+        );
+        fs::remove_dir(blocker).unwrap();
+        let proposed = owner();
+        assert!(proposed.pending);
+        assert_eq!(binding(), previous);
+        assert_eq!(
+            proposed.binding.identity.generation,
+            previous.identity.generation + 1
+        );
+        assert!(Client::connect(&service.ipc, proposed.binding.identity, server, wait).is_err());
+        proposed.binding
+    };
+    let proposed = interrupt();
+    start(&pg);
+    assert_eq!(binding(), proposed);
+    assert!(!owner().pending);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+
+    // Reproduce death after local publication but before confirmation.
+    // This time a retry must advance, not reissue the published generation.
+    let published = interrupt();
+    publish_record(&local, &published).unwrap();
+    start(&pg);
+    assert_eq!(
+        binding().identity.generation,
+        published.identity.generation + 1
+    );
+    assert_ne!(binding().transition, published.transition);
+    assert!(!owner().pending);
+    assert!(Client::connect(&service.ipc, published.identity, server, wait).is_err());
+    assert_eq!(
+        sql(&pg, "SELECT count(*) FROM proof"),
+        committed.to_string()
+    );
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
 fn joint_crash_after_acknowledged_commits() {
+    crash_after_acknowledged_commits(true);
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn postmaster_crash_after_acknowledged_commits() {
+    crash_after_acknowledged_commits(false);
+}
+
+fn crash_after_acknowledged_commits(joint: bool) {
     let root = Fixture::new();
     let path = root.path();
     init_bootstrap(path, 1);
@@ -936,6 +1128,8 @@ fn joint_crash_after_acknowledged_commits() {
     }
     seed_commits(&pg);
     let first = Binding::load_import(&data).unwrap().unwrap();
+    let server = pinned_server(&pg);
+    let mut stale = Client::connect(&service.ipc, first.identity, server, wait).unwrap();
     let children: Vec<_> = sql(
         &pg,
         "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid()",
@@ -944,7 +1138,12 @@ fn joint_crash_after_acknowledged_commits() {
     .map(|pid| ProcessWatch::open(pid.parse().unwrap()).unwrap())
     .collect();
     postmaster.kill().unwrap();
-    service.crash();
+    let surviving = if joint {
+        service.crash();
+        None
+    } else {
+        Some(service)
+    };
     postmaster.wait().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while children.iter().any(|child| child.alive().unwrap()) {
@@ -956,11 +1155,34 @@ fn joint_crash_after_acknowledged_commits() {
     }
     Binding::require_empty(&data).unwrap();
     let offset = fs::metadata(&log).unwrap().len() as usize;
-    let _replacement = service_with_capacity(path, CAPACITY);
+    if let Some(service) = &surviving {
+        assert_eq!(
+            Client::connect(&service.ipc, first.identity, server, wait)
+                .err()
+                .unwrap()
+                .to_string(),
+            "WAL generation not owned by a live postmaster"
+        );
+    }
+    let service = surviving.unwrap_or_else(|| service_with_capacity(path, CAPACITY));
     start(&pg);
     let next = Binding::load_import(&data).unwrap().unwrap();
     assert_eq!(first.identity.store_id, next.identity.store_id);
     assert_eq!(first.identity.generation + 1, next.identity.generation);
+    let current = pinned_server(&pg);
+    assert_eq!(current == server, !joint);
+    assert!(Client::connect(&service.ipc, first.identity, current, wait).is_err());
+    if !joint {
+        let pos = insert_lsn(&pg);
+        assert_eq!(
+            stale
+                .write(pos / BASE, (pos % BASE) as u32, b"stale", 0)
+                .unwrap_err()
+                .to_string(),
+            "stale external WAL generation or store"
+        );
+        commit_batch(&pg, 5);
+    }
     let messages = fs::read_to_string(&log).unwrap();
     assert!(messages[offset..].contains("redo starts at"));
     assert!(!messages[offset..].contains("imported WAL records"));
