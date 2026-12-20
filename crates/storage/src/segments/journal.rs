@@ -8,8 +8,9 @@ use std::{
 use super::{Manifest, SegmentStore, StoreConfig, corrupt, open_directory, open_file, read_exact};
 use crate::remove_if_present;
 
-const MAGIC: &[u8; 8] = b"WSPDSEG1";
+const MAGIC: &[u8; 8] = b"WSPDSEG2";
 const MANIFEST: &str = "segments";
+const RETENTION: &str = "retention";
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 const UNDO_HEADER: usize = 32;
 
@@ -50,12 +51,14 @@ pub(super) fn load_manifest(root: &Path, config: StoreConfig) -> io::Result<Mani
     let size = u64::from(config.segment_size);
     if manifest.config != config
         || snap.id == 0
-        || snap.first_segno != config.start_lsn / size
+        || snap.first_segno < config.start_lsn / size
+        || snap.next_segno > u64::MAX / size
+        || (snap.id == 1 && snap.first_segno != config.start_lsn / size)
         || manifest.segments.len() as u64 > config.capacity_bytes / size
-        || snap.next_segno != snap.first_segno + manifest.segments.len() as u64
+        || snap.next_segno.checked_sub(snap.first_segno) != Some(manifest.segments.len() as u64)
         || snap
             .through
-            .is_some_and(|end| !(config.start_lsn..=snap.next_segno * size).contains(&end))
+            .is_some_and(|end| !(snap.first_segno * size..=snap.next_segno * size).contains(&end))
         || (snap.id == 1) != snap.through.is_none()
         || (snap.id == 1) != manifest.segments.is_empty()
     {
@@ -76,6 +79,55 @@ pub(super) fn load_manifest(root: &Path, config: StoreConfig) -> io::Result<Mani
 }
 
 impl SegmentStore {
+    fn retention_identity(&self) -> Vec<u8> {
+        let config = self.manifest.config;
+        let mut bytes = b"WSPDRET1".to_vec();
+        bytes.extend_from_slice(&config.store_id.to_le_bytes());
+        bytes.extend_from_slice(&config.timeline.to_le_bytes());
+        bytes.extend_from_slice(&(config.start_lsn / self.size()).to_le_bytes());
+        bytes
+    }
+
+    pub(super) fn publish_retention(&self, first: u64) -> io::Result<()> {
+        let mut bytes = self.retention_identity();
+        bytes.extend_from_slice(&first.to_le_bytes());
+        publish_record(&self.root, RETENTION, &bytes)
+    }
+
+    fn reclaim_retired(&mut self) -> io::Result<()> {
+        let bytes = record(&self.root.join(RETENTION), 48)?;
+        let first = bytes
+            .strip_prefix(self.retention_identity().as_slice())
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| corrupt("invalid WAL retention identity"))?;
+        let snap = self.manifest.snapshot;
+        if first < snap.first_segno
+            || (first != snap.first_segno
+                && (first >= snap.next_segno
+                    || snap.through.is_none_or(|end| first * self.size() > end)))
+        {
+            return Err(corrupt("invalid WAL retention bound"));
+        }
+        // A later data manifest can omit an image only after its unlink
+        // was synced. Only the old manifest's retired prefix needs cleanup.
+        for segno in snap.first_segno..first {
+            match fs::symlink_metadata(self.path(segno)) {
+                Ok(_) => {
+                    self.file(segno)?;
+                    fs::remove_file(self.path(segno))?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        self.manifest
+            .segments
+            .drain(..(first - snap.first_segno) as usize);
+        self.manifest.snapshot.first_segno = first;
+        Ok(())
+    }
+
     pub(super) fn publish(&self) -> io::Result<()> {
         let mut bytes = MAGIC.to_vec();
         serde_json::to_writer(&mut bytes, &self.manifest)?;
@@ -118,12 +170,14 @@ impl SegmentStore {
         let block = &bytes[UNDO_HEADER..];
         let config = self.manifest.config;
         let snap = self.manifest.snapshot;
+        let segno = lsn / self.size();
         if store_id != config.store_id
             || version == 0
             || path.file_name().unwrap() != format!("{lsn:016X}").as_str()
             || !lsn.is_multiple_of(self.unit().into())
-            || lsn < config.start_lsn
-            || lsn > config.start_lsn + config.capacity_bytes - u64::from(self.unit())
+            || segno < snap.first_segno
+            || segno >= u64::MAX / self.size()
+            || segno - snap.first_segno >= config.capacity_bytes / self.size()
         {
             return Err(corrupt("invalid WAL undo identity"));
         }
@@ -133,13 +187,9 @@ impl SegmentStore {
         if version != snap.id {
             return Err(corrupt("unexpected WAL undo version"));
         }
-        let segno = lsn / self.size();
         let offset = lsn % self.size();
         if segno >= snap.next_segno {
-            if !block.is_empty()
-                || offset != 0
-                || config.start_lsn + config.capacity_bytes - lsn < self.size()
-            {
+            if !block.is_empty() || offset != 0 {
                 return Err(corrupt("invalid WAL creation intent"));
             }
             return remove_if_present(&self.path(segno));
@@ -155,7 +205,7 @@ impl SegmentStore {
         file.sync_all()
     }
 
-    pub(super) fn reconcile(&self) -> io::Result<()> {
+    pub(super) fn reconcile(&mut self) -> io::Result<()> {
         let wal = self.root.join("pg_wal");
         let wal_dir = open_directory(&wal)?;
         let undo = self.root.join("undo");
@@ -164,6 +214,7 @@ impl SegmentStore {
         // Stabilize that choice before touching the journal.
         remove_if_present(&self.root.join("next"))?;
         self.directory.sync_all()?;
+        self.reclaim_retired()?;
         for entry in fs::read_dir(undo)? {
             let entry = entry?;
             if entry.file_name() != "next" {

@@ -21,7 +21,7 @@ use pgrx::prelude::*;
 use super::{format_lsn, ipc, shared};
 
 const _: () = assert!(pg_sys::WAL_STORAGE_RECOVERY_API_VERSION == 1);
-const _: () = assert!(pg_sys::WAL_STORAGE_WRITER_API_VERSION == 1);
+const _: () = assert!(pg_sys::WAL_STORAGE_WRITER_API_VERSION == 2);
 const _: () = assert!(MAX_PAYLOAD.is_multiple_of(pg_sys::XLOG_BLCKSZ as usize));
 
 pub(super) struct State {
@@ -55,6 +55,8 @@ pub(super) fn register() {
             init_process: Some(init_process),
             write: Some(write),
             flush: Some(flush),
+            oldest: Some(oldest),
+            remove: Some(remove),
         };
         unsafe { pg_sys::RegisterWalStorageWriter(&writer) };
     }
@@ -101,7 +103,8 @@ fn handoff() -> io::Result<Handoff> {
         || id.segment_size != unsafe { pg_sys::wal_segment_size } as u32
         || id.block_size != pg_sys::XLOG_BLCKSZ
         || id.timeline != 1
-        || snap.first_segno.checked_mul(size) != Some(handoff.binding.start_lsn)
+        || snap.first_segno < handoff.binding.start_lsn / size
+        || snap.first_segno >= snap.next_segno
         || snap.next_segno.checked_mul(size).is_none()
     {
         return Err(io::Error::other(
@@ -112,9 +115,11 @@ fn handoff() -> io::Result<Handoff> {
 }
 
 // BaseInit has already prepared the latch wait set. Do not reset MyLatch
-// or process pending interrupts while holding WALWriteLock.
+// or process pending interrupts while holding WALWriteLock or retiring WAL.
 fn wait(remaining: Duration) -> io::Result<()> {
-    if unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } == 0 {
+    if unsafe { std::ptr::read_volatile(&raw const pg_sys::CritSectionCount) } == 0
+        && unsafe { pg_sys::MyBackendType } != pg_sys::BackendType::B_CHECKPOINTER
+    {
         return ipc::wait(remaining);
     }
     let events = unsafe {
@@ -140,12 +145,12 @@ unsafe extern "C-unwind" fn init_process() {
             pg_sys::FATAL!("external WAL generation is fenced");
         }
         let handoff = state.handoff;
-        let client = Client::connect(
-            &ipc::directory(),
-            handoff.binding.identity,
-            handoff.server,
-            wait,
-        )
+        let directory = ipc::directory();
+        let client = if unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_CHECKPOINTER {
+            Client::checkpointer(&directory, handoff, wait)
+        } else {
+            Client::connect(&directory, handoff.binding.identity, handoff.server, wait)
+        }
         .unwrap_or_else(|e| pg_sys::FATAL!("pg_wspd external WAL attach failed: {e}"));
         unsafe { pg_sys::before_shmem_exit(Some(release), 0.into()) };
         CLIENT.set(Some(client));
@@ -162,7 +167,7 @@ unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -
     let pinned = pg_sys::WalStorageSnapshot {
         id: snap.id,
         system_id: id.system_id,
-        first: handoff.binding.start_lsn,
+        first: snap.first_segno * u64::from(id.segment_size),
         limit: snap.next_segno * u64::from(id.segment_size),
         through: snap.through,
     };
@@ -223,7 +228,7 @@ unsafe extern "C-unwind" fn resume(
 
 // Core treats a zero completion as PANIC. Never reconnect, retry a split
 // batch, or report PostgreSQL errors from inside a critical I/O callback.
-fn critical(operation: impl FnOnce(&mut Client) -> io::Result<()>) -> bool {
+fn critical<T>(operation: impl FnOnce(&mut Client) -> io::Result<T>) -> Option<T> {
     let state = state();
     if state.writable.load(SeqCst)
         && !state.fenced.load(SeqCst)
@@ -231,12 +236,14 @@ fn critical(operation: impl FnOnce(&mut Client) -> io::Result<()>) -> bool {
     {
         let result = operation(&mut client);
         CLIENT.set(Some(client));
-        if result.is_ok() && !state.fenced.load(SeqCst) {
-            return true;
+        if let Ok(value) = result
+            && !state.fenced.load(SeqCst)
+        {
+            return Some(value);
         }
     }
     state.fenced.store(true, SeqCst);
-    false
+    None
 }
 
 #[pg_guard]
@@ -244,7 +251,7 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
     let request = unsafe { &*request };
     // Core verified the stable prefix; never borrow the unfinished suffix.
     let image = unsafe { std::slice::from_raw_parts(request.pages.cast::<u8>(), stable) };
-    let ok = critical(|client| {
+    critical(|client| {
         let mut offset = request.offset;
         for part in image.chunks(MAX_PAYLOAD) {
             let suffix = if part.len() < MAX_PAYLOAD {
@@ -255,18 +262,24 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
             client.write(request.segno, offset, part, suffix)?;
             offset += part.len() as u32;
         }
-        Ok(())
-    });
-    if ok { stable } else { 0 }
+        Ok(stable)
+    })
+    .unwrap_or(0)
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
-    if critical(|client| client.flush(through).map(drop)) {
-        through
-    } else {
-        0
-    }
+    critical(|client| client.flush(through)).map_or(0, |snapshot| snapshot.through)
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn oldest(_tli: pg_sys::TimeLineID) -> u64 {
+    critical(Client::status).map_or(0, |snapshot| snapshot.first_segno)
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn remove(_tli: pg_sys::TimeLineID, segno: u64) -> u64 {
+    critical(|client| client.remove(segno)).unwrap_or(0)
 }
 
 #[pg_guard]

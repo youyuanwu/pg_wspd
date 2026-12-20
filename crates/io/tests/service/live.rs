@@ -142,6 +142,21 @@ fn check_reload(pg: &Postgres<'_>) {
     config.set_len(restore).unwrap();
 }
 
+fn check_retained(observer: &mut Client, redo: u64, keep: u64) {
+    let snapshot = observer.status().unwrap();
+    assert_eq!(snapshot.first_segno, redo - keep);
+    assert_eq!(snapshot.next_segno, redo + 1);
+    let wal = Path::new("target/images/pg_wal");
+    assert_eq!(fs::read_dir(wal).unwrap().count() as u64, keep + 1);
+    for segno in redo - keep..=redo {
+        assert_eq!(
+            fs::metadata(wal.join(name(segno * BASE))).unwrap().len(),
+            BASE
+        );
+    }
+    no_local_segments();
+}
+
 pub(super) fn exercise(pg: &Postgres<'_>, case: &str, start: Start, grant: Handoff, end: u64) {
     // Native creation must fail even if an accidental fallback would delete
     // the evidence before the next inventory check.
@@ -182,6 +197,24 @@ pub(super) fn exercise(pg: &Postgres<'_>, case: &str, start: Start, grant: Hando
     }
     sql("CREATE TABLE committed(i int PRIMARY KEY)");
     sql("CHECKPOINT");
+    if case == "retention" {
+        // Creating the table can already have crossed the import segment.
+        let first = observer.status().unwrap().next_segno - 1;
+        for i in 1..=9 {
+            sql("SELECT pg_switch_wal()");
+            sql("CHECKPOINT");
+            let redo: u64 =
+                sql("SELECT floor((redo_lsn - '0/0') / 1048576) FROM pg_control_checkpoint()")
+                    .parse()
+                    .unwrap();
+            assert_eq!(redo, first + i);
+            check_retained(&mut observer, redo, 1);
+        }
+        // Populate the third slot without a checkpoint. Flush alone must
+        // not change the bound; the end-of-recovery checkpoint should.
+        sql("ALTER SYSTEM SET wal_keep_size = 0");
+        sql("SELECT pg_switch_wal()");
+    }
     if case == "clean" {
         check_reload(pg);
         sql("SELECT pg_switch_wal()");
@@ -216,6 +249,10 @@ pub(super) fn exercise(pg: &Postgres<'_>, case: &str, start: Start, grant: Hando
         .unwrap();
     let durable = observer.status().unwrap();
     assert!(durable.through >= flushed && flushed > end);
+    if case == "retention" {
+        assert!(durable.first_segno >= grant.snapshot.first_segno + 8);
+        assert_eq!(durable.next_segno, durable.first_segno + 3);
+    }
     no_local_segments();
     run(pg.ctl().args(["-m", "immediate", "stop"]));
     let second = renew(pg, start, grant);
@@ -237,10 +274,24 @@ pub(super) fn exercise(pg: &Postgres<'_>, case: &str, start: Start, grant: Hando
     if case == "clean" {
         assert_eq!(sql("SELECT count(*) FROM committed"), "5");
     }
+    if case == "retention" {
+        check_retained(&mut observer, durable.next_segno - 1, 0);
+        let log = fs::read_to_string("postgres.log").unwrap();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("end-of-recovery")
+                    && line.contains("2 removed, 0 recycled")),
+            "{log}"
+        );
+        sql("SELECT pg_switch_wal()");
+    }
     sql("INSERT INTO committed VALUES (5)");
     run(pg.ctl().args(["-m", "fast", "stop"]));
     no_local_segments();
     let shutdown = observer.status().unwrap();
+    if case == "retention" {
+        check_retained(&mut observer, durable.next_segno, 0);
+    }
     let used = (shutdown.through % 8192) as usize;
     if used > 0 {
         let mut page = [0; 8192];

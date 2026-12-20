@@ -93,7 +93,10 @@ fn external_per_exchange_deadlines() {
                                 transition: 1,
                             };
                         }
-                        Operation::Confirm { .. } => result.ticket = 7,
+                        Operation::Confirm { .. } => {
+                            result.ticket = 7;
+                            result.checkpointer_ticket = 8;
+                        }
                         Operation::Attach => (),
                         Operation::Flush { through } => {
                             thread::sleep(Duration::from_secs(5));

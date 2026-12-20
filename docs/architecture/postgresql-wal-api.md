@@ -225,8 +225,8 @@ before handing off. Native and staging readers retain their original rules.
 ## External writer
 
 `RegisterWalStorageWriter` requires a registered external recovery
-provider during preload. Writer API v1 requires `init_process`, `write`
-and `flush`; it cannot be combined with native v3 delegation.
+provider during preload. Writer API v2 requires `init_process`, `write`,
+`flush`, `oldest` and `remove`; it cannot be combined with native v3 delegation.
 [Core dispatch](../../postgres/src/backend/access/transam/walstorage.c)
 keeps the exactly-once native checks separate from the
 [external completions](../../postgres/src/backend/access/transam/walexternal.c).
@@ -238,6 +238,11 @@ The flush callback returns the exact requested LSN after a service barrier,
 even with `open_sync` or `open_datasync`. A wrong completion is a `PANIC`
 before publication of shared WAL progress. The [live test](recovery.md#live-ipc-test)
 uses these callbacks without enabling the production selector.
+
+Only the checkpointer calls `oldest` and `remove`. Both return the first
+retained segment number. Zero denotes failure. For `remove`, an unchanged
+bound defers cleanup; otherwise the bound must advance by exactly one.
+An ambiguous result fences the generation and causes `PANIC`, not a retry.
 
 ## Testing the native provider
 
@@ -322,7 +327,7 @@ can silently skip I/O. Keep the v3 native delegation checks intact.
 | `FinishWalRecovery()` / `StartupXLOG()` | Preserve failed decoder position, final record and page prefix. Validate the stop in PG and require synchronous `resume` after PG adjusts for continuations but before publishing insertion state. |
 | `XLogWrite()` | Derive the segment number even without an open file. Branch before `XLogFileInit()`, `XLogFileOpen()` and descriptor reservation. Dispatch [stable page images by offset](wal-storage.md#write-and-commit-path), never call the native helper. |
 | `XLogFlushBatch()` | Always require the external barrier, including segment completion and flush-only requests. Local synchronous-open settings cannot satisfy it. |
-| `RemoveOldXlogFiles()` | Currently skip local cleanup. Next, retain PG's cutoff calculation and issue ordered `remove` calls from the provider's oldest retained segment. Update removal accounting only on durable confirmation. |
+| `RemoveOldXlogFiles()` | Use PG's inclusive cutoff after a checkpoint. Issue oldest-first `remove` calls, updating accounting only on durable confirmation. Skip restartpoint cleanup. |
 | Maintenance and other readers | Follow the [file access rules](wal-access-paths.md#first-external-primary); unsupported callers must not see an apparently empty log. |
 
 For an existing segment, request a full `XLOG_BLCKSZ` page at its

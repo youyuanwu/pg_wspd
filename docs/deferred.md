@@ -69,20 +69,22 @@ staging snapshot or restoring local segments is not an intermediate step.
   Exercise each rejection and verify native clusters remain unaffected.
   Test that genuine capacity exhaustion fails explicitly without evicting
   required WAL.
-- [ ] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
+- [x] Exercise [checkpoint-driven removal](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
   across online, end-of-recovery and shutdown checkpoints. Generate more
   WAL than the target can hold cumulatively, with space for the live set
   and checkpoint overhead. Verify obsolete files are reclaimed, the redo
   segment survives and `wal_keep_size` can move the cutoff earlier. Restart
   after the bootstrap segment is gone. Replay alone must never remove WAL.
-- [ ] Interrupt cleanup before and after `pg_control` publication, during
-  [retirement](architecture/wal-storage.md#durable-segment-removal), after
-  commit but before reply, and during unlink. Check that replay still works,
-  pending cleanup finishes, and no removal publishes unrelated dirty bytes.
+- [x] Interrupt storage [retirement](architecture/wal-storage.md#durable-segment-removal)
+  before publication, after publication and after unlink but before directory
+  sync. Verify pending cleanup finishes without publishing unrelated dirty bytes.
   Reject stale generations, wrong timelines, skipped identities, active
   segments and ordinary backend requests. A duplicate must not remove the
-  next segment. Verify recovery pins block deletion and recycled storage
-  exposes no prior bytes.
+  next segment. Verify recovery pins block deletion.
+- [ ] Interrupt PostgreSQL cleanup before and after `pg_control` publication
+  and lose the IPC reply after a committed retirement. Verify fencing and
+  successful replay with the durable bound. If recycling is added, verify
+  it exposes no prior bytes.
 - [ ] Verify [ownership fencing](architecture/recovery.md#binding-and-ownership)
   with competing starts, a copied directory, a stale generation, interrupted
   ownership changes and postmaster crash restart. A rejected claimant must

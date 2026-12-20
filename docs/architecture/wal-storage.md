@@ -140,7 +140,7 @@ will interpret the bytes. The staging store cannot be opened as this format.
 | Read | Return the exact in-segment range, including initialized zeros beyond the last write. A read never creates a file. Distinguish an unallocated next segment from damage to an existing one. |
 | Write | Replace bytes at the specified offset, preserving the rest. Allow overlaps, page rewrites and nonadjacent offsets; reject out-of-bounds requests, stale owners and changes to protected bytes. |
 | Sync | Publish a crash-consistent version of all earlier dirty ranges and segment metadata across clients. An acknowledgement covers the requested PG flush position, not an inference from the largest offset touched. |
-| Remove (future) | Retire the oldest segment only on PostgreSQL's explicit request. Reclaim or recycle the physical allocation without exposing stale bytes under a new identity. |
+| Remove | Retire the oldest segment only on PostgreSQL's explicit request. Unlink it and sync the directory before reusing capacity. |
 
 `SegmentStore::create` requires a new directory, a segment-aligned starting
 LSN and capacity for at least one whole file. Charge the full segment size
@@ -250,7 +250,7 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 ### Crash-safe offset writes
 
 The [offset engine's journal](../../crates/storage/src/segments/journal.rs)
-uses a `segments` manifest (`WSPDSEG1`, JSON, CRC32) separate from the
+uses a `segments` manifest (`WSPDSEG2`, JSON, CRC32) separate from the
 append-store manifest. It records file device and inode, one checksum per
 `max(wal_block_size, 4096)` bytes and sorted written spans. The prototype
 limits the serialized manifest to 64 MiB. Each `undo/` record is named by
@@ -301,6 +301,13 @@ data manifest so cleanup cannot commit concurrent unflushed writes or
 invalidate their undo journal. The manifest and retention record together
 define the recovery snapshot.
 
+The POSIX engine requires a `retention` file (`WSPDRET1`, 128-bit store
+ID, 32-bit timeline, 64-bit imported and retained segment numbers, CRC32;
+little-endian integers). It refuses older `WSPDSEG1` targets rather than
+assuming an absent record means no retirements. Use a new disposable
+target. Only the retained bound changes on removal; the data version
+and barrier receipt do not. Undo keys remain absolute block LSNs.
+
 1. Serialize `remove(tli, L)` with writes, barriers and ownership changes.
    Require a published, unpinned segment whose end is at or before the
    protected write boundary. Never retire a dirty segment, the current
@@ -319,9 +326,9 @@ define the recovery snapshot.
    Only identities in `[first_imported, L)` count as retired. Missing
    metadata or a missing retained segment is an error.
 
-Cleanup failure after retirement can leave extra files, not permission
-to reuse them unsafely. Report and retry physical cleanup without moving
-`L` backwards. Reclamation limits growth but does not guarantee free
+The current implementation replies only after the unlink and directory
+sync. A cleanup failure fences the handle. Reopen to finish cleanup
+without moving `L` backwards. Reclamation limits growth but does not guarantee free
 space: allow headroom for checkpoint, recovery and journal writes.
 Never evict required WAL to satisfy a capacity limit.
 

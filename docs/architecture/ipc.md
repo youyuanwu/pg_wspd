@@ -139,7 +139,8 @@ target/debug/pg_wspd_io external "$work/target" \
 ```
 
 The service waits for an [external client](../../crates/protocol/src/external/requester.rs)
-on `pg_wspd/segments/v1`. It never opens a v2 append or staging target.
+on `pg_wspd/segments/v2`. Rebuild the client and service together.
+It never opens a `pg_wspd/wal/v2` append or staging target.
 Use the [process test](../../crates/io/tests/service/external.rs) for a
 complete disposable coordinator and client example. Run it directly with
 `cargo test --locked -p pg_wspd_io --test service external::`.
@@ -157,11 +158,18 @@ The standalone coordinator claim refuses PostgreSQL directories and staging mark
 It never reads or creates a real cluster's activation guard, imports native
 WAL or retires local files. The test coordinator can pass a pinned startup
 ticket to a disposable PostgreSQL instance for reads and `resume`.
-The live fixture also uses that generation for writes and barriers.
-[PostgreSQL conversion](recovery.md#import-and-activation)
-and [checkpoint-driven removal](wal-storage.md#durable-segment-removal)
-remain separate gates. Empty synthetic snapshots must not authorize a
-PostgreSQL startup.
+The live fixture also uses that generation for writes, barriers and
+[checkpoint-driven removal](wal-storage.md#durable-segment-removal).
+[PostgreSQL conversion](recovery.md#import-and-activation) remains disabled.
+Empty synthetic snapshots must not authorize a PostgreSQL startup.
+
+Confirmation issues a separate random checkpointer ticket. The test adapter
+redeems it at checkpointer attachment, binding one port for the generation.
+An ordinary attach cannot retire WAL. This is cooperative role separation,
+not authentication against the database user. The port can attach during
+recovery but cannot remove anything until `resume`. An explicit deferral
+must return the unchanged bound; a successful removal must return exactly
+the requested segment number plus one.
 
 The [wire format](../../crates/protocol/src/external.rs) uses typed integer
 headers with an echoed request, server and client port IDs, request number,

@@ -63,6 +63,8 @@ enum Phase {
 struct Session {
     owner: Owner<Binding>,
     coordinator: u128,
+    checkpointer_ticket: u128,
+    checkpointer: Option<u128>,
     phase: Phase,
     store: SegmentStore,
 }
@@ -123,6 +125,8 @@ impl Session {
         let session = current.insert(Self {
             owner,
             coordinator: client,
+            checkpointer_ticket: random_id()?,
+            checkpointer: None,
             phase: Phase::Pending,
             store,
         });
@@ -133,7 +137,7 @@ impl Session {
                 generation: id.generation,
                 transition: binding.transition,
             },
-            ticket: 0,
+            ..Default::default()
         })
     }
 
@@ -160,12 +164,20 @@ impl Session {
             return Ok(Completion {
                 snapshot,
                 ticket,
+                checkpointer_ticket: self.checkpointer_ticket,
                 ..Default::default()
             });
         }
         self.owner.check()?;
+        let mut deferred = false;
         let result = match (&mut self.phase, op) {
             (_, Operation::Attach | Operation::Status) => Ok(()),
+            (_, Operation::Checkpointer { ticket })
+                if ticket == self.checkpointer_ticket && self.checkpointer.is_none() =>
+            {
+                self.checkpointer = Some(ctx.client);
+                Ok(())
+            }
             (Phase::Recovering { ticket, startup }, Operation::Pin { ticket: given })
                 if given == *ticket
                     && ctx.snapshot == snapshot.id
@@ -199,6 +211,11 @@ impl Session {
                 },
             ) => self.store.write(segno, offset, bytes, zero_suffix),
             (Phase::Writable, Operation::Flush { through }) => self.store.flush(through).map(drop),
+            (Phase::Writable, Operation::Remove { segno })
+                if self.checkpointer == Some(ctx.client) =>
+            {
+                self.store.remove(segno).map(|removed| deferred = !removed)
+            }
             (
                 phase,
                 Operation::Read {
@@ -244,6 +261,7 @@ impl Session {
         self.owner.check()?;
         Ok(Completion {
             snapshot: self.snapshot()?,
+            deferred: u32::from(deferred),
             ..Default::default()
         })
     }

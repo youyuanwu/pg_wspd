@@ -32,6 +32,21 @@ fn child(stage: &str) -> ! {
 
     let mut store = SegmentStore::open("store", CONFIG).unwrap();
     let snapshot = store.snapshot().unwrap();
+    if stage.starts_with("retire-") {
+        store
+            .resume(snapshot.id, snapshot.through.unwrap())
+            .unwrap();
+        store.write(2, 3, b"dirty", 0).unwrap();
+        if stage == "retire-before" {
+            fs::write(store.root.join("next"), b"partial").unwrap();
+        } else {
+            store.publish_retention(2).unwrap();
+            if stage == "retire-unlinked" {
+                fs::remove_file(store.path(1)).unwrap();
+            }
+        }
+        std::process::exit(42);
+    }
     store.resume(snapshot.id, SIZE + 4).unwrap();
     store.write(1, 4, &[2; 9000], 0).unwrap();
     if stage == "between" {
@@ -60,7 +75,15 @@ fn interrupted_barrier_and_repeated_undo() {
     if let Ok(stage) = env::var(CHILD) {
         child(&stage);
     }
-    for stage in ["between", "torn", "synced", "published"] {
+    for stage in [
+        "between",
+        "torn",
+        "synced",
+        "published",
+        "retire-before",
+        "retire-published",
+        "retire-unlinked",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("store");
         let mut store = SegmentStore::create(&path, CONFIG).unwrap();
@@ -92,6 +115,16 @@ fn interrupted_barrier_and_repeated_undo() {
             assert_eq!(snapshot.through, original.through);
             let mut data = [0; 9004];
             let mut second = [0; 3];
+            if stage.starts_with("retire-") {
+                let retired = stage != "retire-before";
+                assert_eq!(snapshot.first_segno, if retired { 2 } else { 1 });
+                assert_eq!(snapshot.id, original.id);
+                assert_eq!(store.path(1).exists(), !retired);
+                let mut image = [1; 8];
+                store.read(2, 0, &mut image).unwrap();
+                assert_eq!(&image, b"old\0\0\0\0\0");
+                continue;
+            }
             store.read(1, 0, &mut data).unwrap();
             store.read(2, 0, &mut second).unwrap();
             assert_eq!(&data[..4], &[1; 4]);

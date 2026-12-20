@@ -8,6 +8,7 @@ pub struct Handoff {
     pub server: u128,
     pub snapshot: Snapshot,
     pub ticket: u128,
+    pub checkpointer_ticket: u128,
 }
 
 pub struct Client {
@@ -50,13 +51,14 @@ impl Client {
         let header = client.header(START, 0, bytes.len())?;
         let reserved = client.send(header, &bytes, &mut [], &mut [])?;
         let grant = reserved.grant;
+        let imported = binding.start_lsn / u64::from(binding.identity.segment_size);
         if grant.store_id == 0
             || grant.transition == 0
             || grant.transition == binding.transition
             || (binding.identity.store_id != 0 && grant.store_id != binding.identity.store_id)
             || binding.identity.generation.checked_add(1) != Some(grant.generation)
-            || reserved.snapshot.first_segno
-                != binding.start_lsn / u64::from(binding.identity.segment_size)
+            || reserved.snapshot.first_segno < imported
+            || (reserved.snapshot.through == 0 && reserved.snapshot.first_segno != imported)
             || (binding.identity.generation == 0 && reserved.snapshot.through != 0)
         {
             return Err(corrupt("invalid external WAL ownership proposal"));
@@ -77,6 +79,7 @@ impl Client {
             server: client.channel.server,
             snapshot: confirmed.snapshot,
             ticket: confirmed.ticket,
+            checkpointer_ticket: confirmed.checkpointer_ticket,
         })
     }
 
@@ -94,6 +97,14 @@ impl Client {
     pub fn connect(root: &Path, identity: Identity, server: u128, wait: Wait) -> io::Result<Self> {
         let mut client = Self::open(root, identity, Some(server), wait)?;
         let header = client.header(ATTACH, 0, 0)?;
+        client.send(header, &[], &mut [], &mut [])?;
+        Ok(client)
+    }
+
+    pub fn checkpointer(root: &Path, handoff: Handoff, wait: Wait) -> io::Result<Self> {
+        let mut client = Self::open(root, handoff.binding.identity, Some(handoff.server), wait)?;
+        let mut header = client.header(CHECKPOINTER, 0, 0)?;
+        header.token = handoff.checkpointer_ticket;
         client.send(header, &[], &mut [], &mut [])?;
         Ok(client)
     }
@@ -149,6 +160,15 @@ impl Client {
     pub fn flush(&mut self, through: u64) -> io::Result<Snapshot> {
         let header = self.header(FLUSH, through, 0)?;
         Ok(self.send(header, &[], &mut [], &mut [])?.snapshot)
+    }
+
+    /// Return the confirmed new lower bound, unchanged only on deferral.
+    pub fn remove(&mut self, segno: u64) -> io::Result<u64> {
+        let header = self.header(REMOVE, segno, 0)?;
+        Ok(self
+            .send(header, &[], &mut [], &mut [])?
+            .snapshot
+            .first_segno)
     }
 
     fn header(&mut self, op: u32, position: u64, len: usize) -> io::Result<Header> {
@@ -223,7 +243,14 @@ impl Client {
                         && op == READ
                         && !(snap.first_segno..snap.next_segno).contains(&header.base.lsn))
                     || (op == FLUSH && snap.through != header.base.lsn)
+                    || result.deferred > u32::from(op == REMOVE)
+                    || (op == REMOVE
+                        && (snap.first_segno >= snap.next_segno
+                            || header.base.lsn.checked_add(u64::from(result.deferred == 0))
+                                != Some(snap.first_segno)))
                     || (op == CONFIRM) != (result.ticket != 0)
+                    || (op == CONFIRM) != (result.checkpointer_ticket != 0)
+                    || (op == CONFIRM && result.ticket == result.checkpointer_ticket)
                     || (op != START && result.grant != Grant::default())
                     || payload.len() != out.len() + coverage.len()
                 {

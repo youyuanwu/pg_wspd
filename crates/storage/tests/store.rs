@@ -181,6 +181,85 @@ fn surviving_engine_recovers_under_lock_and_fences_failed_publication() {
 }
 
 #[test]
+fn retirement_slides_capacity_without_committing_dirty_images() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"initial", 0).unwrap();
+    for oldest in 5..15 {
+        let next = oldest + 1;
+        let end = next * u64::from(SEGMENT) + 3;
+        store.write(next, 0, b"wal", 0).unwrap();
+        let published = store.flush(end).unwrap();
+        assert!(store.remove(next).is_err());
+        assert_eq!(
+            store.write(next + 1, 0, b"x", 0).unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        store.write(next, 3, b"dirty", 0).unwrap();
+        let manifest = fs::read(path.join("segments")).unwrap();
+        assert!(store.remove(oldest).unwrap());
+        assert_eq!(fs::read(path.join("segments")).unwrap(), manifest);
+        assert!(store.remove(oldest).is_err());
+        assert!(store.remove(next).is_err());
+        assert!(store.write(oldest, 0, b"x", 0).is_err());
+        assert!(store.read(oldest, 0, &mut [0]).is_err());
+        assert_eq!(fs::read_dir(path.join("pg_wal")).unwrap().count(), 1);
+        store.write(next + 1, 0, b"pending", 0).unwrap();
+        let retained = store.recover().unwrap();
+        assert_eq!(retained.first_segno, next);
+        assert_eq!(retained.id, published.id);
+        assert_eq!(retained.through, published.through);
+        assert!(store.remove(next).is_err());
+        assert!(store.resume(retained.id, START).is_err());
+        let mut image = [1; 8];
+        store.read(next, 0, &mut image).unwrap();
+        assert_eq!(&image, b"wal\0\0\0\0\0");
+        store.resume(retained.id, end).unwrap();
+    }
+    drop(store);
+    let store = SegmentStore::open(&path, CONFIG).unwrap();
+    assert_eq!(store.snapshot().unwrap().first_segno, 15);
+    drop(store);
+    fs::remove_file(path.join("pg_wal/00000001000000000000000F")).unwrap();
+    assert!(SegmentStore::open(&path, CONFIG).is_err());
+}
+
+#[test]
+fn retirement_requires_a_writable_clean_protected_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.write(6, 0, b"next", 0).unwrap();
+    let end = START + u64::from(SEGMENT) + 4;
+    let snap = store.flush(end).unwrap();
+    store.recover().unwrap();
+    assert!(store.remove(5).is_err());
+    store.resume(snap.id, START + 3).unwrap();
+    assert!(store.remove(5).is_err());
+    store.write(5, 3, b"dirty", 0).unwrap();
+    assert!(!store.remove(5).unwrap());
+    assert_eq!(store.snapshot().unwrap(), snap);
+    store.recover().unwrap();
+    store.resume(snap.id, end).unwrap();
+    fs::write(path.join("next"), "block retirement").unwrap();
+    assert!(store.remove(5).is_err());
+    assert!(store.snapshot().is_err());
+    assert!(path.join(FIRST).exists());
+    drop(store);
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG)
+            .unwrap()
+            .snapshot()
+            .unwrap(),
+        snap
+    );
+}
+
+#[test]
 fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
     for damage in [
         "missing",
@@ -189,6 +268,8 @@ fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
         "replacement",
         "extra",
         "manifest",
+        "retention",
+        "missing-retention",
         "undo",
     ] {
         let temp = tempfile::tempdir().unwrap();
@@ -218,6 +299,8 @@ fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
             }
             "extra" => fs::write(path.join("pg_wal/000000010000000000000006"), b"unknown").unwrap(),
             "manifest" => fs::write(path.join("segments"), b"corrupt").unwrap(),
+            "retention" => fs::write(path.join("retention"), b"corrupt").unwrap(),
+            "missing-retention" => fs::remove_file(path.join("retention")).unwrap(),
             "undo" => {
                 store.write(5, 3, b"new", 0).unwrap();
                 fs::write(path.join(format!("undo/{START:016X}")), b"corrupt").unwrap();

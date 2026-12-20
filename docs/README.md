@@ -23,9 +23,10 @@ Selecting `pg_wspd` does not convert a cluster.
 **External WAL is test-only.** The [standalone external service](architecture/ipc.md#external-service-protocol)
 supplies [PG19 recovery tests](architecture/recovery.md#recovery-only-ipc-test)
 with immutable WAL over IPC. Separate [live tests](architecture/recovery.md#live-ipc-test)
-exercise commits, checkpoints, crash redo and shutdown without local segments.
+exercise commits, checkpoint-driven reclamation, crash redo and shutdown
+without local segments.
 They require a disposable cluster and a synthetic owner, not a real conversion.
-The v2 service and staging path still use the append-only API.
+The `wal/v2` service and staging path still use the append-only API.
 PostgreSQL decides where writing resumes and [which old segments to remove](architecture/wal-access-paths.md#checkpoints-retention-and-recycling)
 after a checkpoint. See the
 [cutover protocol](architecture/recovery.md#import-and-activation) and

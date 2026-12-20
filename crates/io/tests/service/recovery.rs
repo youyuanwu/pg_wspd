@@ -65,7 +65,7 @@ fn exercise(case: &str, live: bool) {
     let mut relation = None;
     let mut previous = 0;
     let mut end = 0;
-    if !matches!(case, "clean" | "clean-extra") {
+    if !matches!(case, "clean" | "clean-extra" | "retention") {
         run(ctl().arg("start"));
         sql("SELECT pg_switch_wal()");
         sql("CHECKPOINT");
@@ -232,6 +232,16 @@ fn exercise(case: &str, live: bool) {
         }
     }
     if live {
+        if matches!(case, "retention" | "switch-exact") {
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open("data/postgresql.conf")
+                    .unwrap(),
+                "wal_keep_size = '1MB'"
+            )
+            .unwrap();
+        }
         return live::exercise(&pg, case, start, grant, end);
     }
     let recover = || {
@@ -411,6 +421,7 @@ fn postgres_live() {
     }
     for case in [
         "clean",
+        "retention",
         "continuation",
         "switch-exact",
         "payload",
@@ -418,7 +429,11 @@ fn postgres_live() {
         "capacity",
         "service-loss",
     ] {
-        let capacity = if case == "capacity" { BASE } else { 8 * BASE };
+        let capacity = match case {
+            "capacity" => BASE,
+            "retention" => 3 * BASE,
+            _ => 8 * BASE,
+        };
         fixture("external::recovery::postgres_live", case, capacity);
     }
 }

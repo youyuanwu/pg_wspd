@@ -10,10 +10,12 @@ use super::{client::Channel, *};
 mod requester;
 pub use requester::{Client, Handoff};
 
-const NAME: &str = "pg_wspd/segments/v1";
-const VERSION: u32 = 1;
+const NAME: &str = "pg_wspd/segments/v2";
+const VERSION: u32 = 2;
 const START: u32 = 10;
 const PIN: u32 = 11;
+const CHECKPOINTER: u32 = 12;
+const REMOVE: u32 = 13;
 const UNALLOCATED: u32 = 7;
 const MAX_REPLY: usize = MAX_PAYLOAD + MAX_PAYLOAD / 8;
 const ORDINARY: Duration = Duration::from_secs(30);
@@ -83,6 +85,8 @@ pub struct Completion {
     pub snapshot: Snapshot,
     pub grant: Grant,
     pub ticket: u128,
+    pub checkpointer_ticket: u128,
+    pub deferred: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, ZeroCopySend)]
@@ -105,6 +109,9 @@ pub enum Operation<'a> {
         transition: u128,
     },
     Attach,
+    Checkpointer {
+        ticket: u128,
+    },
     Pin {
         ticket: u128,
     },
@@ -121,6 +128,9 @@ pub enum Operation<'a> {
     },
     Flush {
         through: u64,
+    },
+    Remove {
+        segno: u64,
     },
     Read {
         segno: u64,
@@ -171,7 +181,7 @@ impl Header {
             || (operation != START && (identity.generation == 0 || identity.store_id == 0))
             || (operation != WRITE && self.zero_suffix != 0)
             || (!matches!(operation, READ | WRITE) && offset != 0)
-            || (matches!(operation, PIN | RESUME | CONFIRM) != (token != 0))
+            || (matches!(operation, PIN | RESUME | CONFIRM | CHECKPOINTER) != (token != 0))
             || (!matches!(operation, READ | PIN | RESUME) && self.snapshot != 0)
             || (matches!(operation, PIN | RESUME) && self.snapshot == 0)
         {
@@ -190,6 +200,7 @@ impl Header {
             }
             (CONFIRM, 0, 0) if lsn == 0 => Ok(Operation::Confirm { transition: token }),
             (ATTACH, 0, 0) if lsn == 0 => Ok(Operation::Attach),
+            (CHECKPOINTER, 0, 0) if lsn == 0 => Ok(Operation::Checkpointer { ticket: token }),
             (STATUS, 0, 0) if lsn == 0 => Ok(Operation::Status),
             (PIN, 0, 0) if lsn == 0 => Ok(Operation::Pin { ticket: token }),
             (RESUME, 0, 0) => Ok(Operation::Resume {
@@ -197,6 +208,7 @@ impl Header {
                 protect_before: lsn,
             }),
             (FLUSH, 0, 0) => Ok(Operation::Flush { through: lsn }),
+            (REMOVE, 0, 0) if lsn != 0 => Ok(Operation::Remove { segno: lsn }),
             (WRITE, 1.., n) if n == len => Ok(Operation::Write {
                 segno: lsn,
                 offset,

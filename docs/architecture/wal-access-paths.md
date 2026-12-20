@@ -46,7 +46,7 @@ In particular, ordinary crash redo requests an end-of-recovery checkpoint.
    slot invalidation. `wal_keep_size` can move `K` earlier. Neither
    `max_wal_size` nor service capacity overrides retention.
 3. At `RemoveOldXlogFiles()`, use the service's oldest retained segment
-   `L` from `start` or the last confirmed removal. While `L < K`, issue
+   `L` from the checkpointer's status request. While `L < K`, issue
    `remove(tli, L)` oldest first. Never remove `K` itself. Stop on a
    deferred request; do not skip ahead. For example, if redo is in segment
    42 but retention requires 40, only segments through 39 are eligible.

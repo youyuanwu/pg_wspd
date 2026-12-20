@@ -200,10 +200,18 @@ a fast shutdown, clean restart and smart shutdown. Additional cases
 interrupt the service, block manifest publication or exhaust capacity.
 The failed request must not succeed or fall back to native files.
 
+The retention case uses three 1 MiB slots and `wal_keep_size=1MB`.
+It repeatedly switches WAL and checkpoints, checks the two remaining
+physical files against the redo segment and its predecessor, then crashes
+with the third slot occupied. With `wal_keep_size` reset to zero on
+restart, the end-of-recovery checkpoint must remove two segments and the
+next shutdown checkpoint must remove one. Restart uses the retained lower
+bound, not the original import location.
+
 The coordinator, not PostgreSQL, still owns the target and issues each
 new handoff after the previous postmaster exits. The tests disable
 automatic crash restart. They do not implement permanent binding,
-automatic cutover, WAL reclamation or postmaster supervision, and do
+automatic cutover or postmaster supervision, and do
 not prove power-loss durability.
 
 ### External activation design (future)

@@ -85,6 +85,14 @@ fn claim(role: &str) {
     let mut startup = Client::startup(&ipc, grant, wait).unwrap();
     assert!(Client::startup(&ipc, grant, wait).is_err());
     assert!(Client::connect(&ipc, Identity { timeline: 2, ..id }, grant.server, wait).is_err());
+    let mut wrong = grant;
+    wrong.checkpointer_ticket = grant.ticket;
+    assert!(Client::checkpointer(&ipc, wrong, wait).is_err());
+    wrong = grant;
+    wrong.binding.identity.timeline = 2;
+    assert!(Client::checkpointer(&ipc, wrong, wait).is_err());
+    let mut checkpointer = Client::checkpointer(&ipc, grant, wait).unwrap();
+    assert!(Client::checkpointer(&ipc, grant, wait).is_err());
     let renew = Start {
         binding: grant.binding,
         ..start
@@ -122,6 +130,15 @@ fn claim(role: &str) {
             .unwrap();
             assert_eq!(new.snapshot, snap);
             assert_eq!(new.binding.identity.generation, 2);
+            assert_eq!(
+                checkpointer.remove(1).unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
+            let mut pinned = Client::checkpointer(&ipc, new, wait).unwrap();
+            assert_eq!(
+                pinned.remove(1).unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
             assert_eq!(
                 writer.flush(BASE + 8).unwrap_err().kind(),
                 ErrorKind::NotConnected
@@ -183,9 +200,31 @@ fn claim(role: &str) {
                 ErrorKind::StorageFull
             );
             early.write(2, 4, b"dirty", 0).unwrap();
+            assert!(attach().remove(1).is_err());
+            assert!(checkpointer.remove(2).is_err());
+            assert_eq!(checkpointer.remove(1).unwrap(), 2);
+            assert!(checkpointer.remove(1).is_err());
+            assert!(checkpointer.remove(2).is_err());
+            assert_eq!(early.status().unwrap().first_segno, 2);
+            early.write(3, 0, b"reused", 0).unwrap();
             fs::write("target/images/next", "block publication").unwrap();
             assert!(early.flush(2 * BASE + 9).is_err());
             assert!(startup.status().is_err());
+        }
+        "reclaimed" => {
+            // Reopen after retirement but before a successful data barrier.
+            assert_eq!(grant.snapshot.first_segno, 2);
+            assert_eq!(grant.snapshot.next_segno, 3);
+            let mut image = [1; 9];
+            startup.read(2, 0, &mut image, &mut [0; 2]).unwrap();
+            assert_eq!(&image, b"next\0\0\0\0\0");
+            startup.resume(2 * BASE + 4).unwrap();
+            early.write(3, 0, b"wal", 0).unwrap();
+            early.flush(2 * BASE + 4).unwrap();
+            early.write(2, 4, b"busy", 0).unwrap();
+            assert_eq!(checkpointer.remove(2).unwrap(), 2);
+            early.flush(3 * BASE + 3).unwrap();
+            assert_eq!(checkpointer.remove(2).unwrap(), 3);
         }
         _ => panic!("unknown external claimant"),
     }
@@ -269,4 +308,6 @@ fn segment_lifecycle() {
     assert!(spawn("interrupt").wait().unwrap().success());
     assert!(spawn("restart").wait().unwrap().success());
     drop(second);
+    let _third = service(root.path());
+    assert!(spawn("reclaimed").wait().unwrap().success());
 }

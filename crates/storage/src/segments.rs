@@ -2,7 +2,7 @@
 //! record interpretation; the store owns image integrity and barrier ordering.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind},
     ops::Range,
@@ -37,7 +37,7 @@ pub struct SegmentSnapshot {
 struct Manifest {
     config: StoreConfig,
     snapshot: SegmentSnapshot,
-    segments: Vec<Image>,
+    segments: VecDeque<Image>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,9 +115,10 @@ impl SegmentStore {
                 next_segno: first,
                 through: None,
             },
-            segments: Vec::new(),
+            segments: VecDeque::new(),
         };
         let store = Self::new(root, directory, manifest);
+        store.publish_retention(first)?;
         store.publish()?;
         Ok(store)
     }
@@ -128,7 +129,7 @@ impl SegmentStore {
         Self::validate(config)?;
         let (root, directory) = lock_directory(path.as_ref())?;
         let manifest = journal::load_manifest(&root, config)?;
-        let store = Self::new(root, directory, manifest);
+        let mut store = Self::new(root, directory, manifest);
         store.reconcile()?;
         Ok(store)
     }
@@ -223,7 +224,7 @@ impl SegmentStore {
         let snapshot = self.snapshot()?;
         if self.protect_before.is_some()
             || snapshot.id != snapshot_id
-            || !(self.manifest.config.start_lsn..=snapshot.next_segno * self.size())
+            || !(snapshot.first_segno * self.size()..=snapshot.next_segno * self.size())
                 .contains(&protect_before)
         {
             return Err(invalid("invalid WAL snapshot or protection boundary"));
@@ -305,7 +306,7 @@ impl SegmentStore {
         file.set_len(self.size())?;
         let meta = file.metadata()?;
         let zero_crc = crc32fast::hash(&vec![0; self.unit() as usize]);
-        self.manifest.segments.push(Image {
+        self.manifest.segments.push_back(Image {
             device: meta.dev(),
             inode: meta.ino(),
             checksums: vec![zero_crc; (self.manifest.config.segment_size / self.unit()) as usize],
@@ -331,7 +332,7 @@ impl SegmentStore {
             return Err(invalid("invalid WAL page zero suffix"));
         }
         let clear_end = end + zero_suffix;
-        if index as u64 >= config.capacity_bytes / self.size() {
+        if index as u64 >= config.capacity_bytes / self.size() || segno >= u64::MAX / self.size() {
             return Err(io::Error::new(
                 ErrorKind::StorageFull,
                 "WAL segment capacity exhausted",
@@ -381,6 +382,33 @@ impl SegmentStore {
         self.write_end = self.write_end.max(base + u64::from(end));
         self.fenced = false;
         Ok(())
+    }
+
+    /// Retire exactly the oldest published segment. A busy image defers
+    /// cleanup; a failed publication or unlink requires reopening the store.
+    pub fn remove(&mut self, segno: u64) -> io::Result<bool> {
+        let protect = self.writable()?;
+        let snap = self.manifest.snapshot;
+        if segno != snap.first_segno || segno + 1 >= snap.next_segno {
+            return Err(invalid("expected oldest non-active WAL segment"));
+        }
+        let end = (segno + 1) * self.size();
+        if self.dirty.range(..end).next().is_some() {
+            return Ok(false);
+        }
+        if protect < end || snap.through.is_none_or(|through| through < end) {
+            return Err(invalid("cannot retire unprotected WAL"));
+        }
+
+        self.fenced = true;
+        self.file(segno)?;
+        self.publish_retention(segno + 1)?;
+        fs::remove_file(self.path(segno))?;
+        open_directory(&self.root.join("pg_wal"))?.sync_all()?;
+        self.manifest.segments.pop_front();
+        self.manifest.snapshot.first_segno += 1;
+        self.fenced = false;
+        Ok(true)
     }
 
     /// Publish all dirty images, including rewrites at an unchanged receipt.
