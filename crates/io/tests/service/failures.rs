@@ -76,6 +76,19 @@ fn wait_for_exit(pg: &Postgres<'_>, offset: usize, expected: &str) {
     Binding::require_empty(&pg.0.join("data")).unwrap();
 }
 
+fn lost(mut service: Service) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = service.child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(86));
+            break;
+        }
+        assert!(Instant::now() < deadline, "service did not reach the fault");
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_file(service.ipc.with_file_name("crash-after")).unwrap();
+}
+
 #[test]
 #[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
 fn lost_mutation_replies() {
@@ -86,19 +99,6 @@ fn lost_mutation_replies() {
     let data = path.join("data");
     let armed = path.join("crash-after");
     let binding = || Binding::load_import(&data).unwrap().unwrap();
-    let lost = |mut service: Service| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = service.child.try_wait().unwrap() {
-                assert_eq!(status.code(), Some(86));
-                break;
-            }
-            assert!(Instant::now() < deadline, "service did not reach the fault");
-            thread::sleep(Duration::from_millis(10));
-        }
-        fs::remove_file(&armed).unwrap();
-    };
-
     let control = fs::read(data.join("global/pg_control")).unwrap();
     for (op, expected) in [
         ("chunk", "pg_wspd external WAL import:"),
@@ -211,6 +211,223 @@ fn lost_mutation_replies() {
     assert!(!session.wait_with_output().unwrap().status.success());
     wait_for_exit(&pg, offset, "external WAL write failed");
     let _replacement = service_with_capacity(path, CAPACITY);
+    start(&pg);
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the PG19 cutover adapter; run just recovery-test"]
+fn crash_during_redo() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let _service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let log = path.join("postgres.log");
+    start(&pg);
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    checkpoint(&pg);
+    commit_batch(&pg, 1);
+    let target: u64 = sql(&pg, "SELECT pg_current_wal_flush_lsn() - '0/0'")
+        .parse()
+        .unwrap();
+    // Force another page read after the first batch has been applied but
+    // before replay reaches the second batch.
+    sql(
+        &pg,
+        "SELECT pg_logical_emit_message(false, 'redo', repeat('x', 350000), true)",
+    );
+    commit_batch(&pg, 5);
+    let before = binding();
+    let server = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("pg_wspd pinned external WAL snapshot"))
+        .unwrap()
+        .rsplit_once(" on server ")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let ipc = path.join("ipc");
+    let mut stale = Client::connect(&ipc, before.identity, server, wait).unwrap();
+    let snapshot = stale.status().unwrap();
+    assert!(target < snapshot.through);
+    let pin = format!(
+        "pg_wspd pinned external WAL snapshot {} through {} on server {server}",
+        snapshot.id,
+        lsn(snapshot.through)
+    );
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
+    let manifest = path.join("target/images/segments");
+    let original = fs::read(&manifest).unwrap();
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    let result = owner_command(&pg, SETTINGS, "cutover")
+        .env("PG_WSPD_TEST_CRASH_REPLAY_AT", target.to_string())
+        .output()
+        .unwrap();
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[offset..];
+    assert!(
+        !result.status.success() && !data.join("postmaster.pid").exists(),
+        "{messages}"
+    );
+    assert!(
+        messages.contains(&pin)
+            && messages.contains("redo starts at")
+            && messages.contains(&format!(
+                "crashing startup after replay through {}",
+                lsn(target)
+            ))
+            && messages.contains("exited with exit code 86")
+            && !messages.contains("redo done at")
+            && !messages.contains("pg_wspd resumed"),
+        "{messages}"
+    );
+    let interrupted = binding();
+    assert_eq!(
+        interrupted.identity.generation,
+        before.identity.generation + 1
+    );
+    assert_eq!(
+        stale
+            .write(snapshot.next_segno, 0, b"stale", 0)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotConnected
+    );
+    assert_eq!(fs::read(&manifest).unwrap(), original);
+    Binding::require_empty(&data).unwrap();
+
+    start(&pg);
+    let next = binding();
+    assert_eq!(next.identity.store_id, before.identity.store_id);
+    assert_eq!(
+        next.identity.generation,
+        interrupted.identity.generation + 1
+    );
+    assert!(Client::connect(&ipc, interrupted.identity, server, wait).is_err());
+    let retry = fs::read_to_string(&log).unwrap();
+    let messages = &retry[text.len()..];
+    assert!(
+        messages.contains(&pin) && messages.contains("redo done at"),
+        "{messages}"
+    );
+    check_acks(&pg);
+    run(pg.ctl().args(["-m", "fast", "stop"]));
+}
+
+#[test]
+#[ignore = "requires the cutover and fault-injection builds; run just recovery-test"]
+fn crash_during_overwrite_contrecord() {
+    let root = Fixture::new();
+    let path = root.path();
+    init_bootstrap(path, 1);
+    let service = service_with_capacity(path, CAPACITY);
+    let pg = Postgres(path);
+    let data = path.join("data");
+    let binding = || Binding::load_import(&data).unwrap().unwrap();
+    let log = path.join("postgres.log");
+    let armed = path.join("crash-after");
+    start(&pg);
+    sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
+    checkpoint(&pg);
+    commit_batch(&pg, 1);
+    let first = binding();
+    let aborted: u64 = sql(&pg, "SELECT pg_current_wal_insert_lsn() - '0/0'")
+        .parse()
+        .unwrap();
+    let missing = aborted.next_multiple_of(BASE);
+    // Lose the segment-completion barrier inside a single large record.
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    fs::write(&armed, format!("flush:{missing}")).unwrap();
+    let result = pg
+        .psql()
+        .args([
+            "-c",
+            "SELECT pg_logical_emit_message(false, 'span', repeat('x', 1200000), true)",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    wait_for_exit(&pg, offset, "external WAL flush failed");
+    lost(service);
+
+    let images = path.join("target/images");
+    let wal = images.join("pg_wal");
+    let prefix = fs::read(wal.join(name(aborted))).unwrap();
+    let manifest = fs::read(images.join("segments")).unwrap();
+    let overwrite = wal.join(name(missing));
+    assert!(!overwrite.exists());
+    let mut durable = Vec::new();
+    for (i, op) in ["write", "flush"].into_iter().enumerate() {
+        let service = service_with_capacity(path, CAPACITY);
+        let offset = fs::metadata(&log).unwrap().len() as usize;
+        fs::write(&armed, op).unwrap();
+        let panic = format!("external WAL {op} failed");
+        owner_start(&pg, SETTINGS, "cutover", false, Some(&panic));
+        wait_for_exit(&pg, offset, &panic);
+        lost(service);
+        let text = fs::read_to_string(&log).unwrap();
+        let messages = &text[offset..];
+        assert_eq!(messages.matches("pg_wspd resumed").count(), 1, "{messages}");
+        assert!(
+            messages.contains(&format!(
+                "insert {}, aborted {}, missing {}",
+                lsn(missing),
+                lsn(aborted),
+                lsn(missing)
+            )),
+            "{messages}"
+        );
+        assert_eq!(
+            binding().identity.generation,
+            first.identity.generation + 1 + i as u64
+        );
+        assert!(
+            fs::read(wal.join(name(aborted))).unwrap() == prefix,
+            "preceding WAL changed"
+        );
+        let mut page = [0; 8192];
+        fs::File::open(&overwrite)
+            .unwrap()
+            .read_exact_at(&mut page, 0)
+            .unwrap();
+        let end = overwrite_end(&page);
+        assert!(page[end..].iter().all(|&b| b == 0));
+        if op == "write" {
+            // The new file exists, but the next open must undo it and
+            // rediscover the same missing continuation.
+            assert_eq!(fs::read(images.join("segments")).unwrap(), manifest);
+        } else {
+            durable.extend_from_slice(&page[..end]);
+        }
+    }
+    let _replacement = service_with_capacity(path, CAPACITY);
+    let offset = fs::metadata(&log).unwrap().len() as usize;
+    start(&pg);
+    let text = fs::read_to_string(&log).unwrap();
+    let messages = &text[offset..];
+    let end = lsn(missing + durable.len() as u64);
+    assert!(
+        messages.contains(&format!("through {end} on server "))
+            && messages.contains(&format!(
+                "successfully skipped missing contrecord at {}",
+                lsn(aborted)
+            ))
+            && messages.contains(&format!(
+                "record {end}, insert {end}, aborted 0/00000000, missing 0/00000000"
+            )),
+        "{messages}"
+    );
+    assert_eq!(binding().identity.generation, first.identity.generation + 3);
+    assert_eq!(&fs::read(overwrite).unwrap()[..durable.len()], durable);
+    check_acks(&pg);
+    commit_batch(&pg, 5);
+    run(pg.ctl().args(["-m", "immediate", "stop"]));
     start(&pg);
     check_acks(&pg);
     run(pg.ctl().args(["-m", "fast", "stop"]));

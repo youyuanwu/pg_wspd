@@ -264,6 +264,22 @@ crash restart so the harness can inspect the stopped cluster.
 - A separate case kills the service with a backend already attached.
   Recovery under a replacement service must retain all acknowledged rows.
 
+Two tests interrupt recovery itself on converted clusters:
+
+- **Redo:** The test adapter exits the startup process on a page read
+  once PG19's last **applied** record reaches the first batch's flush LSN.
+  A large record separates that batch from the next, so the initial
+  coverage scan cannot trigger the crash. The service stays up. The old
+  client cannot write, the manifest stays unchanged and a fresh generation
+  must replay the same snapshot and recover both batches.
+- **Missing continuation:** The service exits after flushing a segment
+  boundary inside a large record. On successive starts it loses the first
+  `OVERWRITE_CONTRECORD` write reply, then the flush reply. The first
+  interruption must leave the published image unchanged. The second must
+  leave a durable marker that PG19 replays rather than emits again.
+  The test checks the preceding segment, marker bytes, zero suffix and
+  insertion LSN, then commits more rows and forces another crash restart.
+
 These are process-failure tests, not a power-loss durability proof.
 
 ### Recovery-only IPC test

@@ -95,7 +95,7 @@ backends, verify committed rows after restart and inject critical I/O failures.
 `just recovery-test` builds and installs the fork's `pg_walinspect` in the
 local PG19 installation to check [consumer refusals](architecture/wal-access-paths.md#unsupported-consumers).
 It enables the service's test-only `fault-injection` feature for
-[lost replies and joint crashes](architecture/recovery.md#external-failure-tests).
+[lost replies, interrupted recovery and joint crashes](architecture/recovery.md#external-failure-tests).
 Ordinary service builds contain no crash trigger.
 
 `just test` installs the extension and uses PostgreSQL's TAP harness to

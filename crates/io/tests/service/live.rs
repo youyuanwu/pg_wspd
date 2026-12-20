@@ -178,13 +178,7 @@ pub(super) fn exercise(pg: &Postgres<'_>, case: &str, start: Start, grant: Hando
         observer
             .read(end / BASE, 0, &mut page, &mut [0; 1024])
             .unwrap();
-        // PG19 XLP_FIRST_IS_OVERWRITE_CONTRECORD, followed by its WAL record.
-        assert_ne!(
-            u16::from_ne_bytes(page[2..4].try_into().unwrap()) & 0x0004,
-            0
-        );
-        assert_eq!(page[40 + 16] & 0xf0, 0xd0);
-        assert_eq!(page[40 + 17], 0);
+        overwrite_end(&page);
     }
     if case == "switch-exact" {
         // Advancing to the next segment did not upload synthetic padding.

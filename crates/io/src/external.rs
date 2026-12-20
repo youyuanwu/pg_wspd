@@ -540,6 +540,7 @@ fn crash_after(op: &Operation<'_>) -> io::Result<bool> {
     };
     let name = match op {
         Operation::Write { bytes, .. } if bytes.len() == pg_wspd_protocol::MAX_PAYLOAD => "chunk",
+        Operation::Write { .. } => "write",
         Operation::Flush { .. } => "flush",
         Operation::Remove { .. } => "remove",
         Operation::Resume { .. } => "resume",
@@ -547,7 +548,8 @@ fn crash_after(op: &Operation<'_>) -> io::Result<bool> {
         _ => return Ok(false),
     };
     match fs::read_to_string(path) {
-        Ok(armed) => Ok(armed == name),
+        Ok(armed) => Ok(armed == name
+            || matches!(op, Operation::Flush { through } if armed == format!("flush:{through}"))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }

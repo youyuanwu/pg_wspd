@@ -29,6 +29,19 @@ fn name(pos: u64) -> String {
     )
 }
 
+fn overwrite_end(page: &[u8]) -> usize {
+    // PG19 long page header, XLP_FIRST_IS_OVERWRITE_CONTRECORD and
+    // the first record's xl_info and xl_rmid (XLOG_OVERWRITE_CONTRECORD).
+    assert_ne!(
+        u16::from_ne_bytes(page[2..4].try_into().unwrap()) & 0x0004,
+        0
+    );
+    assert_eq!(page[40 + 16] & 0xf0, 0xd0);
+    assert_eq!(page[40 + 17], 0);
+    let len = u32::from_ne_bytes(page[40..44].try_into().unwrap());
+    40 + (len as usize).next_multiple_of(8)
+}
+
 fn exercise(case: &str, live: bool) {
     let root = env::current_dir().unwrap();
     let ipc = root.join("ipc");
@@ -371,6 +384,24 @@ fn import_attempt(pg: &Postgres<'_>, settings: &str, expected: &str) {
     owner_start(pg, settings, "1", false, Some(expected));
 }
 
+fn owner_command(pg: &Postgres<'_>, settings: &str, mode: &str) -> Command {
+    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
+    let options = format!(
+        "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
+        library.display()
+    );
+    let mut cmd = pg.ctl();
+    cmd.env("PG_WSPD_TEST_OWNER", mode)
+        .env_remove("PG_WSPD_TEST_HANDOFF")
+        .env_remove("PG_WSPD_TEST_LIVE")
+        .env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK")
+        .env_remove("PG_WSPD_TEST_CRASH_REPLAY_AT")
+        .arg("-l")
+        .arg(pg.0.join("postgres.log"))
+        .args(["-o", &options, "start"]);
+    cmd
+}
+
 fn owner_start(
     pg: &Postgres<'_>,
     settings: &str,
@@ -378,27 +409,13 @@ fn owner_start(
     interrupt: bool,
     expected: Option<&str>,
 ) {
-    let library = Path::new(env!("CARGO_BIN_EXE_pg_wspd_io")).with_file_name("libpg_wspd.so");
     let log = pg.0.join("postgres.log");
     let offset = fs::metadata(&log).map_or(0, |m| m.len() as usize);
-    let options = format!(
-        "-c shared_preload_libraries={} -c wal_storage_provider=pg_wspd -c {settings}",
-        library.display()
-    );
-    let mut cmd = pg.ctl();
-    cmd.env_remove("PG_WSPD_TEST_STOP_AFTER_UNLINK");
+    let mut cmd = owner_command(pg, settings, mode);
     if interrupt {
         cmd.env("PG_WSPD_TEST_STOP_AFTER_UNLINK", "1");
     }
-    let output = cmd
-        .env("PG_WSPD_TEST_OWNER", mode)
-        .env_remove("PG_WSPD_TEST_HANDOFF")
-        .env_remove("PG_WSPD_TEST_LIVE")
-        .arg("-l")
-        .arg(&log)
-        .args(["-o", &options, "start"])
-        .output()
-        .unwrap();
+    let output = cmd.output().unwrap();
     let text = fs::read_to_string(&log).unwrap();
     let messages = &text[offset..];
     let Some(expected) = expected else {

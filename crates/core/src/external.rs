@@ -26,6 +26,7 @@ const _: () = assert!(MAX_PAYLOAD.is_multiple_of(pg_sys::XLOG_BLCKSZ as usize));
 
 pub(super) struct State {
     handoff: Handoff,
+    crash_replay_at: Option<u64>,
     writable: AtomicBool,
     fenced: AtomicBool,
 }
@@ -83,6 +84,13 @@ pub(super) fn register() {
 }
 
 pub(super) fn init() -> State {
+    let crash_replay_at = std::env::var_os("PG_WSPD_TEST_CRASH_REPLAY_AT").map(|value| {
+        value
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|&lsn| lsn != 0)
+            .unwrap_or_else(|| pg_sys::FATAL!("invalid crash replay position"))
+    });
     let slots = unsafe { pg_sys::MaxBackends } as usize + pg_sys::NUM_AUXILIARY_PROCS as usize;
     if slots > MAX_CLIENTS {
         pg_sys::FATAL!(
@@ -97,6 +105,7 @@ pub(super) fn init() -> State {
     };
     State {
         handoff,
+        crash_replay_at,
         writable: AtomicBool::new(false),
         fenced: AtomicBool::new(false),
     }
@@ -199,15 +208,28 @@ unsafe extern "C-unwind" fn startup(snapshot: *mut pg_sys::WalStorageSnapshot) -
     }
     CLIENT.set(Some(client));
     log!(
-        "pg_wspd pinned external WAL snapshot {} through {}",
+        "pg_wspd pinned external WAL snapshot {} through {} on server {}",
         pinned.id,
-        format_lsn(pinned.through)
+        format_lsn(pinned.through),
+        handoff.server
     );
     true
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn read_page(page: u64, data: *mut c_char, coverage: *mut u8) -> c_int {
+    // Page requests also occur during the coverage scan and prefetch. Only
+    // completed redo, not the requested page address, can trigger this fault.
+    if let Some(target) = state().crash_replay_at {
+        let replayed = unsafe { pg_sys::GetXLogReplayRecPtr(std::ptr::null_mut()) };
+        if replayed >= target {
+            log!(
+                "pg_wspd crashing startup after replay through {}",
+                format_lsn(replayed)
+            );
+            unsafe { libc::_exit(86) };
+        }
+    }
     let len = pg_sys::XLOG_BLCKSZ as usize;
     let size = unsafe { pg_sys::wal_segment_size } as u64;
     let mut client = CLIENT.take().expect("external recovery client missing");

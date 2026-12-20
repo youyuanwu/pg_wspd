@@ -2,7 +2,7 @@
 
 This checklist tracks the safety checks for the [first external primary](design.md#initial-scope)
 and acceptance criteria for [later WAL access paths](architecture/wal-access-paths.md#later-increments).
-All items are open. Source links identify PG19 integration points, not
+Checked items have test coverage. Source links identify PG19 integration points, not
 an exhaustive call-site audit.
 Recheck them when updating the PostgreSQL pin.
 
@@ -155,8 +155,8 @@ staging snapshot or restoring local segments is not an intermediate step.
   chunks, after barrier publication, after activation, during `resume` and
   on both sides of checkpoint control-file publication. Verify recovery
   from published images without a native fallback.
-- [ ] Interrupt redo and the first overwrite-continuation record. Verify
-  bounded failure, no blind retry, and no writes by rejected generations.
+- [x] [Interrupt redo and the first overwrite-continuation record](architecture/recovery.md#external-failure-tests).
+  Verify bounded failure, no blind retry, and no writes by rejected generations.
 - [x] Verify smart and fast shutdown flush the shutdown checkpoint through
   the service and restart cleanly without creating native segments.
   If a clean-shutdown marker conflicts with later WAL, verify startup
