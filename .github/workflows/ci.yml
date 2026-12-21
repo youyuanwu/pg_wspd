@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: PostgreSQL 19 and POSIX WAL service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      LD_LIBRARY_PATH: ${{ github.workspace }}/.pgrx/pg19/lib
+      CLANG_PATH: /usr/bin/clang-18
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
+      RUST_TEST_THREADS: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt, clippy
+          cache: true
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install build and TAP dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex zlib1g-dev libipc-run-perl \
+            clang-18 libclang-18-dev libssl-dev pkg-config
+
+      - name: Read the workspace pgrx pin
+        id: pgrx
+        shell: python3 {0}
+        run: |
+          import os, re, tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              pin = tomllib.load(manifest)["workspace"]["dependencies"]["pgrx"]
+          if not re.fullmatch(r"=\d+\.\d+\.\d+(?:-[\w.-]+)?", pin):
+              raise SystemExit(f"Expected an exact pgrx version pin, got {pin!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={pin[1:]}", file=output)
+
+      - name: Install build tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just, cargo-pgrx@${{ steps.pgrx.outputs.version }}
+          fallback: cargo-install
+
+      # Provider TAP tests and pg_walinspect need the configured build tree.
+      - name: Build and register the pinned PostgreSQL fork
+        run: CC="sccache gcc" CFLAGS=-O0 just init
+
+      - name: Lint and test the workspace, provider, and external WAL recovery
+        run: |
+          ulimit -c 0
+          just check
+
+      - name: Lint test-only and telemetry features
+        run: |
+          cargo clippy --locked --workspace --all-targets \
+            --features pg_wspd/recovery-test,pg_wspd_io/fault-injection,pg_wspd_io/telemetry \
+            -- -D warnings
+
+      - name: Test service telemetry and external IPC deadlines
+        run: |
+          cargo test --locked -p pg_wspd_io --features telemetry --test service external::otlp_export -- --exact
+          cargo test --locked -p pg_wspd_protocol --test deadline -- --ignored
+
+      - name: Smoke-test native and external WAL benchmarks
+        run: just bench-smoke
