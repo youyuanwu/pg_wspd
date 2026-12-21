@@ -645,6 +645,11 @@ fn rust_unwind_fences_attached_writers() {
     .unwrap();
     assert!(!writer.wait_with_output().unwrap().status.success());
     wait_for_exit(&pg, offset, "external WAL write failed");
+    let log = fs::read_to_string(path.join("postgres.log")).unwrap();
+    assert!(
+        log[offset..].contains("external WAL write: generation already fenced"),
+        "{log}"
+    );
     start(&pg);
     check_acks(&pg);
     run(pg.ctl().args(["-m", "fast", "stop"]));

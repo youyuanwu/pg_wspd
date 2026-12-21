@@ -497,6 +497,15 @@ before returning success. A failed operation returns zero to core. A drop
 guard also fences the generation on Rust unwind before `pg_guard` translates
 the panic into a PostgreSQL error.
 
+On a normal callback failure, the test adapter fences first, then makes
+one best-effort write to standard error before returning zero. Look for
+`pg_wspd[PID] external WAL <operation>:` alongside the PostgreSQL `PANIC`.
+The line identifies an admission or fencing failure, or gives the I/O error
+kind and its message or OS error number. It uses a 512-byte stack buffer,
+does not dump the request, and does not enter PostgreSQL error handling.
+The diagnostic is not an acknowledgement. It can be missing after an
+allocator abort, unwind, process death or stderr failure.
+
 The adapter prepares one PostgreSQL wait set per process at attachment.
 Critical and checkpointer waits enable only the [reply socket](ipc.md#external-ipc-wakeups)
 and postmaster-death events, with a 10 ms maximum interval to recheck

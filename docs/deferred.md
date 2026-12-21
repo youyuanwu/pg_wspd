@@ -22,6 +22,13 @@ do not establish power-loss durability or authorize production use.
 - [x] **Demonstrate [safe generation recovery after allocator aborts](architecture/recovery.md#allocator-abort-recovery).**
   Tested actual backend allocation failures on write, split and flush loans
   and while constructing a lost-reply error. The IPC path still allocates.
+- [ ] **Diagnose the [commit delay sweep write panic](benchmarks.md#short-commit-delay-sweep).**
+  The published WAL checksums and commit count matched the completed client
+  samples. The [100,000-insert endurance run](benchmarks.md#disk-backed-endurance)
+  did not reproduce the failure. Capture the
+  [callback diagnostic](architecture/wal-storage.md#critical-sections-and-failures)
+  and matching PostgreSQL `PANIC` on recurrence. Preserve generation
+  fencing and never retry an ambiguous write.
 - [ ] **Validate power-loss durability.** Interrupt power around data sync,
   manifest publication and barrier acknowledgement on the target storage.
   Compare recovered transactions with a separately persisted client log.

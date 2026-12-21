@@ -16,6 +16,8 @@ use signal_hook::consts::{SIGINT, SIGQUIT, SIGTERM};
 
 use crate::Result;
 
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+
 pub struct Processes {
     interrupted: Arc<AtomicBool>,
 }
@@ -53,6 +55,15 @@ impl Processes {
     }
 
     pub fn run(&self, cmd: &mut Command, out: &Path) -> Result<String> {
+        self.run_with_timeout(cmd, out, COMMAND_TIMEOUT)
+    }
+
+    pub fn run_with_timeout(
+        &self,
+        cmd: &mut Command,
+        out: &Path,
+        timeout: Duration,
+    ) -> Result<String> {
         self.check()?;
         let file = File::create(out)?;
         let child = cmd
@@ -71,18 +82,24 @@ impl Processes {
             file,
             postgres: false,
         };
-        self.wait(run, cmd, &out.with_extension("err"))?;
+        self.wait(run, cmd, &out.with_extension("err"), timeout)?;
         Ok(fs::read_to_string(out)?.trim().to_owned())
     }
 
-    pub fn wait(&self, mut run: Running, cmd: impl std::fmt::Debug, log: &Path) -> Result<()> {
+    pub fn wait(
+        &self,
+        mut run: Running,
+        cmd: impl std::fmt::Debug,
+        log: &Path,
+        timeout: Duration,
+    ) -> Result<()> {
         let start = Instant::now();
         let status = loop {
             self.check()?;
             if let Some(status) = run.poll()? {
                 break status;
             }
-            if start.elapsed() > Duration::from_secs(300) {
+            if start.elapsed() > timeout {
                 return Err(format!("{cmd:?} timed out").into());
             }
             thread::sleep(Duration::from_millis(2));

@@ -6,6 +6,7 @@ use std::{
     cell::Cell,
     ffi::{CStr, c_char, c_int},
     fs, io,
+    io::Write,
     os::{
         fd::{AsRawFd, BorrowedFd},
         unix::fs::MetadataExt,
@@ -89,7 +90,7 @@ fn pg_wspd_test_hold_switch(after: i64) {
 fn pg_wspd_test_io_unwind() {
     // Exercise the Rust failure path outside a PG critical section so a
     // second backend can observe the fence before core terminates the cluster.
-    critical::<()>(|_| panic!("test unwind during external WAL I/O"));
+    critical::<()>("unwind", |_| panic!("test unwind during external WAL I/O"));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -551,24 +552,64 @@ impl Drop for FenceOnFailure {
     }
 }
 
-// Fence even on Rust unwinding, before pg_guard converts a panic into a
-// PostgreSQL error. Ordinary failures return zero to core without a retry.
-fn critical<T>(operation: impl FnOnce(&mut Client) -> io::Result<T>) -> Option<T> {
-    let state = state();
-    let guard = FenceOnFailure(&state.fenced);
-    if state.writable.load(SeqCst)
-        && !state.fenced.load(SeqCst)
-        && let Some(mut client) = CLIENT.take()
-    {
-        let result = operation(&mut client);
-        CLIENT.set(Some(client));
-        if let Ok(value) = result
-            && !state.fenced.load(SeqCst)
-        {
-            std::mem::forget(guard);
-            return Some(value);
+// PostgreSQL owns the PANIC. After fencing, emit one bounded diagnostic
+// without entering its error machinery or allocating a formatted String.
+#[cold]
+fn report_failure(op: &str, reason: std::fmt::Arguments<'_>) {
+    let mut line = [0u8; 512];
+    let mut out = &mut line[..511];
+    let _ = write!(
+        out,
+        "pg_wspd[{}] external WAL {op}: {reason}",
+        std::process::id()
+    );
+    let len = 511 - out.len();
+    for byte in &mut line[..len] {
+        if byte.is_ascii_control() {
+            *byte = b' ';
         }
     }
+    line[len] = b'\n';
+    // Best effort only; a logging failure cannot change the callback result.
+    unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), len + 1) };
+}
+
+// Fence even on Rust unwinding, before pg_guard converts a panic into a
+// PostgreSQL error. Ordinary failures return zero to core without a retry.
+fn critical<T>(
+    op: &'static str,
+    operation: impl FnOnce(&mut Client) -> io::Result<T>,
+) -> Option<T> {
+    let state = state();
+    let guard = FenceOnFailure(&state.fenced);
+    let reason = if !state.writable.load(SeqCst) {
+        "generation not writable"
+    } else if state.fenced.load(SeqCst) {
+        "generation already fenced"
+    } else if let Some(mut client) = CLIENT.take() {
+        let result = operation(&mut client);
+        CLIENT.set(Some(client));
+        match result {
+            Ok(value) if !state.fenced.load(SeqCst) => {
+                std::mem::forget(guard);
+                return Some(value);
+            }
+            Ok(_) => "generation fenced during request",
+            Err(error) => {
+                drop(guard);
+                if let Some(errno) = error.raw_os_error() {
+                    report_failure(op, format_args!("{:?} errno={errno}", error.kind()));
+                } else {
+                    report_failure(op, format_args!("{:?}: {error}", error.kind()));
+                }
+                return None;
+            }
+        }
+    } else {
+        "missing client"
+    };
+    drop(guard);
+    report_failure(op, format_args!("{reason}"));
     None
 }
 
@@ -577,7 +618,7 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
     let request = unsafe { &*request };
     // Core verified the stable prefix; never borrow the unfinished suffix.
     let image = unsafe { std::slice::from_raw_parts(request.pages.cast::<u8>(), stable) };
-    critical(|client| {
+    critical("write", |client| {
         let mut offset = request.offset;
         for part in image.chunks(MAX_PAYLOAD) {
             // Checkpoint cleanup can fence us while an earlier chunk is in flight.
@@ -617,29 +658,29 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
 
 #[pg_guard]
 unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
-    critical(|client| with_alloc_fault(Loan::Flush, || client.flush(through))).map_or(
-        0,
-        |snapshot| {
-            after_startup_io("flush");
-            let io = &state().io;
-            if io.backend_end.swap(0, SeqCst) == snapshot.through
-                && unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_WAL_WRITER
-            {
-                io.writer_barriers.fetch_add(1, SeqCst);
-            }
-            snapshot.through
-        },
-    )
+    critical("flush", |client| {
+        with_alloc_fault(Loan::Flush, || client.flush(through))
+    })
+    .map_or(0, |snapshot| {
+        after_startup_io("flush");
+        let io = &state().io;
+        if io.backend_end.swap(0, SeqCst) == snapshot.through
+            && unsafe { pg_sys::MyBackendType } == pg_sys::BackendType::B_WAL_WRITER
+        {
+            io.writer_barriers.fetch_add(1, SeqCst);
+        }
+        snapshot.through
+    })
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn oldest(_tli: pg_sys::TimeLineID) -> u64 {
-    critical(Client::status).map_or(0, |snapshot| snapshot.first_segno)
+    critical("oldest", Client::status).map_or(0, |snapshot| snapshot.first_segno)
 }
 
 #[pg_guard]
 unsafe extern "C-unwind" fn remove(_tli: pg_sys::TimeLineID, segno: u64) -> u64 {
-    critical(|client| client.remove(segno)).unwrap_or(0)
+    critical("remove", |client| client.remove(segno)).unwrap_or(0)
 }
 
 #[pg_guard]

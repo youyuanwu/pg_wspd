@@ -290,9 +290,12 @@ impl<'a> Fixture<'a> {
         Ok(ms / 1000.0)
     }
 
-    pub fn pgbench(&self, args: &[&str], name: &str) -> Result<String> {
-        self.processes
-            .run(self.command("pgbench").args(args), &self.dir.join(name))
+    pub fn pgbench(&self, args: &[&str], name: &str, timeout: Duration) -> Result<String> {
+        self.processes.run_with_timeout(
+            self.command("pgbench").args(args),
+            &self.dir.join(name),
+            timeout,
+        )
     }
 
     pub fn sample_waits(&self) -> Result<Running> {

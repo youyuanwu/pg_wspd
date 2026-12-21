@@ -45,6 +45,7 @@ target/release/pg_wspd_bench compare --pg-bin .pgrx/bench/bin --root /path/to/di
 | `compare` | 1, 2, 4 | 128 | 3,072 | 3 | 54 |
 | `diagnose` | 1 | 128 | 3,072 | 1 | 1 (POSIX insert only) |
 | [`group`](#group-commit-and-wal-lock-waits) | 1, 2, 4 | 128 | 3,072 | 1 | 3 (POSIX inserts only) |
+| [`endurance`](#disk-backed-endurance) | 1 | 128 | 100,000 | 1 | 1 (POSIX inserts only) |
 
 Counts are **total transactions**, divided evenly among clients. Smoke
 numbers are not performance results. All other profiles require a release runner
@@ -78,8 +79,9 @@ and after a fast shutdown and restart, leaving the service up.
 
 The runner stops on the first failure. On failure or interruption it stops
 owned children and retains the case for inspection. Successful cases remove
-the cluster, IPC directory and store. Each command has a timeout; unusually
-slow systems may hit the five-minute pgbench limit.
+the cluster, IPC directory and store. The measured `endurance` invocation
+has a 20-minute timeout. Other pgbench invocations retain the five-minute
+limit.
 
 ## Results
 
@@ -322,6 +324,107 @@ The flush counts are consistent with this timing effect; the samples do
 not trace individual decisions. The observer also perturbs scheduling:
 the sampled two-client threshold case recorded 2,764 flushes versus
 3,016-3,033 without sampling. Neither setting is a general default.
+
+### Short commit delay sweep
+
+**100 us was the best compromise for this insert workload**, not a new
+default. With `commit_siblings=0`, it came within 1% of the highest median
+TPS at both two and four clients. No delay was fastest with one client.
+The four-client p99 was lower at 200 us, while the two-client p99 was
+lowest at 100 us.
+
+The sweep used clean commit `17636d6` on the same two-vCPU ARM host without
+wait sampling or telemetry. Each delay occupied the same average position in
+three rounds. These are PostgreSQL settings, not measured sleep durations.
+
+```sh
+just bench-release-build
+for us in 0 50 200 25 100  200 100 50 25 0  25 100 0 50 200; do
+    target/release/pg_wspd_bench group --pg-bin .pgrx/bench/bin \
+        --commit-siblings 0 --commit-delay-us "$us" || exit 1
+done
+```
+
+**One attempt failed.** In round two, the single-client 100 us case
+(`run-WrTkCw`) panicked on an external WAL write after 2,020 of 3,072
+transactions. The runner stopped. The failed fixture was retained and
+excluded, and all three client counts for that delay were rerun on fresh
+clusters before continuing. The figures below describe completed runs
+only; they do not establish reliability.
+
+Offline, the seal and manifest passed CRC checks and all 2,048 blocks
+matched snapshot 2,153 through `0/01760230`. `pg_waldump` from checkpoint
+redo `0/0172B830` through that receipt decoded 2,020 inserts and 2,020
+commits, matching the number of complete client samples. This was not a
+restart or a row-by-row recovery check. The logs did not establish why
+the write failed or implicate the delay setting.
+
+The [adapter now reports callback failures](architecture/wal-storage.md#critical-sections-and-failures)
+before returning control to PostgreSQL. Three fresh, unsampled repetitions
+at 100 us with `commit_siblings=0` (`repro-PbWZRF`) passed 27,648 measured
+inserts and nine restart checks. Only the adapter hash changed from the
+failed run. A separate 150,000-insert single-client stress run on tmpfs
+and 500,000 write/flush pairs against an in-process mock IPC responder
+also completed. The latter two checks do not measure disk durability.
+The [longer disk-backed run](#disk-backed-endurance) also completed.
+The original panic remains unexplained.
+
+The 45 completed cases (`delay-yYcnls`) used identical binaries and passed
+all 138,240 transaction samples and restart checks. No case reported full
+WAL buffers. Values are medians of three runs except the observed TPS
+range. CPU is combined server seconds per 3,072 transactions.
+
+| Clients | Delay (us) | TPS | TPS range | WAL fsyncs | Tx/fsync | p50 (ms) | p95 (ms) | p99 (ms) | CPU (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 212.5 | 210.0-214.5 | 3,072 | 1.00 | 4.537 | 5.572 | 7.515 | 1.82 |
+| 1 | 25 | 208.2 | 201.1-208.2 | 3,072 | 1.00 | 4.645 | 5.798 | 7.853 | 1.84 |
+| 1 | 50 | 207.0 | 193.1-208.1 | 3,072 | 1.00 | 4.661 | 5.835 | 7.948 | 1.88 |
+| 1 | 100 | 204.9 | 197.4-207.4 | 3,072 | 1.00 | 4.710 | 5.731 | 7.845 | 1.91 |
+| 1 | 200 | 197.9 | 188.1-201.9 | 3,072 | 1.00 | 4.902 | 5.931 | 7.842 | 1.90 |
+| 2 | 0 | 218.1 | 205.6-219.9 | 3,055 | 1.01 | 8.924 | 11.065 | 12.952 | 1.97 |
+| 2 | 25 | 394.3 | 364.7-398.8 | 1,602 | 1.92 | 4.691 | 7.759 | 9.807 | 1.19 |
+| 2 | 50 | 402.7 | 366.0-409.1 | 1,553 | 1.98 | 4.695 | 6.951 | 9.544 | 1.13 |
+| 2 | 100 | 400.8 | 400.5-405.1 | 1,540 | 1.99 | 4.788 | 6.411 | 7.961 | 1.17 |
+| 2 | 200 | 382.6 | 374.7-396.2 | 1,538 | 2.00 | 4.973 | 6.845 | 8.670 | 1.20 |
+| 4 | 0 | 425.0 | 403.4-426.2 | 1,535 | 2.00 | 9.077 | 11.648 | 12.862 | 1.16 |
+| 4 | 25 | 528.9 | 485.4-544.0 | 1,177 | 2.61 | 6.989 | 11.339 | 12.981 | 0.98 |
+| 4 | 50 | 682.9 | 556.9-684.7 | 911 | 3.37 | 4.778 | 9.687 | 12.451 | 0.77 |
+| 4 | 100 | 766.7 | 748.9-780.8 | 789 | 3.89 | 4.793 | 7.498 | 10.295 | 0.74 |
+| 4 | 200 | 770.9 | 708.8-773.3 | 773 | 3.97 | 4.866 | 7.414 | 9.086 | 0.70 |
+
+Compared with zero delay, 100 us cost **3.6%** of single-client throughput
+but gained **83.7%** at two clients and **80.4%** at four. The direction
+held in each round. At four clients, increasing the delay from 100 to
+200 us saved just 16 more median flushes and the TPS ranges overlapped.
+These measurements do not cover updates or other storage devices.
+
+### Disk-backed endurance
+
+To exercise the [failed sweep setting](#short-commit-delay-sweep) over a
+longer lifetime, run:
+
+```sh
+just bench-release-build
+target/release/pg_wspd_bench endurance --pg-bin .pgrx/bench/bin
+```
+
+This uses one persistent pgbench connection for 100,000 measured inserts
+with `commit_delay=100` and `commit_siblings=0`. The warmup and checkpoint
+are separate. The profile does not enable wait sampling or telemetry.
+If the run fails, keep the case directory, including `postgres.log`,
+`service.log`, `measured.err` and `transactions.*`. Look for the
+[adapter diagnostic](architecture/wal-storage.md#critical-sections-and-failures)
+and the matching PostgreSQL `PANIC` before starting another fresh fixture.
+
+On 2026-12-21, ext4 run `run-07EOUk` completed in 506.88 s of measured
+pgbench wall time at 197.3 TPS. Transaction p50/p95/p99 were
+4.923/6.021/7.734 ms. The measured interval crossed a 16 MiB segment
+boundary, with 100,010 WAL writes, 100,001 WAL fsyncs and 100,001 durable
+snapshot advances. All 100,000 transaction samples were contiguous.
+The complete set of 100,128 rows including warmup verified before and
+after a 142 ms clean restart. Only the runner hash changed relative to
+the shorter diagnostic reproductions. This single successful run did
+not reproduce the panic and does not establish a fix or power-loss safety.
 
 ## WSPDSEG4 comparison: 2026-12-20
 

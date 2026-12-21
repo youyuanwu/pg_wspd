@@ -15,10 +15,12 @@ mod process;
 mod results;
 
 use fixture::Fixture;
-use process::Processes;
+use process::{COMMAND_TIMEOUT, Processes};
 use results::{Counters, Cpu, Latency, Wal};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const ENDURANCE_INSERTS: usize = 100_000;
 
 #[derive(Parser)]
 #[command(about = "Compare PG19 WAL providers on fresh, disk-backed clusters")]
@@ -49,6 +51,8 @@ enum Profile {
     Diagnose,
     /// Release POSIX inserts with 1, 2 and 4 clients.
     Group,
+    /// Sustain one POSIX insert client at the 100 us commit-delay failure setting.
+    Endurance,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -96,7 +100,7 @@ impl Case {
                 )?;
             }
             Workload::Update => {
-                f.pgbench(&["-i", "-s", "1", "-q"], "init.out")?;
+                f.pgbench(&["-i", "-s", "1", "-q"], "init.out", COMMAND_TIMEOUT)?;
             }
         }
         Ok(())
@@ -137,7 +141,12 @@ impl Case {
             Workload::Insert => args.extend(["-D", &seq, "-f", "insert.sql"]),
             Workload::Update => args.push("-N"),
         }
-        results::throughput(&f.pgbench(&args, out)?, count)
+        let timeout = if count == ENDURANCE_INSERTS {
+            std::time::Duration::from_secs(1200)
+        } else {
+            COMMAND_TIMEOUT
+        };
+        results::throughput(&f.pgbench(&args, out, timeout)?, count)
     }
 
     fn verify(self, f: &Fixture) -> Result<String> {
@@ -217,7 +226,12 @@ fn measure(
         .as_nanos()
         .try_into()?;
     let wait_samples = if let Some(sampler) = sampler {
-        processes.wait(sampler, "wait sampler", &dir.join("waits.log"))?;
+        processes.wait(
+            sampler,
+            "wait sampler",
+            &dir.join("waits.log"),
+            COMMAND_TIMEOUT,
+        )?;
         Some(results::wait_samples(
             &fs::read_to_string(dir.join("waits.log"))?,
             case.clients,
@@ -320,41 +334,50 @@ fn main() -> Result<()> {
                 .into(),
         );
     }
-    let group = (args.profile == Profile::Group).then_some(Group {
-        commit_delay_us: args.commit_delay_us.unwrap_or(0),
-        commit_siblings: args.commit_siblings.unwrap_or(0),
-        sample_waits: args.sample_waits,
-    });
+    let group = match args.profile {
+        Profile::Group => Some(Group {
+            commit_delay_us: args.commit_delay_us.unwrap_or(0),
+            commit_siblings: args.commit_siblings.unwrap_or(0),
+            sample_waits: args.sample_waits,
+        }),
+        Profile::Endurance => Some(Group {
+            commit_delay_us: 100,
+            commit_siblings: 0,
+            sample_waits: false,
+        }),
+        _ => None,
+    };
     let processes = Processes::new()?;
     let bin = args.pg_bin.canonicalize()?;
     let exe = env::current_exe()?;
     let configure = output(Command::new(bin.join("pg_config")).arg("--configure"))?;
     let flags = output(Command::new(bin.join("pg_config")).arg("--cflags"))?;
-    let mut modes = vec![Mode::Native, Mode::NativeAdapter, Mode::PosixService];
-    let mut workloads = [Workload::Insert, Workload::Update].as_slice();
+    if args.profile != Profile::Smoke
+        && (cfg!(debug_assertions)
+            || configure.contains("--enable-cassert")
+            || !flags.split_whitespace().any(|s| matches!(s, "-O2" | "-O3")))
+    {
+        return Err("non-smoke profiles require optimized Rust and PostgreSQL builds; run just bench-init first".into());
+    }
+    let (mut modes, workloads) = match args.profile {
+        Profile::Smoke | Profile::Compare => (
+            vec![Mode::Native, Mode::NativeAdapter, Mode::PosixService],
+            [Workload::Insert, Workload::Update].as_slice(),
+        ),
+        Profile::Diagnose | Profile::Group | Profile::Endurance => {
+            (vec![Mode::PosixService], [Workload::Insert].as_slice())
+        }
+    };
     let mut otel = BTreeMap::new();
     let (clients, repetitions, transactions, warmup): (&[usize], _, _, _) = match args.profile {
         Profile::Smoke => (&[1, 4], 1, 16, 4),
-        Profile::Compare | Profile::Diagnose | Profile::Group => {
-            if cfg!(debug_assertions)
-                || configure.contains("--enable-cassert")
-                || !flags.split_whitespace().any(|s| matches!(s, "-O2" | "-O3"))
-            {
-                return Err("compare, diagnose and group require optimized Rust and PostgreSQL builds; run just bench-init first".into());
-            }
-            if args.profile != Profile::Compare {
-                modes = vec![Mode::PosixService];
-                workloads = &[Workload::Insert];
-                if args.profile == Profile::Diagnose {
-                    otel = diagnostic_env()?;
-                    (&[1], 1, 3072, 128)
-                } else {
-                    (&[1, 2, 4], 1, 3072, 128)
-                }
-            } else {
-                (&[1, 2, 4], 3, 3072, 128)
-            }
+        Profile::Compare => (&[1, 2, 4], 3, 3072, 128),
+        Profile::Diagnose => {
+            otel = diagnostic_env()?;
+            (&[1], 1, 3072, 128)
         }
+        Profile::Group => (&[1, 2, 4], 1, 3072, 128),
+        Profile::Endurance => (&[1], 1, ENDURANCE_INSERTS, 128),
     };
     fs::create_dir_all(&args.root)?;
     let root = args.root.canonicalize()?;
