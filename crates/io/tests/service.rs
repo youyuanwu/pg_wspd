@@ -170,7 +170,8 @@ impl Drop for Fixture {
         // Neither side can clean up after a joint service and PostgreSQL crash.
         Node::<ipc::Service>::list(&config, |node| {
             if let NodeState::Dead(view) = node {
-                view.try_remove_stale_resources().unwrap();
+                // Another cleaner may have finished since this node was listed.
+                view.blocking_remove_stale_resources(TIMEOUT).unwrap();
             }
             CallbackProgression::Continue
         })
