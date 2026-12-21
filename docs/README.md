@@ -96,7 +96,7 @@ After `just init`, `just storage-pg-test` imports a real PG19 checkpoint
 segment into the store, compares the raw files byte for byte and runs
 `pg_waldump` directly against the store. No server is needed for this test.
 
-`just check` runs formatting, Clippy, both storage suites, `just ipc-test`,
+`just check` runs formatting, Clippy, `just bench-test`, both storage suites, `just ipc-test`,
 `just provider-test` (the fork's C provider, admission and offline guards),
 `just test` (Rust provider) and `just recovery-test` (uninstalled IPC adapter).
 The recovery-only cases stop after handoff. The live cases also start
@@ -106,6 +106,12 @@ local PG19 installation to check [consumer refusals](architecture/wal-access-pat
 It enables the service's test-only `fault-injection` feature for
 [lost replies, interrupted recovery and joint crashes](architecture/recovery.md#external-failure-tests).
 Ordinary service builds contain no crash trigger.
+
+[GitHub Actions CI](../.github/workflows/ci.yml) runs `just init` and `just check`
+on Ubuntu 24.04 for pull requests, pushes to `main` and manual runs. It runs
+Rust tests serially, also lints the test-only and telemetry features, and
+checks OTLP export, real-time IPC deadlines and `just bench-smoke`. The smoke
+run checks routing and restart correctness, not performance thresholds.
 
 `just test` installs the extension and uses PostgreSQL's TAP harness to
 exercise late loading, shared counters, crash replay and an incomplete
