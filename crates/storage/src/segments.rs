@@ -6,7 +6,10 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind},
     ops::Range,
-    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -18,9 +21,18 @@ use super::{
     init_wal_directory, lock_directory, open_directory, open_file,
 };
 
+macro_rules! wal_io {
+    ($name:literal, $operation:expr) => {{
+        #[cfg(feature = "telemetry")]
+        let _span = tracing::info_span!($name).entered();
+        $operation
+    }};
+}
+
 #[cfg(test)]
 mod crash_tests;
 mod journal;
+mod undo;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +48,8 @@ pub struct SegmentSnapshot {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     config: StoreConfig,
+    undo_device: u64,
+    undo_inode: u64,
     snapshot: SegmentSnapshot,
     segments: VecDeque<Image>,
 }
@@ -77,6 +91,7 @@ pub struct SegmentStore {
     directory: File,
     manifest: Manifest,
     dirty: BTreeSet<u64>,
+    undo_slots: u64,
     protect_before: Option<u64>,
     write_end: u64,
     fenced: bool,
@@ -84,6 +99,30 @@ pub struct SegmentStore {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
+}
+
+fn reserve(file: &File, offset: u64, length: u64) -> io::Result<()> {
+    let offset = i64::try_from(offset).map_err(|_| corrupt("WAL file offset overflow"))?;
+    let length = i64::try_from(length).map_err(|_| corrupt("WAL file length overflow"))?;
+    // posix_fallocate returns the error number directly, not through errno.
+    let error = unsafe { libc::posix_fallocate(file.as_raw_fd(), offset, length) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
+fn sync_file(file: &File, new_or_extended: bool) -> io::Result<()> {
+    // fdatasync includes the extent mappings needed to read newly written
+    // sparse blocks. Existing images do not depend on inode timestamps.
+    wal_io!(
+        "file.sync",
+        if new_or_extended {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        }
+    )
 }
 
 impl SegmentStore {
@@ -104,11 +143,13 @@ impl SegmentStore {
         Self::validate(config)?;
         DirBuilder::new().mode(0o700).create(path.as_ref())?;
         let (root, directory) = lock_directory(path.as_ref())?;
-        DirBuilder::new().mode(0o700).create(root.join("undo"))?;
+        let undo = undo::create(&root)?;
         init_wal_directory(&root, &directory)?;
         let first = config.start_lsn / u64::from(config.segment_size);
         let manifest = Manifest {
             config,
+            undo_device: undo.dev(),
+            undo_inode: undo.ino(),
             snapshot: SegmentSnapshot {
                 id: 1,
                 first_segno: first,
@@ -119,7 +160,7 @@ impl SegmentStore {
         };
         let store = Self::new(root, directory, manifest);
         store.publish_retention(first)?;
-        store.publish()?;
+        store.init_manifest()?;
         Ok(store)
     }
 
@@ -153,6 +194,7 @@ impl SegmentStore {
             directory,
             manifest,
             dirty: BTreeSet::new(),
+            undo_slots: 0,
             protect_before: None,
             write_end: 0,
             fenced: false,
@@ -201,6 +243,10 @@ impl SegmentStore {
         Ok(file)
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.read_block", skip_all)
+    )]
     fn block(&self, file: &File, index: usize, offset: u32, buf: &mut [u8]) -> io::Result<()> {
         read_exact(file, offset.into(), buf)?;
         let image = &self.manifest.segments[index];
@@ -301,7 +347,7 @@ impl SegmentStore {
 
     fn allocate(&mut self, segno: u64) -> io::Result<File> {
         self.check_unallocated(segno)?;
-        self.save_undo(segno * self.size(), &[])?;
+        self.save_undo(segno * self.size(), 0, &[])?;
         let file = open_file(&self.path(segno), true)?;
         file.set_len(self.size())?;
         let meta = file.metadata()?;
@@ -317,6 +363,10 @@ impl SegmentStore {
 
     /// Replace the stable page image, optionally clearing the rest of its
     /// final WAL page. Never turn protected initialized space into written WAL.
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.write", skip_all)
+    )]
     pub fn write(
         &mut self,
         segno: u64,
@@ -361,22 +411,40 @@ impl SegmentStore {
             self.file(segno)?
         };
         let unit = self.unit();
-        let mut buf = vec![0; unit as usize];
-        for pos in (offset - offset % unit..clear_end).step_by(unit as usize) {
-            self.block(&file, index, pos, &mut buf)?;
-            let lsn = base + u64::from(pos);
-            if self.dirty.insert(lsn) && segno < self.manifest.snapshot.next_segno {
-                self.save_undo(lsn, &buf)?;
+        let mut start = offset - offset % unit;
+        let limit = clear_end.next_multiple_of(unit);
+        // One unaligned 64 KiB request can touch one extra protection unit.
+        let mut buf = vec![0; (limit - start).min(undo::BATCH_BYTES + unit) as usize];
+        while start < limit {
+            let len = buf.len().min((limit - start) as usize);
+            let blocks = &mut buf[..len];
+            let mut mask = 0;
+            for (i, block) in blocks.chunks_exact_mut(unit as usize).enumerate() {
+                let pos = start + i as u32 * unit;
+                self.block(&file, index, pos, block)?;
+                if self.dirty.insert(base + u64::from(pos))
+                    && segno < self.manifest.snapshot.next_segno
+                {
+                    mask |= 1 << i;
+                }
             }
-            let from = offset.max(pos);
-            let to = clear_end.min(pos + unit);
-            let part = &mut buf[(from - pos) as usize..(to - pos) as usize];
-            let n = part.len().min(bytes.len());
-            part[..n].copy_from_slice(&bytes[..n]);
-            bytes = &bytes[n..];
-            part[n..].fill(0);
-            file.write_all_at(part, from.into())?;
-            self.manifest.segments[index].checksums[(pos / unit) as usize] = crc32fast::hash(&buf);
+            if mask != 0 {
+                self.save_undo(base + u64::from(start), mask, blocks)?;
+            }
+            for (i, block) in blocks.chunks_exact_mut(unit as usize).enumerate() {
+                let pos = start + i as u32 * unit;
+                let from = offset.max(pos);
+                let to = clear_end.min(pos + unit);
+                let part = &mut block[(from - pos) as usize..(to - pos) as usize];
+                let n = part.len().min(bytes.len());
+                part[..n].copy_from_slice(&bytes[..n]);
+                bytes = &bytes[n..];
+                part[n..].fill(0);
+                wal_io!("wal.write_block", file.write_all_at(part, from.into()))?;
+                self.manifest.segments[index].checksums[(pos / unit) as usize] =
+                    crc32fast::hash(block);
+            }
+            start += len as u32;
         }
         self.manifest.segments[index].replace(offset, end, clear_end);
         self.write_end = self.write_end.max(base + u64::from(end));
@@ -412,6 +480,10 @@ impl SegmentStore {
     }
 
     /// Publish all dirty images, including rewrites at an unchanged receipt.
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.flush", skip_all)
+    )]
     pub fn flush(&mut self, through: u64) -> io::Result<SegmentSnapshot> {
         let protect = self.writable()?;
         if self.manifest.segments.is_empty() || !(protect..=self.write_end).contains(&through) {
@@ -432,15 +504,21 @@ impl SegmentStore {
         self.sync_dirty()?;
         self.advance(through)?;
         self.publish()?;
-        self.clear_undo()?;
+        // Only the durable manifest makes the previous undo slots reusable.
+        self.undo_slots = 0;
         self.dirty.clear();
         self.protect_before = Some(through);
         self.fenced = false;
         self.snapshot()
     }
 
+    #[cfg_attr(
+        feature = "telemetry",
+        tracing::instrument(name = "wal.sync_dirty", skip_all)
+    )]
     fn sync_dirty(&self) -> io::Result<()> {
         let mut buf = vec![0; self.unit() as usize];
+        let mut created = false;
         let mut iter = self.dirty.iter().copied().peekable();
         while let Some(&lsn) = iter.peek() {
             let segno = lsn / self.size();
@@ -449,9 +527,17 @@ impl SegmentStore {
             while let Some(pos) = iter.next_if(|&pos| pos / self.size() == segno) {
                 self.block(&file, index, (pos % self.size()) as u32, &mut buf)?;
             }
-            file.sync_all()?;
+            let new_segment = segno >= self.manifest.snapshot.next_segno;
+            sync_file(&file, new_segment)?;
+            created |= new_segment;
         }
-        open_directory(&self.root.join("pg_wal"))?.sync_all()
+        // Still reject a missing or symlinked directory on every publication.
+        // Retirement synchronizes its own unlink before releasing capacity.
+        let wal = open_directory(&self.root.join("pg_wal"))?;
+        if created {
+            wal_io!("directory.sync", wal.sync_all())?;
+        }
+        Ok(())
     }
 
     fn advance(&mut self, through: u64) -> io::Result<()> {

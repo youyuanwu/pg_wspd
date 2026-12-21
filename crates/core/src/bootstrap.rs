@@ -333,7 +333,7 @@ pub(super) fn start_external(
     cutover: bool,
     server: Option<u128>,
 ) -> io::Result<pg_wspd_protocol::external::Handoff> {
-    use pg_wspd_protocol::external::{Binding, Client, Conversion, Pending};
+    use pg_wspd_protocol::external::{Binding, Client, Conversion, Pending, wait};
 
     check_profile()?;
     let data = Path::new(".");
@@ -348,7 +348,7 @@ pub(super) fn start_external(
         }
         match binding.phase(data)? {
             Conversion::Active if cutover => {
-                return Client::restart(directory, binding, server, super::ipc::wait);
+                return Client::restart(directory, binding, server, wait);
             }
             Conversion::Active | Conversion::Retiring if !cutover => {
                 return Err(invalid(
@@ -406,8 +406,7 @@ pub(super) fn start_external(
 
         (Some(source), plan, inventory, binding)
     };
-    let (mut client, binding, snapshot) =
-        Client::reserve(directory, binding, &inventory, super::ipc::wait)?;
+    let (mut client, binding, snapshot) = Client::reserve(directory, binding, &inventory, wait)?;
     plan.identity = binding.identity;
     let size = u64::from(identity.segment_size);
     if snapshot.through == 0 {

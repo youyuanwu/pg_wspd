@@ -6,7 +6,7 @@ use std::{
 };
 
 use pg_wspd_protocol::{
-    external::{Binding, Client, Handoff, Start},
+    external::{Binding, Client, Handoff, Start, wait},
     load_record,
 };
 
@@ -40,11 +40,6 @@ unsafe impl GlobalAlloc for CountAllocations {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
-}
-
-fn wait(remaining: Duration) -> io::Result<()> {
-    thread::sleep(remaining.min(Duration::from_millis(1)));
-    Ok(())
 }
 
 fn persist(binding: Binding) -> io::Result<()> {
@@ -127,6 +122,17 @@ fn claim(role: &str) {
     assert!(Client::start(&ipc, renew, None, wait, persist).is_err());
     assert_eq!(early.status().unwrap(), grant.snapshot);
     match role {
+        #[cfg(feature = "telemetry")]
+        "telemetry" => {
+            startup.resume(BASE).unwrap();
+            let payload = b"private WAL payload";
+            early.write(1, 0, payload, 0).unwrap();
+            let through = BASE + payload.len() as u64;
+            early.flush(through).unwrap();
+            early.write(1, payload.len() as u32, b"tail", 0).unwrap();
+            early.flush(through).unwrap();
+            early.flush(through + 4).unwrap();
+        }
         "first" => {
             assert_eq!(id.generation, 1);
             assert_eq!(grant.snapshot.through, 0);
@@ -241,9 +247,10 @@ fn claim(role: &str) {
             assert!(checkpointer.remove(2).is_err());
             assert_eq!(early.status().unwrap().first_segno, 2);
             early.write(3, 0, b"reused", 0).unwrap();
-            fs::write("target/images/next", "block publication").unwrap();
+            fs::rename("target/images/segments", "target/images/held").unwrap();
             assert!(early.flush(2 * BASE + 9).is_err());
             assert!(startup.status().is_err());
+            fs::rename("target/images/held", "target/images/segments").unwrap();
         }
         "reclaimed" => {
             // Reopen after retirement but before a successful data barrier.
@@ -269,8 +276,16 @@ fn service(root: &Path) -> Service {
 }
 
 fn service_with_capacity(root: &Path, capacity: u64) -> Service {
+    start_service(
+        root,
+        capacity,
+        Command::new(env!("CARGO_BIN_EXE_pg_wspd_io")),
+    )
+}
+
+fn start_service(root: &Path, capacity: u64, mut command: Command) -> Service {
     let ipc = root.join("ipc");
-    let child = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"))
+    let child = command
         .env("PG_WSPD_TEST_CRASH_AFTER", root.join("crash-after"))
         .arg("external")
         .arg(root.join("target"))
@@ -294,6 +309,106 @@ fn service_with_capacity(root: &Path, capacity: u64) -> Service {
         }
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn otlp_export() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+
+    if let Ok(role) = env::var(CHILD) {
+        return claim(&role);
+    }
+    for sampler in ["always_off", "always_on"] {
+        let root = Fixture::new();
+        fs::create_dir(root.path().join("target")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pg_wspd_io"));
+        command
+            .env_clear()
+            .env(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                format!("http://{}", listener.local_addr().unwrap()),
+            )
+            .env("OTEL_TRACES_SAMPLER", sampler)
+            .env("OTEL_BSP_SCHEDULE_DELAY", "60000");
+        let service = start_service(root.path(), 2 * BASE, command);
+        assert!(
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", "external::otlp_export"])
+                .current_dir(root.path())
+                .env(CHILD, "telemetry")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut exports = std::collections::BTreeMap::new();
+        thread::scope(|scope| {
+            let shutdown = scope.spawn(move || drop(service));
+            while !shutdown.is_finished() {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("OTLP receiver: {e}"),
+                };
+                stream.set_read_timeout(Some(super::TIMEOUT)).unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).unwrap() > 0);
+                }
+                let path = headers.split_whitespace().nth(1).unwrap().to_owned();
+                let length = headers
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|s| s.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                exports.insert(path, String::from_utf8_lossy(&body).into_owned());
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let metrics = &exports["/v1/metrics"];
+        for name in ["requests", "errors", "duration"] {
+            assert!(metrics.contains(&format!("pg_wspd.storage.{name}")));
+        }
+        if sampler == "always_on" {
+            let traces = &exports["/v1/traces"];
+            // Creation, an existing-file rewrite and a receipt-only advance.
+            // Only initial retention publication and segment creation sync directories.
+            assert_eq!(traces.matches("wal.sync_dirty").count(), 3);
+            assert_eq!(traces.matches("directory.sync").count(), 2);
+            for name in [
+                "storage.request",
+                "wal.save_undo",
+                "wal.publish_manifest",
+                "manifest.slot_sync",
+                "manifest.seal_sync",
+                "wal.write_block",
+            ] {
+                assert!(traces.contains(name), "missing {name}");
+            }
+        } else {
+            assert!(!exports.contains_key("/v1/traces"));
+        }
+        assert!(
+            exports
+                .values()
+                .all(|data| !data.contains("private WAL payload"))
+        );
     }
 }
 

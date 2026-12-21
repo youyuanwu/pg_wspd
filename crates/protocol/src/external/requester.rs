@@ -1,6 +1,10 @@
 use super::*;
+use std::os::{
+    fd::{AsFd, BorrowedFd},
+    unix::net::UnixDatagram,
+};
 
-type Wait = fn(Duration) -> io::Result<()>;
+type Wait = fn(BorrowedFd<'_>, Duration) -> io::Result<()>;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Handoff {
@@ -13,6 +17,8 @@ pub struct Handoff {
 
 pub struct Client {
     channel: Channel<Header, Response>,
+    socket: UnixDatagram,
+    wait: Wait,
     identity: Identity,
     recovery: Option<Handoff>,
     import: Option<Snapshot>,
@@ -24,14 +30,20 @@ fn corrupt(message: &'static str) -> io::Error {
 
 impl Client {
     fn open(root: &Path, identity: Identity, server: Option<u128>, wait: Wait) -> io::Result<Self> {
-        let mut channel = Channel::open(root, NAME, server, wait)?;
+        let mut channel = Channel::open(root, NAME, server)?;
         channel.watch_server(root)?;
         Ok(Self {
+            socket: wake::connect(root, channel.id())?,
+            wait,
             channel,
             identity,
             recovery: None,
             import: None,
         })
+    }
+
+    pub fn notification_fd(&self) -> BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 
     /// Reserve a generation, publish the binding locally, then confirm it
@@ -348,8 +360,9 @@ impl Client {
         } else {
             ORDINARY
         };
+        let wake = client::Wait::Notify(&self.socket, self.wait);
         self.channel
-            .exchange(header, bytes, timeout, |reply, payload| {
+            .exchange(header, bytes, timeout, wake, |reply, payload| {
                 if reply.request != header {
                     return Err(corrupt("mismatched external WAL reply"));
                 }

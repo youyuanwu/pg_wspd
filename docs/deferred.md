@@ -22,13 +22,26 @@ do not establish power-loss durability or authorize production use.
 - [x] **Demonstrate [safe generation recovery after allocator aborts](architecture/recovery.md#allocator-abort-recovery).**
   Tested actual backend allocation failures on write, split and flush loans
   and while constructing a lost-reply error. The IPC path still allocates.
+- [ ] **Diagnose the [commit delay sweep write panic](benchmarks.md#short-commit-delay-sweep).**
+  The published WAL checksums and commit count matched the completed client
+  samples. The [100,000-insert endurance run](benchmarks.md#disk-backed-endurance)
+  did not reproduce the failure. Capture the
+  [callback diagnostic](architecture/wal-storage.md#critical-sections-and-failures)
+  and matching PostgreSQL `PANIC` on recurrence. Preserve generation
+  fencing and never retry an ambiguous write.
 - [ ] **Validate power-loss durability.** Interrupt power around data sync,
   manifest publication and barrier acknowledgement on the target storage.
   Compare recovered transactions with a separately persisted client log.
   Process-kill tests alone do not establish this guarantee.
 - [ ] **Benchmark native and external WAL** with the same workload and
   durability settings. Compare commit latency, throughput, WAL lock waits,
-  IPC and flush costs, and recovery time.
+  IPC and flush costs, and recovery time. The [fixed-work runner](benchmarks.md)
+  measures whole transactions, WAL I/O, CPU and clean restart. See the
+  [WSPDSEG5 comparison](benchmarks.md#wspdseg5-comparison-2026-12-20),
+  [group commit and sampled WAL lock waits](benchmarks.md#group-commit-and-wal-lock-waits),
+  [conditional commit delay](benchmarks.md#requiring-an-active-sibling)
+  and [original service-side sync breakdown](benchmarks.md#single-client-trace-results).
+  Add commit-only latency, exact lock wait times, isolated IPC and crash-redo measurements.
 - [ ] **Decide whether to enable production activation.** Review the
   acceptance results, durability evidence, benchmarks and unresolved risks,
   including any changes to [startup WAL ordering](#end-of-recovery-crash-window).

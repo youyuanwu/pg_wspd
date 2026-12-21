@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
 };
 
 use pg_wspd_storage::{Recovery, SegmentStore, Stop, StoreConfig, WalStore};
@@ -169,15 +169,220 @@ fn surviving_engine_recovers_under_lock_and_fences_failed_publication() {
 
     store.resume(published.id, START + 512).unwrap();
     store.write(5, 512, b"tail", 508).unwrap();
-    fs::write(path.join("next"), "prevent manifest publication").unwrap();
+    fs::rename(path.join("segments"), path.join("held")).unwrap();
     assert!(store.flush(START + 516).is_err());
     assert!(store.snapshot().is_err());
     assert!(store.recover().is_err());
     drop(store);
+    fs::rename(path.join("held"), path.join("segments")).unwrap();
     let mut store = SegmentStore::open(&path, config).unwrap();
     assert_eq!(store.snapshot().unwrap(), published);
     store.read(5, 0, &mut buf).unwrap();
     assert_eq!(buf, [7; 4096]);
+}
+
+#[test]
+fn legacy_segment_manifest_is_rejected_before_reconciliation() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    fs::create_dir(&path).unwrap();
+    fs::create_dir(path.join("undo")).unwrap();
+    fs::write(path.join("undo/next"), b"pending").unwrap();
+    for magic in ["WSPDSEG2", "WSPDSEG3", "WSPDSEG4"] {
+        let mut bytes = magic.as_bytes().to_vec();
+        bytes.extend_from_slice(b"{}");
+        bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
+        fs::write(path.join("segments"), bytes).unwrap();
+        let error = SegmentStore::open(&path, CONFIG).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(magic));
+    }
+    assert_eq!(fs::read(path.join("undo/next")).unwrap(), b"pending");
+}
+
+#[test]
+fn damaged_published_slot_cannot_roll_back_an_acknowledged_flush() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.flush(START + 3).unwrap();
+    store.write(5, 3, b"ack", 0).unwrap();
+    let ack = store.flush(START + 6).unwrap();
+    drop(store);
+
+    // The prior manifest and undo would reconstruct a valid but stale image.
+    let active = path.join(format!("segments.{}", ack.id % 2));
+    File::options()
+        .write(true)
+        .open(active)
+        .unwrap()
+        .write_all_at(b"damaged", 16)
+        .unwrap();
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    let mut bytes = [0; 6];
+    File::open(path.join(FIRST))
+        .unwrap()
+        .read_exact_at(&mut bytes, 0)
+        .unwrap();
+    assert_eq!(&bytes, b"walack");
+}
+
+#[test]
+fn stale_publication_record_cannot_authorize_unrelated_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    let first = fs::read(path.join("segments")).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"wal", 0).unwrap();
+    store.flush(START + 1).unwrap();
+    store.flush(START + 3).unwrap();
+    drop(store);
+    // Both slots are intact, but neither corresponds to the valid old seal.
+    fs::write(path.join("segments"), &first).unwrap();
+    assert_eq!(
+        SegmentStore::open(&path, CONFIG).err().unwrap().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(path.join("segments")).unwrap(), first);
+}
+
+#[test]
+fn both_manifest_slots_grow_in_place_and_survive_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let size = 32 << 20;
+    let config = StoreConfig {
+        segment_size: size as u32,
+        block_size: 4096,
+        start_lsn: size,
+        capacity_bytes: size,
+        ..CONFIG
+    };
+    let mut store = SegmentStore::create(&path, config).unwrap();
+    let slots = || ["segments.0", "segments.1"].map(|name| fs::metadata(path.join(name)).unwrap());
+    let initial = slots();
+    store.resume(store.snapshot().unwrap().id, size).unwrap();
+    for offset in 0..3 {
+        store.write(1, offset, b"x", 0).unwrap();
+        store.flush(size + u64::from(offset) + 1).unwrap();
+    }
+    for (before, after) in initial.iter().zip(slots()) {
+        assert_eq!(before.ino(), after.ino());
+        assert!(after.len() > before.len());
+    }
+    drop(store);
+    let mut store = SegmentStore::open(&path, config).unwrap();
+    let mut data = [0; 3];
+    store.read(1, 0, &mut data).unwrap();
+    assert_eq!(&data, b"xxx");
+}
+
+#[test]
+fn undo_slots_survive_receipt_only_barriers_retirement_and_reuse() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    let undo = path.join("undo");
+    let original = fs::metadata(&undo).unwrap();
+    assert!(original.is_file() && original.blocks() > 0);
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"old", 0).unwrap();
+    store.write(6, 0, b"next", 0).unwrap();
+    let next = START + u64::from(SEGMENT);
+    store.flush(next + 1).unwrap();
+    let published = store.flush(next + 4).unwrap();
+    assert!(store.remove(5).unwrap());
+    // Both creation intents are stale, including one below the retention bound.
+    assert_eq!(store.recover().unwrap().first_segno, 6);
+    store.resume(published.id, next + 4).unwrap();
+    store.write(6, 4, b"tail", 0).unwrap();
+    assert_eq!(fs::metadata(&undo).unwrap().ino(), original.ino());
+    assert_eq!(fs::metadata(&undo).unwrap().len(), original.len());
+    drop(store);
+    let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+    let mut bytes = [1; 8];
+    store.read(6, 0, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"next\0\0\0\0");
+    assert!(!path.join(FIRST).exists());
+}
+
+#[test]
+fn undo_grows_and_restarts_at_slot_zero_after_same_snapshot_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let mut store = SegmentStore::create(&path, CONFIG).unwrap();
+    store.resume(store.snapshot().unwrap().id, START).unwrap();
+    store.write(5, 0, b"x", 0).unwrap();
+    let published = store.flush(START + 1).unwrap();
+    let undo = path.join("undo");
+    let initial = fs::metadata(&undo).unwrap().len();
+    store
+        .write(5, 1, &vec![7; SEGMENT as usize - 1], 0)
+        .unwrap();
+    store.write(6, 0, b"new", 0).unwrap();
+    assert!(fs::metadata(&undo).unwrap().len() > initial);
+    assert_eq!(store.recover().unwrap(), published);
+    store.resume(published.id, START + 1).unwrap();
+    // The shorter new prefix must not replay old same-version slots.
+    store.write(5, 8192, b"later", 0).unwrap();
+    drop(store);
+    let mut store = SegmentStore::open(&path, CONFIG).unwrap();
+    assert_eq!(store.snapshot().unwrap(), published);
+    let mut buf = vec![1; SEGMENT as usize];
+    store.read(5, 0, &mut buf).unwrap();
+    assert_eq!(buf[0], b'x');
+    assert!(buf[1..].iter().all(|&b| b == 0));
+    assert_eq!(
+        store.read(6, 0, &mut [0]).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+#[ignore = "fixed-work release benchmark; set TMPDIR to a disk-backed directory"]
+fn segment_write_batches() {
+    const SIZE: u32 = 16 << 20;
+    const BATCH: usize = 64 << 10;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store");
+    let config = StoreConfig {
+        segment_size: SIZE,
+        start_lsn: SIZE.into(),
+        capacity_bytes: SIZE.into(),
+        ..CONFIG
+    };
+    let mut store = SegmentStore::create(&path, config).unwrap();
+    store
+        .resume(store.snapshot().unwrap().id, config.start_lsn)
+        .unwrap();
+    store.write(1, 0, b"x", 0).unwrap();
+    store.flush(config.start_lsn + 1).unwrap();
+    let mut expected = vec![0; SIZE as usize];
+    expected[0] = b'x';
+    for (i, chunk) in expected.chunks_mut(BATCH).enumerate().skip(1) {
+        chunk.fill(i as u8);
+    }
+    let start = std::time::Instant::now();
+    for (i, chunk) in expected.chunks(BATCH).enumerate().skip(1) {
+        store.write(1, (i * BATCH) as u32, chunk, 0).unwrap();
+        store
+            .flush(config.start_lsn + ((i + 1) * BATCH) as u64)
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    drop(store);
+    let mut store = SegmentStore::open(&path, config).unwrap();
+    let mut actual = vec![0; expected.len()];
+    let spans = store.read(1, 0, &mut actual).unwrap();
+    assert_eq!(spans, [0..1, BATCH as u32..SIZE]);
+    assert!(actual == expected);
+    println!("255 x 64 KiB write + flush: {elapsed:?}");
 }
 
 #[test]
@@ -271,6 +476,8 @@ fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
         "retention",
         "missing-retention",
         "undo",
+        "replaced-undo",
+        "short-undo",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("store");
@@ -303,8 +510,20 @@ fn segment_integrity_failures_never_become_unallocated_or_initialized_space() {
             "missing-retention" => fs::remove_file(path.join("retention")).unwrap(),
             "undo" => {
                 store.write(5, 3, b"new", 0).unwrap();
-                fs::write(path.join(format!("undo/{START:016X}")), b"corrupt").unwrap();
+                File::options()
+                    .write(true)
+                    .open(path.join("undo"))
+                    .unwrap()
+                    .write_all_at(b"corrupt", 0)
+                    .unwrap();
             }
+            "replaced-undo" => {
+                fs::rename(path.join("undo"), path.join("previous")).unwrap();
+                fs::copy(path.join("previous"), path.join("undo")).unwrap();
+                assert!(store.write(5, 3, b"new", 0).is_err());
+                assert!(store.snapshot().is_err());
+            }
+            "short-undo" => fs::write(path.join("undo"), b"short").unwrap(),
             _ => unreachable!(),
         }
         if matches!(damage, "missing" | "short" | "zero-space" | "replacement") {

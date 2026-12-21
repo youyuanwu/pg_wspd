@@ -456,7 +456,7 @@ fn cancel_during_critical_write() {
     )
     .unwrap();
     // Both sessions attached before the stop. Cancel only once the writer
-    // is polling for an IPC reply, not while it is preparing the statement.
+    // is waiting for an IPC reply, not while it is preparing the statement.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         writeln!(
@@ -645,6 +645,11 @@ fn rust_unwind_fences_attached_writers() {
     .unwrap();
     assert!(!writer.wait_with_output().unwrap().status.success());
     wait_for_exit(&pg, offset, "external WAL write failed");
+    let log = fs::read_to_string(path.join("postgres.log")).unwrap();
+    assert!(
+        log[offset..].contains("external WAL write: generation already fenced"),
+        "{log}"
+    );
     start(&pg);
     check_acks(&pg);
     run(pg.ctl().args(["-m", "fast", "stop"]));
@@ -858,8 +863,6 @@ fn crash_inside_switch_padding() {
     let data = path.join("data");
     let log = path.join("postgres.log");
     let armed = path.join("crash-after");
-    // The switch backend evicts one page at a time. Let the WAL writer
-    // flush those pages while the backend is still filling the segment.
     owner_start(
         &pg,
         &format!("{SETTINGS} -c wal_writer_delay=1ms -c wal_writer_flush_after=0"),
@@ -867,6 +870,18 @@ fn crash_inside_switch_padding() {
         false,
         None,
     );
+    sql(
+        &pg,
+        &format!(
+            "CREATE FUNCTION hold_switch(bigint) RETURNS void AS '{}',
+             'pg_wspd_test_hold_switch_wrapper' LANGUAGE C STRICT",
+            test_library().display()
+        ),
+    );
+    // Resolve the new pg_proc entry before CHECKPOINT so a hint-bit FPI
+    // cannot displace the switch record after we sample its exact LSN.
+    sql(&pg, "SELECT hold_switch(NULL)");
+    let (mut gate, _) = connected(&pg);
     sql(&pg, "CREATE TABLE ack (i int PRIMARY KEY)");
     sql(&pg, "CHECKPOINT");
     let redo: u64 = sql(&pg, "SELECT redo_lsn - '0/0' FROM pg_control_checkpoint()")
@@ -882,12 +897,23 @@ fn crash_inside_switch_padding() {
     assert_eq!(sql(&pg, "SHOW wal_buffers"), "128kB");
     assert_eq!(redo / SIZE, segno);
     let offset = fs::metadata(&log).unwrap().len() as usize;
+    // Without a gate, the switch backend can reacquire WALWriteLock for
+    // every eviction and finish the segment before the WAL writer runs.
     fs::write(&armed, "flush").unwrap();
+    writeln!(
+        gate.stdin.as_mut().unwrap(),
+        "SELECT hold_switch({});",
+        switch + 24
+    )
+    .unwrap();
     let result = pg
         .psql()
         .args(["-c", "SELECT pg_switch_wal()"])
         .output()
         .unwrap();
+    let gate = gate.wait_with_output().unwrap();
+    let gate_error = String::from_utf8_lossy(&gate.stderr);
+    assert!(!gate_error.contains("ERROR:"), "{gate_error}");
     assert!(!result.status.success());
     wait_for_exit(&pg, offset, "external WAL flush failed");
     lost(service);

@@ -37,6 +37,13 @@ after a checkpoint. See the
 [acceptance gates](deferred.md#required-before-enabling-the-first-external-primary).
 Do not remove native WAL or use a staged target for crash recovery.
 
+The test-only external segment store uses [alternating manifest slots](architecture/wal-storage.md#alternating-manifest-slots)
+and a [reusable undo file](architecture/wal-storage.md#reusable-undo-journal).
+`WSPDSEG5` batches undo preimages and requires a fresh disposable cluster
+and a new empty target.
+Older segment formats are rejected, not upgraded. The append and staging
+formats are unchanged.
+
 | Question | Document |
 | --- | --- |
 | Where does the PostgreSQL fork dispatch WAL I/O? | [PostgreSQL WAL provider API](architecture/postgresql-wal-api.md) |
@@ -44,6 +51,8 @@ Do not remove native WAL or use a staged target for crash recovery.
 | How do multiple clients write, flush and read WAL? | [Standalone IPC service and client](architecture/ipc.md) |
 | How does a cluster start and recover without local segments? | [Bootstrap and recovery](architecture/recovery.md) |
 | Which PostgreSQL consumers need to use the provider? | [WAL access paths](architecture/wal-access-paths.md) |
+| How can I compare native and external WAL? | [Fixed-work WAL benchmarks](benchmarks.md) |
+| Which service operations account for WAL latency? | [OpenTelemetry diagnostics](benchmarks.md#opentelemetry-diagnostics) |
 | What must be checked before enabling each feature? | [Deferred work and acceptance checklist](deferred.md) |
 
 ## Standalone POSIX WAL store

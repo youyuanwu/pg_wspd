@@ -62,8 +62,12 @@ fn expect_panic(pg: &Postgres<'_>, case: &str) {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line.trim(), "1");
-    let (len, expected) = match case {
-        "capacity" => (1_200_000, "external WAL write failed"),
+    let (len, expected, detail) = match case {
+        "capacity" => (
+            1_200_000,
+            "external WAL write failed",
+            "external WAL write: StorageFull: WAL segment capacity exhausted",
+        ),
         "service-loss" => {
             fs::write("attached", "").unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -71,11 +75,19 @@ fn expect_panic(pg: &Postgres<'_>, case: &str) {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(5));
             }
-            (64, "external WAL write failed")
+            (
+                64,
+                "external WAL write failed",
+                "external WAL write: NotConnected: WAL storage owner changed",
+            )
         }
         "failure" => {
-            fs::write("target/images/next", "block manifest publication").unwrap();
-            (64, "external WAL flush failed")
+            fs::rename("target/images/segments", "target/images/held").unwrap();
+            (
+                64,
+                "external WAL flush failed",
+                "external WAL flush: Other:",
+            )
         }
         _ => unreachable!(),
     };
@@ -101,9 +113,17 @@ fn expect_panic(pg: &Postgres<'_>, case: &str) {
     let log = fs::read_to_string("postgres.log").unwrap();
     assert!(
         log.lines()
+            .any(|line| line.starts_with("pg_wspd[") && line.contains(detail)),
+        "{log}"
+    );
+    assert!(
+        log.lines()
             .any(|line| line.contains("PANIC") && line.contains(expected)),
         "{log}"
     );
+    if case == "failure" {
+        fs::rename("target/images/held", "target/images/segments").unwrap();
+    }
     no_local_segments();
 }
 

@@ -50,9 +50,41 @@ storage-pg-test:
 ipc-test:
     cargo test --locked -p pg_wspd_protocol -p pg_wspd_io
 
+bench-build:
+    cargo build --locked -p pg_wspd_bench -p pg_wspd_io -p pg_wspd --features pg_wspd/recovery-test
+
+bench-test:
+    cargo test --locked -p pg_wspd_bench
+
+bench-smoke: bench-build
+    target/debug/pg_wspd_bench smoke --pg-bin "$PGRX_HOME/pg19/bin"
+
+bench-init:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "$PGRX_HOME/build/bench"
+    cd "$PGRX_HOME/build/bench"
+    CFLAGS=-O2 "{{justfile_directory()}}/postgres/configure" --prefix="$PGRX_HOME/bench" \
+        --enable-wal-storage-manager --enable-depend --without-icu --without-readline
+    make -s -j "$CARGO_BUILD_JOBS"
+    make -s install
+
+bench-release-build:
+    PGRX_PG_CONFIG_PATH="$PGRX_HOME/bench/bin/pg_config" \
+    cargo build --release --locked -p pg_wspd_bench -p pg_wspd_io -p pg_wspd --features pg_wspd/recovery-test
+
+bench-compare: bench-release-build
+    target/release/pg_wspd_bench compare --pg-bin "$PGRX_HOME/bench/bin"
+
+bench-diagnose:
+    PGRX_PG_CONFIG_PATH="$PGRX_HOME/bench/bin/pg_config" \
+    cargo build --release --locked -p pg_wspd_bench -p pg_wspd_io -p pg_wspd --features pg_wspd/recovery-test,pg_wspd_io/telemetry
+    target/release/pg_wspd_bench diagnose --pg-bin "$PGRX_HOME/bench/bin"
+
 check:
     cargo fmt --check
     cargo clippy --workspace --locked --all-targets -- -D warnings
+    just bench-test
     just storage-test
     just storage-pg-test
     just ipc-test

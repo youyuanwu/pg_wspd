@@ -249,13 +249,12 @@ protocol and storage engine. A later SPDK backend must pass the same tests.
 
 ### Crash-safe offset writes
 
-The [offset engine's journal](../../crates/storage/src/segments/journal.rs)
-uses a `segments` manifest (`WSPDSEG2`, JSON, CRC32) separate from the
-append-store manifest. It records file device and inode, one checksum per
-`max(wal_block_size, 4096)` bytes and sorted written spans. The prototype
-limits the serialized manifest to 64 MiB. Each `undo/` record is named by
-absolute block LSN and contains store ID, base snapshot ID, LSN, a full
-block (empty for a creation intent) and CRC32. Recovery
+The [offset engine](../../crates/storage/src/segments/journal.rs)
+uses alternating `WSPDSEG5` manifest slots separate from the append-store
+manifest. Each payload records the device and inode of the undo file
+and each segment, one segment checksum per `max(wal_block_size, 4096)`
+bytes and sorted written spans. The prototype limits the serialized
+manifest to 64 MiB. Recovery
 reads only a reconciled snapshot and ends before live writes begin. Live
 reads see accepted writes. No other process may read the private store
 directly while it is active.
@@ -267,13 +266,14 @@ directly while it is active.
 2. Before first modifying a published block since the last barrier, verify
    and save its complete preimage, including for initialized-zero blocks.
    Protect at least the WAL page or storage write unit, whichever is larger.
-   Record new-file creation intents too. Bind the journal to the manifest
-   version, checksum it and sync entries and directory before changing the
-   affected files. Never replace a preimage with a later unflushed rewrite.
-3. At a barrier, sync all dirty segments and directory entries. Atomically
-   publish the next checksummed manifest with inventory, coverage, block
-   checksums and barrier receipt; sync its directory before acknowledging
-   or retiring the journal. A same-offset rewrite is dirty even if the
+   Record new-file creation intents too. Bind each undo batch to the manifest
+   version and sync the journal file before changing any affected block.
+   Never replace a preimage with a later unflushed rewrite.
+3. At a barrier, sync all dirty segments. If any segment is new, sync
+   `pg_wal` once after those files and before manifest publication. Sync the
+   next manifest slot with inventory, coverage, block checksums and barrier
+   receipt, then sync its publication record before acknowledging or
+   reusing the journal. A same-offset rewrite is dirty even if the
    largest offset did not change. Never skip it based on LSN equality.
 4. On restart or ownership change, reconcile before granting any reads.
    With the old manifest, restore protected blocks and undo only journaled
@@ -287,9 +287,109 @@ A crash must expose the old or new image, never a mixture across pages or
 segments. A lost reply may leave the new image durable. This is atomic
 barrier publication, **not** atomic insertion of a whole WAL record.
 `SyncDataDirectory()` cannot provide this guarantee for an external store.
-The prototype syncs individual undo records and scans all retained images
+The prototype syncs each undo batch and scans all retained images
 on recovery. [Subprocess tests](../../crates/storage/src/segments/crash_tests.rs)
 exercise process death and interrupted rollback, not hardware power loss.
+
+For live writes, the service uses `fdatasync` for undo slots within the
+allocated journal and segments already in the published inventory. This
+persists data and the mappings needed to read it, including newly written
+sparse blocks. Recovery does not depend on inode timestamps. The service
+still uses `fsync` on undo creation and growth, on each new segment's
+first barrier, on restored segment data and on changed directories.
+Existing-file rewrites and receipt-only advances still open `pg_wal`
+without following symlinks but skip its `fsync`: they change no names.
+Retirement and recovery retain their own directory syncs. The
+[matched comparison](../benchmarks.md#data-sync-for-existing-files)
+changes the sync method, not the number or order of barriers.
+
+### Alternating manifest slots
+
+`WSPDSEG5` requires a fresh disposable cluster and an empty target.
+`WSPDSEG2` through `WSPDSEG4` are rejected before reconciliation; there is
+no upgrade path. Creation allocates `segments.0` and `segments.1` in
+64 KiB extents, initializes the first snapshot in slot 1, and syncs the
+files and their parent directory. Each slot can grow independently to
+64 MiB. Its 8-byte header holds the little-endian JSON length and CRC32.
+Bytes left over from a longer previous payload are not part of the record.
+
+For snapshot `N`, overwrite slot `N % 2` and `fdatasync` it. Only then
+overwrite and `fdatasync` the 40-byte publication record (`segments`).
+It contains `WSPDSEG5`, the 128-bit store ID, 64-bit snapshot ID, payload
+CRC32 and record CRC32. This record is a durable **lower bound**, not
+permission to fall back to whichever slot still parses. No rename or
+store directory sync is needed per data barrier. The independent retention
+record still uses atomic rename and directory sync.
+
+On open or ownership reset, stabilize both slot files before replay.
+Validate each complete payload's configuration, slot parity and inventory.
+Two valid slots must have consecutive IDs and the same undo file identity.
+
+- If the next write was interrupted and its slot fails checksum validation,
+  the remaining slot must match the publication record exactly. Losing the
+  acknowledged slot is fatal, even if undo could reconstruct the older one.
+- A complete next payload can survive without an acknowledgement. Its WAL
+  was synced before the payload write, so advance the publication record
+  before reconciling undo. Never select by WAL position: a rewrite can
+  change the image without changing the receipt.
+- A torn publication record is repairable only with both consecutive
+  slots intact, a failed record checksum, and bytes consistent with a mix
+  of those two records. A valid but unrelated record is rejected.
+
+Recovery syncs the selected publication record before touching undo. As
+before, verify every retained segment before permitting reads. The
+[matched comparison](../benchmarks.md#alternating-manifest-slots) measures
+the change in publication cost, not power-loss behavior.
+
+### Reusable undo journal
+
+The store uses a single [undo file](../../crates/storage/src/segments/undo.rs)
+named `undo` for both preimages and creation intents.
+
+Creation preallocates 1 MiB with `posix_fallocate` and syncs the file and
+its parent before publishing the initial manifest. The file grows in 1 MiB
+extents as required. A slot is two write units. The first holds a complete
+preimage; the second holds a header **only at the start of a batch**.
+Writing a continuation never touches its header unit, even when reusing
+slots from an older snapshot. At most one slot per retained unit is needed;
+a new segment needs just its creation intent. Budget up to twice the
+whole-segment capacity for the journal **in addition to** the segment files.
+
+Each 48-byte little-endian header contains the 128-bit store ID, 64-bit
+snapshot ID, starting slot and base block LSN, a 32-bit mask and a CRC32
+of those fields. Bit `i` selects the unit starting `i` units after the
+base. Only first modifications set bits. Pack the selected preimages in
+consecutive slots in increasing bit order. A zero mask denotes a one-slot
+creation intent at the start of a segment.
+
+The writer verifies all affected units before changing any in the batch.
+One 64 KiB IPC write fits in a batch even when unaligned (one extra unit).
+Larger direct storage calls use bounded batches. Write the continuations,
+then the first preimage and header, and sync the journal once before
+writing any segment bytes in that batch. Rewrites using only already
+protected units need no new undo sync.
+Only after the next manifest slot and publication record are durable can it
+reset the in-memory cursor. No undo files are renamed, unlinked or truncated
+on the live flush path. A shorter subsequent batch can leave older slots,
+including records for retired segments. These are not retained WAL and are
+not securely erased.
+
+Recovery stabilizes the observed manifest and undo file before replay. It
+requires contiguous current-version batches, checks store and slot identity,
+rejects duplicate preimages, and ignores valid older headers. Before replaying
+a batch, check **all** its preimages against the published segment checksums.
+An interrupted final append can leave a torn header or multiple incomplete
+preimages in any persistence order. Discard that batch only if no later
+current header exists and verification of every retained block and the
+inventory succeeds after replay of the earlier batches. A damaged last
+batch cannot excuse a missing preimage needed to reconstruct the snapshot.
+
+Rollback can resume writing under the **same** snapshot ID. After restoring,
+verifying and syncing the complete inventory, recovery truncates and syncs
+the journal if it saw current records or a torn tail. A crash before that
+reset can repeat rollback; the next writer preallocates space again on
+demand. With only older or unused slots, recovery preserves the allocation.
+See the [matched measurements](../benchmarks.md#batched-undo-synchronization).
 
 ### Durable segment removal
 
@@ -397,9 +497,21 @@ before returning success. A failed operation returns zero to core. A drop
 guard also fences the generation on Rust unwind before `pg_guard` translates
 the panic into a PostgreSQL error.
 
-Critical waits use PG's preallocated latch wait set with 1 ms timeouts and
-postmaster-death events only. They neither reset the backend latch nor run
-interrupt handlers. The [failure tests](../../crates/io/tests/service/failures.rs)
+On a normal callback failure, the test adapter fences first, then makes
+one best-effort write to standard error before returning zero. Look for
+`pg_wspd[PID] external WAL <operation>:` alongside the PostgreSQL `PANIC`.
+The line identifies an admission or fencing failure, or gives the I/O error
+kind and its message or OS error number. It uses a 512-byte stack buffer,
+does not dump the request, and does not enter PostgreSQL error handling.
+The diagnostic is not an acknowledgement. It can be missing after an
+allocator abort, unwind, process death or stderr failure.
+
+The adapter prepares one PostgreSQL wait set per process at attachment.
+Critical and checkpointer waits enable only the [reply socket](ipc.md#external-ipc-wakeups)
+and postmaster-death events, with a 10 ms maximum interval to recheck
+the response queue and service liveness. They neither reset the backend
+latch nor run interrupt handlers. Other backend waits also enable the
+latch and check for interrupts. The [failure tests](../../crates/io/tests/service/failures.rs)
 pause the service and cancel a backend during a split write. Cancellation
 must take effect after the critical wait, without losing the generation.
 A separate test induces a Rust unwind outside PG's critical section so

@@ -1,0 +1,19 @@
+[package]
+name = "pg_wspd_bench"
+description = "Fixed-work PG19 WAL comparisons on disposable clusters."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clap.workspace = true
+iceoryx2.workspace = true
+libc.workspace = true
+pg_wspd_protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+tempfile.workspace = true

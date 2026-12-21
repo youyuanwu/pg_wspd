@@ -17,6 +17,8 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 mod external;
 mod ownership;
 mod stage;
+#[cfg(feature = "telemetry")]
+mod telemetry;
 
 #[derive(Parser)]
 #[command(about = "Single-writer WAL storage service")]
@@ -130,18 +132,21 @@ fn serve(
     mut server: Server,
     mut handle: impl FnMut(Operation<'_>) -> io::Result<Progress>,
 ) -> io::Result<()> {
-    serve_loop(|| server.serve_one(&mut handle))
+    serve_loop(|| {
+        if !server.serve_one(&mut handle)? {
+            thread::sleep(Duration::from_micros(100));
+        }
+        Ok(())
+    })
 }
 
-fn serve_loop(mut serve_one: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+fn serve_loop(mut serve_one: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
     while !stop.load(Ordering::Relaxed) {
-        if !serve_one()? {
-            thread::sleep(Duration::from_micros(100));
-        }
+        serve_one()?;
     }
     Ok(())
 }

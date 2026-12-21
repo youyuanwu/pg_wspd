@@ -9,16 +9,27 @@ repository.workspace = true
 
 [features]
 fault-injection = []
+telemetry = [
+    "pg_wspd_storage/telemetry",
+    "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp",
+    "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber",
+]
 
 [dependencies]
 clap.workspace = true
 crc32fast.workspace = true
 getrandom.workspace = true
 libc.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
 pg_wspd_protocol.workspace = true
 pg_wspd_storage.workspace = true
 serde.workspace = true
 signal-hook.workspace = true
+tracing = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 iceoryx2.workspace = true
