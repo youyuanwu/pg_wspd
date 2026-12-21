@@ -29,8 +29,7 @@ pub fn cleanup_ipc(dir: &Path) -> Result<()> {
     Node::<ipc::Service>::list(&config, |node| {
         cleanup = match node {
             NodeState::Dead(view) => view
-                .try_remove_stale_resources()
-                .map(|_| ())
+                .blocking_remove_stale_resources(Duration::from_secs(2))
                 .map_err(|e| e.to_string()),
             _ => Err("IPC domain still in use".to_owned()),
         };
