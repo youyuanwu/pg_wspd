@@ -397,7 +397,7 @@ fn round_trip(ipc: &Path) -> io::Result<()> {
 The following describes the implemented v2 standalone and staging protocol,
 not the separate external segment protocol above.
 
-- [Version 2](../../crates/protocol/src/lib.rs) uses iceoryx2 0.10.1
+- [Version 2](../../crates/protocol/src/lib.rs) uses [iceoryx2](../../Cargo.toml)
   request/response, fixed-layout integer headers and raw byte slices.
   This is a same-host interface for matching builds. No process-local
   pointers or Rust-owned containers cross the shared-memory boundary.
