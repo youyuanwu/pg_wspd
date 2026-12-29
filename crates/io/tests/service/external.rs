@@ -144,7 +144,7 @@ fn claim(role: &str) {
             assert!(writer.write(1, ID.segment_size - 1, b"bad", 0).is_err());
             assert!(writer.write(u64::MAX, 0, b"bad", 0).is_err());
             assert!(writer.write(1, 0, &[0; MAX_PAYLOAD + 1], 0).is_err());
-            // iceoryx2 allocates one Rc per loan, independent of payload size.
+            // Allow at most one allocation per request, independent of payload size.
             let allocations = ALLOCATIONS.get();
             writer.write(1, 0, b"wal\0", 8188).unwrap();
             writer.write(1, 8192, &[7; MAX_PAYLOAD], 0).unwrap();

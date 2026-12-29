@@ -313,18 +313,19 @@ process, not the checkpointer, at the selected I/O completion:
 ### Allocator abort recovery
 
 `just recovery-test` runs [`allocator_abort_recovery`](../../crates/io/tests/service/failures.rs).
-Only the uninstalled [test adapter](../../crates/core/src/external.rs) can
-return a null allocation inside a selected backend's WAL request. The test
-requires the Rust allocation failure diagnostic and `SIGABRT` for that
-backend, not a simulated I/O error or a Rust panic.
+The uninstalled [test adapter](../../crates/core/src/external.rs) makes a
+single allocation at the armed request boundary and returns null from the
+selected backend's allocator. This does not depend on IPC loans allocating.
+The test requires the Rust allocation failure diagnostic and `SIGABRT` for
+that backend, not a simulated I/O error or a Rust panic.
 
-- With `restart_after_crash=on`, fail the first write loan, a second loan
-  after a successful 64 KiB chunk, and the flush loan after writing. PG19
+- With `restart_after_crash=on`, fail before the first write, before a second
+  chunk after a successful 64 KiB write, and before the flush. PG19
   must reset all children, pin the previous durable snapshot on the same
   service and resume in the next generation. A stale client cannot write
   and the unflushed transaction must be absent.
-- With automatic restart disabled, allow the flush loan but lose the reply
-  after publication by crashing the service. Fail allocation while building
+- With automatic restart disabled, allow the flush but lose the reply
+  after publication by crashing the service. Fail allocation while handling
   the client error. A replacement service and new postmaster must recover
   the transaction even though the client saw no success.
 

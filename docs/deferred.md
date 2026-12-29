@@ -20,8 +20,8 @@ do not establish power-loss durability or authorize production use.
   Checked allocation, IPC waits, interrupt handling and Rust error paths under
   `WALWriteLock`. Tested cancellation, unwinding and lost mutation replies.
 - [x] **Demonstrate [safe generation recovery after allocator aborts](architecture/recovery.md#allocator-abort-recovery).**
-  Tested actual backend allocation failures on write, split and flush loans
-  and while constructing a lost-reply error. The IPC path still allocates.
+  Tested backend allocation failures before write, split and flush requests
+  and while handling a lost-reply error.
 - [ ] **Diagnose the [commit delay sweep write panic](benchmarks.md#short-commit-delay-sweep).**
   The published WAL checksums and commit count matched the completed client
   samples. The [100,000-insert endurance run](benchmarks.md#disk-backed-endurance)

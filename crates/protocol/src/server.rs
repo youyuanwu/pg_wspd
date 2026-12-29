@@ -32,17 +32,15 @@ pub(super) fn node_pid(
     Node::<ipc::Service>::list(config, |node| {
         if let NodeState::Alive(node) = node
             && *node.id() == id
+            && node.details().is_some()
         {
-            pid = node
-                .details()
-                .as_ref()
-                .map(|d| d.process_id().value() as u32);
+            pid = Some(id.pid::<ipc::Service>().map(|pid| pid.value() as u32));
             return CallbackProgression::Stop;
         }
         CallbackProgression::Continue
     })
     .map_err(ipc_error)?;
-    Ok(pid)
+    pid.transpose().map_err(ipc_error)
 }
 
 pub(super) fn encode_error(error: io::Error, buffer: &mut [u8]) -> (u32, usize) {
