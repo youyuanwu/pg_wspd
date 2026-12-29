@@ -94,10 +94,11 @@ fn pg_wspd_test_io_unwind() {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Loan {
+enum AllocFault {
     Write,
     Split,
     Flush,
+    FlushError,
 }
 
 #[global_allocator]
@@ -106,20 +107,16 @@ static ALLOCATOR: TestAllocator = TestAllocator;
 struct TestAllocator;
 
 thread_local! {
-    static FAULT: Cell<Option<(Loan, usize)>> = const { Cell::new(None) };
-    static FAIL_NTH: Cell<usize> = const { Cell::new(0) };
+    static FAULT: Cell<Option<AllocFault>> = const { Cell::new(None) };
+    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 // Only the armed backend's selected IPC call can fail. Never allocate, log
 // or unwind inside the allocator; let Rust's real OOM handler abort it.
 unsafe impl GlobalAlloc for TestAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let n = FAIL_NTH.get();
-        if n != 0 {
-            FAIL_NTH.set(n - 1);
-            if n == 1 {
-                return std::ptr::null_mut();
-            }
+        if FAIL_NEXT.replace(false) {
+            return std::ptr::null_mut();
         }
         unsafe { System.alloc(layout) }
     }
@@ -135,27 +132,23 @@ fn pg_wspd_test_fail_alloc(point: &str) {
         error!("allocation faults require the cutover adapter");
     }
     FAULT.set(Some(match point {
-        "write" => (Loan::Write, 1),
-        "split" => (Loan::Split, 1),
-        "flush" => (Loan::Flush, 1),
-        // Allow the loan's Rc, then fail constructing the lost-reply error.
-        "flush_error" => (Loan::Flush, 2),
+        "write" => AllocFault::Write,
+        "split" => AllocFault::Split,
+        "flush" => AllocFault::Flush,
+        "flush_error" => AllocFault::FlushError,
         _ => error!("unknown external WAL allocation fault"),
     }));
 }
 
-fn with_alloc_fault<T>(loan: Loan, request: impl FnOnce() -> T) -> T {
-    let Some((target, n)) = FAULT.get() else {
-        return request();
-    };
-    if target != loan {
-        return request();
+fn fail_alloc_at(point: AllocFault) {
+    if FAULT.get() == Some(point) {
+        // Loans need not allocate. Force a real allocation only at the armed
+        // boundary, independent of the IPC library's allocation count.
+        FAULT.set(None);
+        FAIL_NEXT.set(true);
+        std::hint::black_box(Box::new(point));
+        FAIL_NEXT.set(false);
     }
-    FAULT.set(None);
-    FAIL_NTH.set(n);
-    let result = request();
-    FAIL_NTH.set(0);
-    result
 }
 
 #[pg_extern]
@@ -630,12 +623,12 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
             } else {
                 0
             };
-            let loan = if offset == request.offset {
-                Loan::Write
+            fail_alloc_at(if offset == request.offset {
+                AllocFault::Write
             } else {
-                Loan::Split
-            };
-            with_alloc_fault(loan, || client.write(request.segno, offset, part, suffix))?;
+                AllocFault::Split
+            });
+            client.write(request.segno, offset, part, suffix)?;
             offset += part.len() as u32;
         }
         after_startup_io("write");
@@ -659,7 +652,10 @@ unsafe extern "C-unwind" fn write(request: *const pg_sys::WalStorageWrite, stabl
 #[pg_guard]
 unsafe extern "C-unwind" fn flush(_tli: pg_sys::TimeLineID, through: u64) -> u64 {
     critical("flush", |client| {
-        with_alloc_fault(Loan::Flush, || client.flush(through))
+        fail_alloc_at(AllocFault::Flush);
+        client
+            .flush(through)
+            .inspect_err(|_| fail_alloc_at(AllocFault::FlushError))
     })
     .map_or(0, |snapshot| {
         after_startup_io("flush");
